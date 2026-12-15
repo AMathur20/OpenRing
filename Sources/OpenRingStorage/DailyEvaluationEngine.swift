@@ -6,38 +6,47 @@ import OpenRingCore
 /// Orchestrates the end-to-end evaluation pipeline:
 /// 1. Correlates nocturnal biometric samples (heart rate, rMSSD) and temperature telemetry with sleep episodes.
 /// 2. Calculates Sleep Score (0-100) based on duration, efficiency, deep, and REM sleep (DEC-016).
-/// 3. Computes 14-day rolling Exponential Moving Average (EMA) baselines for Resting Heart Rate and HRV.
+/// 3. Computes 14-day rolling Exponential Moving Average (EMA) baselines for RHR, HRV, and skin temperature.
 /// 4. Evaluates daily Readiness Score (0-100) using multi-factor physiological penalty models.
-/// 5. Assigns scores to the morning wake-up date (DEC-016) and persists `DailyEvaluationRecord`.
+/// 5. Assigns scores to the morning wake-up date (DEC-016) while guarding primary night sleep against daytime naps
+///    and preserving only the same date's AI coaching synthesis.
 public actor DailyEvaluationEngine {
-    
+
     // MARK: - Dependencies
-    
+
     public let database: DatabaseService
-    
+
+    /// Minimum duration (3 hours) distinguishing primary nocturnal sleep from a daytime nap when evaluating a date.
+    public static let minimumPrimarySleepSeconds: Int = 3 * 3600
+
     // MARK: - Initialization
-    
+
     public init(database: DatabaseService) {
         self.database = database
     }
-    
+
     // MARK: - Evaluation Pipeline
-    
+
     /// Evaluates a specific sleep episode, updating its biometrics and persisting a `DailyEvaluationRecord`.
     @discardableResult
     public func evaluateSleepSession(
         _ episode: SleepEpisodeRecord,
         timeZone: TimeZone = .current
     ) async throws -> (evaluation: DailyEvaluationRecord, updatedEpisode: SleepEpisodeRecord) {
-        // 1. Fetch biometrics and temperatures during the sleep episode window
+        // 1. Determine wake-up evaluation date (DEC-016) and load prior/same-day evaluation context
+        let evalDate = Self.calculateWakeDate(forEndTimeMs: episode.endTime, timeZone: timeZone)
+        let priorEvaluation = try await database.fetchLatestDailyEvaluation(before: evalDate)
+        let existingToday = try await database.fetchDailyEvaluation(for: evalDate)
+
+        // 2. Fetch biometrics and temperatures during the sleep episode window
         let biometrics = try await database.fetchBiometrics(from: episode.startTime, to: episode.endTime)
         let temps = try await database.fetchTemperature(from: episode.startTime, to: episode.endTime)
-        
-        // 2. Aggregate nocturnal physiological markers
+
+        // 3. Aggregate nocturnal physiological markers
         var lowestHr = episode.lowestHeartRate
         var avgHr = episode.averageHeartRate
         var avgRmssd = episode.averageRmssd
-        
+
         if !biometrics.isEmpty {
             let validHr = biometrics.map(\.heartRateBpm).filter { $0 > 0 }
             if !validHr.isEmpty {
@@ -49,16 +58,31 @@ public actor DailyEvaluationEngine {
                 avgRmssd = validRmssd.reduce(0.0, +) / Double(validRmssd.count)
             }
         }
-        
+
+        // Compute nocturnal skin temperature deviation against rolling 14-day EMA baseline
+        let priorTempBaseline = priorEvaluation?.temperatureBaseline
+        let validRawTemps = temps.map(\.rawCelsius).filter { $0 > 0 }
+        let updatedTempBaseline: Double
         var tempDev = episode.temperatureDeviation
-        if !temps.isEmpty {
-            let validOffsets = temps.map { record in
-                record.baselineOffsetCelsius != 0.0 ? record.baselineOffsetCelsius : (record.rawCelsius > 0 ? (record.rawCelsius - 33.0) : 0.0)
-            }
-            tempDev = validOffsets.reduce(0.0, +) / Double(validOffsets.count)
+
+        if !validRawTemps.isEmpty {
+            let meanTemp = validRawTemps.reduce(0.0, +) / Double(validRawTemps.count)
+            let referenceBaseline = priorTempBaseline ?? meanTemp
+            tempDev = round((meanTemp - referenceBaseline) * 100.0) / 100.0
+            updatedTempBaseline = SignalProcessor.updateExponentialMovingAverage(
+                currentBaseline: priorTempBaseline,
+                newDailyValue: meanTemp,
+                windowDays: 14.0
+            )
+        } else if !temps.isEmpty {
+            let meanOffset = temps.map(\.baselineOffsetCelsius).reduce(0.0, +) / Double(temps.count)
+            tempDev = round(meanOffset * 100.0) / 100.0
+            updatedTempBaseline = priorTempBaseline ?? 33.0
+        } else {
+            updatedTempBaseline = priorTempBaseline ?? 33.0
         }
-        
-        // 3. Update the sleep episode with correlated biometrics
+
+        // 4. Update the sleep episode with correlated biometrics (preserving hardware sleepStages)
         let updatedEpisode = SleepEpisodeRecord(
             sessionId: episode.sessionId,
             startTime: episode.startTime,
@@ -72,27 +96,31 @@ public actor DailyEvaluationEngine {
             lowestHeartRate: lowestHr,
             averageHeartRate: avgHr,
             averageRmssd: avgRmssd,
-            temperatureDeviation: tempDev
+            temperatureDeviation: tempDev,
+            sleepStages: episode.sleepStages
         )
         try await database.saveSleepEpisode(updatedEpisode)
-        
-        // 4. Determine wake-up evaluation date (DEC-016)
-        let evalDate = Self.calculateWakeDate(forEndTimeMs: episode.endTime, timeZone: timeZone)
-        
-        // 5. Compute Sleep Score (0 - 100)
+
+        // 5. Guard primary daily evaluation against shorter daytime naps on the same calendar date
+        if let existingToday = existingToday,
+           let primaryForDate = try await database.fetchSleepEpisode(forDate: evalDate, timeZone: timeZone),
+           primaryForDate.sessionId != updatedEpisode.sessionId,
+           primaryForDate.durationSeconds > updatedEpisode.durationSeconds {
+            return (existingToday, updatedEpisode)
+        }
+
+        // 6. Compute Sleep Score (0 - 100)
         let sleepScore = SignalProcessor.computeSleepScore(
             durationSeconds: updatedEpisode.durationSeconds,
             efficiencyRatio: updatedEpisode.efficiencyRatio,
             deepSleepSeconds: updatedEpisode.deepSleepSeconds,
             remSleepSeconds: updatedEpisode.remSleepSeconds
         )
-        
-        // 6. Retrieve prior daily evaluation to update 14-day EMA baselines
-        let priorEvaluation = try await database.fetchLatestDailyEvaluation(before: evalDate)
-        
+
+        // 7. Update 14-day EMA baselines from prior evaluation
         let nightlyRhr = (lowestHr > 0) ? Double(lowestHr) : (avgHr > 0 ? avgHr : 60.0)
         let nightlyHrv = (avgRmssd > 0) ? avgRmssd : 45.0
-        
+
         let updatedRhrBaseline = SignalProcessor.updateExponentialMovingAverage(
             currentBaseline: priorEvaluation?.rhrBaseline,
             newDailyValue: nightlyRhr,
@@ -103,11 +131,11 @@ public actor DailyEvaluationEngine {
             newDailyValue: nightlyHrv,
             windowDays: 14.0
         )
-        
-        // 7. Compute Readiness Score (0 - 100)
+
+        // 8. Compute Readiness Score (0 - 100)
         let baselineRhr = priorEvaluation?.rhrBaseline ?? nightlyRhr
         let baselineHrv = priorEvaluation?.hrvBaseline ?? nightlyHrv
-        
+
         let readinessScore = SignalProcessor.computeReadinessScore(
             nightlyRhr: nightlyRhr,
             baselineRhr: baselineRhr,
@@ -116,8 +144,8 @@ public actor DailyEvaluationEngine {
             temperatureDeviationCelsius: tempDev,
             sleepEfficiencyPercent: updatedEpisode.efficiencyRatio * 100.0
         )
-        
-        // 8. Persist Daily Evaluation Record
+
+        // 9. Persist Daily Evaluation Record — preserve ONLY today's existing AI synthesis (never prior day's!)
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let evaluation = DailyEvaluationRecord(
             evaluationDate: evalDate,
@@ -125,15 +153,16 @@ public actor DailyEvaluationEngine {
             sleepScore: sleepScore,
             rhrBaseline: updatedRhrBaseline,
             hrvBaseline: updatedHrvBaseline,
-            aiSynthesisMarkdown: priorEvaluation?.aiSynthesisMarkdown,
-            aiModelTag: priorEvaluation?.aiModelTag,
+            temperatureBaseline: updatedTempBaseline,
+            aiSynthesisMarkdown: existingToday?.aiSynthesisMarkdown,
+            aiModelTag: existingToday?.aiModelTag,
             generatedAt: nowMs
         )
         try await database.saveDailyEvaluation(evaluation)
-        
+
         return (evaluation, updatedEpisode)
     }
-    
+
     /// Evaluates the most recent sleep episode in the database.
     @discardableResult
     public func evaluateLatestSession(timeZone: TimeZone = .current) async throws -> DailyEvaluationRecord? {
@@ -143,11 +172,13 @@ public actor DailyEvaluationEngine {
         let (eval, _) = try await evaluateSleepSession(latestEpisode, timeZone: timeZone)
         return eval
     }
-    
+
     /// Derives the evaluation calendar date ('YYYY-MM-DD') for a sleep session's end time (DEC-016).
     public static func calculateWakeDate(forEndTimeMs endTimeMs: Int64, timeZone: TimeZone = .current) -> String {
         let date = Date(timeIntervalSince1970: Double(endTimeMs) / 1000.0)
         let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = timeZone
         formatter.dateFormat = "yyyy-MM-dd"
         return formatter.string(from: date)

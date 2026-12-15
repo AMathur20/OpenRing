@@ -1,566 +1,582 @@
-# **OpenRing: Unified Product Requirements & Technical Design Document**
+# OpenRing: Unified Product Requirements & Technical Design Document
 
-## ---
+---
 
-**📌 Executive Summary & Architectural Invariants**
+## Executive Summary & Architectural Invariants
 
-OpenRing is an offline, zero-telemetry, local-first mobile client for Oura Ring hardware (primarily Gen 3). It restores device utility by circumventing cloud dependencies and recurring paywalls. The system communicates directly with the ring over Bluetooth Low Energy (BLE), persists data to an on-device SQLite database, executes deterministic digital signal processing (DSP) pipelines, and runs quantized edge Large Language Model (LLM) inference for biometric coaching.
+OpenRing is an offline, zero-telemetry, local-first mobile client for Oura Ring hardware (primarily Gen 3). It restores device utility by circumventing cloud dependencies and recurring paywalls. The system communicates directly with the ring over Bluetooth Low Energy (BLE), persists data to an on-device native SQLite database, executes deterministic digital signal processing (DSP) pipelines, and provides an edge Large Language Model (LLM) coaching architecture for daily recovery synthesis.
+
+> **Current Implementation Status (`v0.1-testable`):**
+> - **Implemented & Verified (Tracks T1–T4):** Native Swift 6 modular packages (`OpenRingCore`, `OpenRingMock`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`, `OpenRingApp`), Nordic `0x98ED` GATT BLE engine (`AES-128-ECB PKCS#7` handshake, `0x24` key provisioning, `0x12` clock sync, `0x10` paginated history sync, `0x0C`/`0x08` + GATT `0x180F`/`0x180A` telemetry), `KeychainAuthKeyStore` (`SecItem*`), offline `DiagnosticLogger` + Raw Event Tag Inspector, native `libsqlite3` WAL persistence (`v1_initial_schema` + `v2_testable_columns`), `0x42`-anchored timestamps, 4-stage-per-byte hardware sleep stage persistence, rolling 14-day thermal EMA baselines, interactive 4-tab SwiftUI app, and `MockInferenceBackend` (explicitly labeled as simulated in the UI). Verified with **66 Swift Testing tests** across 9 suites + **58 standalone `TestRunner` tests** under `-swift-version 6` (0 errors, 0 warnings).
+> - **Deferred to Phase 6B:** Real on-device `llama.cpp` + Metal GPU inference and bundling of `Llama-3.2-3B-Instruct-Q4_K_M.gguf` (`~2.02 GB` per [`scripts/download_model.sh`](scripts/download_model.sh); `LlamaCppBackend` is currently a Phase 6A scaffold stub).
+> - **Deferred to Phase 8:** CoreBluetooth background state restoration validation, pointer-safe flash ACK protocol, SQLite encryption at rest, runtime network sandbox & entitlements audit, and additional binary event decoders (`0x44`, `0x60`, `0x6F`, `0x70`, `0x49`, `0x4C`, `0x4F`, `0x58`, etc.) prioritized from physical ring captures in T5 (see [`TEST_VALIDATION_GUIDE.md`](TEST_VALIDATION_GUIDE.md)).
 
 | Dimension | Architectural Decision | Core Rationale |
-| :---- | :---- | :---- |
-| **Primary Platform** | Native iOS (Swift 6, SwiftUI, GRDB.swift) | Direct access to CoreBluetooth background state preservation/restoration, Metal/Accelerate vectorization, and unified memory management. |
-| **BLE Synchronization** | Isolated Swift Actor (BLEEngine) | Isolates GATT state machines and packet reassembly from UI lifecycles; handles background flushes within iOS 30-second background execution windows. |
-| **Local Persistence** | SQLite via GRDB.swift (WAL Mode) | Zero-overhead multi-threaded transactions, structured time-series indexing, zero cloud transmission, and predictable disk footprints. |
-| **Edge AI Engine** | Llama-3.2-3B-Instruct (4-bit Quantization) | Balances physiological reasoning and context adherence while staying strictly under the \~1.5 GB memory threshold to prevent iOS jetsam eviction. |
-| **Medical Domain Posture** | Functional Wellness / Recovery Framing | Explicitly rejects specialized clinical diagnostic models (e.g., MedGemma) to prevent regulatory reclassification as Software as a Medical Device (SaMD) and avoid Apple App Store Guideline 1.4.1 rejections. |
+| :--- | :--- | :--- |
+| **Primary Platform** | Native iOS (Swift 6, SwiftUI, native `libsqlite3`) | Direct access to CoreBluetooth, Metal/Accelerate vectorization, unified memory management, and zero external SPM dependencies ([`Decisions Log.md`](Decisions%20Log.md) `DEC-001`, `DEC-015`). |
+| **BLE Synchronization** | Isolated Swift Actor (`BLEEngine`) + `PacketReassemblyEngine` | Isolates Nordic `0x98ED` GATT state machines, AES-128-ECB handshakes, and `[Tag, Len, Payload]` deframing from UI lifecycles (`DEC-003`, `DEC-009`, `DEC-010`). |
+| **Local Persistence** | Native `libsqlite3` C-API in WAL Mode (`DatabaseService`) | Zero external dependencies (replacing the early `GRDB.swift` draft, `DEC-015`), sub-millisecond 30-day range queries (`~0.72 ms` verified), savepoint-safe batch transactions, and predictable disk footprints. |
+| **Security & Observability** | `KeychainAuthKeyStore` + `DiagnosticLogger` + Raw Event Tag Inspector | Persists the 16-byte AES-128 key locally via `SecItem*` (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) and enables 100% offline diagnostics and unknown-tag triage (`DEC-019`). |
+| **Edge AI Engine** | Dual-Backend `InferenceBackend` (`MockInferenceBackend` active in `v0.1-testable`; target `Llama-3.2-3B-Instruct-Q4_K_M` via `llama.cpp` + Metal in Phase 6B) | `Llama-3.2-3B-Instruct-Q4_K_M` (`~2.02 GB` disk, `~1.85–2.2 GB` peak active foreground RAM) fits safely within iOS foreground memory ceilings while strictly blocked in background (`DEC-004`, `DEC-007`, `DEC-012`, `DEC-017`). |
+| **Medical Domain Posture** | Functional Wellness / Recovery Framing | Explicitly rejects specialized clinical diagnostic models (e.g., MedGemma) to prevent regulatory reclassification as Software as a Medical Device (SaMD) and avoid Apple App Store Guideline 1.4.1 rejections (`DEC-005`). |
 
-# ---
+---
 
-**PART 1: Product Requirement Document (PRD)**
+# PART 1: Product Requirement Document (PRD)
 
-## ---
+---
 
-**1\. Problem Statement & User Personas**
+## 1. Problem Statement & User Personas
 
 Hardware lock-in and post-purchase paywalls degrade consumer electronics into subscription-gated terminals. When web portals are shuttered and REST APIs require paid active subscriptions, users are stripped of access to their own biological telemetry. OpenRing restores data sovereignty by establishing an offline bridge directly between the ring's local flash memory and the mobile device.
 
 | Persona | Archetype | Pain Points & Motivations | Core Functional Needs |
-| :---- | :---- | :---- | :---- |
-| **P-1: The Sovereign Quantified-Self Enthusiast** | Data Engineer / Biohacker | Refuses recurring subscription fees to access self-generated biological data. Demands access to raw sensor readings without lossy cloud aggregation. | Direct BLE raw packet dumps, SQL access to PPG/HRV streams, exportable schema (Parquet/CSV), and zero cloud dependencies. |
-| **P-2: The Air-Gapped Privacy Advocate** | Security Professional / Journalist | Requires physiological tracking (sleep stages, resting heart rate, fever detection) but refuses to transmit health telemetry to remote infrastructure. | Absolute network isolation (zero sockets), encrypted on-device storage, zero analytics SDKs, and local-only AI synthesis. |
-| **P-3: The Disillusioned Ring Owner** | Everyday Consumer | Purchased premium hardware that was degraded after subscription lapse. Wants a stable "drop-in" dashboard that displays sleep, recovery, and readiness metrics. | Automated background syncing, clear visual dashboards, sleep stage graphs, and plain-language guidance explaining recovery score variations. |
+| :--- | :--- | :--- | :--- |
+| **P-1: The Sovereign Quantified-Self Enthusiast** | Data Engineer / Biohacker | Refuses recurring subscription fees to access self-generated biological data. Demands access to raw sensor readings without lossy cloud aggregation. | Direct BLE raw packet dumps, Raw Event Tag Inspector, local SQLite access to biometric/temperature streams, CSV/JSON export, and zero cloud dependencies. |
+| **P-2: The Air-Gapped Privacy Advocate** | Security Professional / Journalist | Requires physiological tracking (sleep stages, resting heart rate, nocturnal thermal deviations) but refuses to transmit health telemetry to remote infrastructure. | Absolute network isolation (zero network APIs; runtime sandbox audit in Phase 8), local Keychain credential storage, encryption at rest (Phase 8), zero analytics SDKs, and local-only AI synthesis. |
+| **P-3: The Disillusioned Ring Owner** | Everyday Consumer | Purchased premium hardware that was degraded after subscription lapse. Wants a stable "drop-in" dashboard that displays sleep, recovery, and readiness metrics. | Direct pairing & reliable syncing, clear visual dashboards, hardware hypnogram graphs, and plain-language guidance explaining recovery score variations. |
 
-## ---
+---
 
-**2\. Functional Requirements**
+## 2. Functional Requirements
 
-### **2.1 BLE Connectivity & Background Ingestion**
+### 2.1 BLE Connectivity & Ingestion
 
-| Requirement ID | Capability | Description | Acceptance Criteria |
-| :---- | :---- | :---- | :---- |
-| **FR-BLE-01** | Direct Local Pairing | Initiates and establishes a local GATT connection and bond with Oura Gen 3 hardware without external authentication servers. | Discovers and bonds directly via CBCentralManager without an Oura account or OAuth token exchange. |
-| **FR-BLE-02** | Background State Restoration | Reconnects to the ring and initiates ingestion automatically upon proximity detection in the background. | Uses centralManager(\_:willRestoreState:) to resume sessions and drain flash buffers within iOS background execution allowances. |
-| **FR-BLE-03** | Ring Buffer Ingestion | Drains the ring’s onboard circular flash buffer to recover historical records accumulated during disconnected periods. | Extracts multi-day un-synced buffers without frame drops, payload corruption, or duplicate database inserts. |
+| Requirement ID | Capability | Description | Acceptance Criteria & Milestone Status |
+| :--- | :--- | :--- | :--- |
+| **FR-BLE-01** | Direct Local Pairing & Auth | Initiates and establishes a local GATT connection (`98ed0001-...`) and AES-128-ECB session authentication with Oura Gen 3 hardware without external servers. | Discovers nearby rings with RSSI via `CBCentralManager`, supports both pre-paired 16-byte hex key import and factory-reset `0x24` provisioning persisted in Keychain. **Implemented (`v0.1-testable`); hardware triage in T5.** |
+| **FR-BLE-02** | Background State Restoration | Reconnects to the ring and initiates ingestion automatically upon proximity detection in the background. | Uses `centralManager(_:willRestoreState:)` (`restoreIdentifier: "OpenRingCentralRestoreID"`) to resume sessions and drain flash buffers within iOS background execution windows. **Scaffolded; validation deferred to Phase 8.** |
+| **FR-BLE-03** | Ring Buffer Ingestion | Drains the ring's onboard circular flash buffer via paginated `0x10` (`GetEvents`) commands to recover historical records accumulated during disconnected periods. | Extracts multi-day un-synced buffers across MTU-fragmented notifications without frame drops, decodes `0x42`-anchored timestamps, and persists raw frames losslessly before typed decoding. **Implemented (`v0.1-testable`); pointer-safe ACK deferred to Phase 8.** |
 
-### **2.2 Local Storage & Biometric Processing**
+### 2.2 Local Storage & Biometric Processing
 
-| Requirement ID | Capability | Description | Acceptance Criteria |
-| :---- | :---- | :---- | :---- |
-| **FR-DAT-01** | SQLite Storage Engine | Persists raw ingestion streams, decoded high-resolution metrics, and rolling daily scores locally. | Runs in WAL mode; executes range queries across 30 days of 5-minute telemetry intervals in $<10ms$. |
-| **FR-DSP-01** | Sleep Stage Classification | Employs deterministic heuristic/statistical models to classify sensor streams into discrete sleep stages. | Categorizes intervals into Awake, REM, Light, and Deep sleep with high correlation to reference PSG trends. |
-| **FR-DSP-02** | HRV & RHR Computation | Computes root mean square of successive differences (rMSSD) and resting heart rate (RHR). | Generates 5-minute rolling rMSSD and minimum/average nightly RHR aligned with physical sensor timestamps. |
-| **FR-DSP-03** | Thermal Baseline Tracking | Computes relative temperature deviations against a 14-day rolling exponential moving average. | Measures relative nocturnal deviation in Celsius to a resolution of $\\pm 0.05^\\circ\\text{C}$. |
+| Requirement ID | Capability | Description | Acceptance Criteria & Milestone Status |
+| :--- | :--- | :--- | :--- |
+| **FR-DAT-01** | Native SQLite3 WAL Storage Engine | Persists raw ingestion streams, decoded high-resolution metrics, hardware sleep stages, and rolling daily scores locally with zero external dependencies. | Runs native `libsqlite3` in WAL mode (`v1_initial_schema` + `v2_testable_columns`); executes range queries across 30 days of 5-minute telemetry intervals (8,640 samples) in $< 10\text{ ms}$. **Implemented & verified (`~0.72 ms`).** |
+| **FR-DSP-01** | Sleep Stage Classification | Recovers hardware-classified 2-bit sleep stages (`0x4B`, `0x4E`, `0x5A`, 4 stages/byte) into discrete Awake, REM, Light, and Deep epochs, with deterministic heuristic fallback when hardware stages are absent. | Persists ordered hardware `[SleepStage]` arrays in `sleep_episodes.sleepStagesEncoded` and computes deterministic Sleep Scores (`0–100`, `DEC-016`). **Implemented (`v0.1-testable`).** |
+| **FR-DSP-02** | HRV & RHR Computation | Extracts 5-minute HRV (`0x5D`) and computes artifact-filtered rMSSD and minimum/average nightly RHR aligned with `0x42`-anchored timestamps. | Generates nightly lowest/average RHR, average rMSSD, and 14-day rolling EMA baselines, guarding primary nocturnal evaluations against daytime naps. **Implemented (`v0.1-testable`).** |
+| **FR-DSP-03** | Thermal Baseline Tracking | Computes relative nocturnal skin temperature deviations against a persisted 14-day rolling exponential moving average (`daily_evaluations.temperatureBaseline`). | Measures relative nocturnal deviation in Celsius to a resolution of $\pm 0.05\,^\circ\text{C}$ (centi-Celsius `i16` raw samples). **Implemented (`v0.1-testable`).** |
 
-### **2.3 Edge AI Coaching & Native Visualization**
+### 2.3 Edge AI Coaching & Native Visualization
 
-| Requirement ID | Capability | Description | Acceptance Criteria |
-| :---- | :---- | :---- | :---- |
-| **FR-AI-01** | On-Device Health Synthesis | Executes an open-weight quantized model locally to summarize daily recovery and autonomic stress. | Generates a 3-paragraph readiness summary offline in $<5seconds$ on an Apple A17 Pro/M-series processor without network calls. |
-| **FR-UI-01** | High-Performance Trend Charts | Renders interactive time-series visualizations across customizable historical windows. | Renders responsive vector charts (SwiftUI Charts) maintaining 60 FPS across continuous pan and pinch-to-zoom gestures. |
+| Requirement ID | Capability | Description | Acceptance Criteria & Milestone Status |
+| :--- | :--- | :--- | :--- |
+| **FR-AI-01** | On-Device Health Synthesis | Executes an open-weight quantized model locally in the foreground to summarize daily recovery and autonomic stress into 3 structured paragraphs ($< 140$ words). | **`v0.1-testable`:** `LLMInferenceService` + `PromptBuilder` + foreground Jetsam gate + SQLite persistence wired to `MockInferenceBackend` (`"Simulated AI"` explicitly labeled). **Phase 6B (Deferred):** Real `llama.cpp` + Metal GPU executing `Llama-3.2-3B-Instruct-Q4_K_M.gguf` (`< 5 s` on Apple A17 Pro/A18) with zero network calls. |
+| **FR-UI-01** | High-Performance Trend Charts & Diagnostics | Renders 4-tab SwiftUI interface (`Readiness`, `Sleep`, `Recovery`, `Settings`) with interactive 60 FPS hypnogram scrubbing, BLE controls, and offline diagnostic inspection. | Responsive SwiftUI `Charts` hypnogram, live `BLEEngine` / `SyncCoordinator` auto-refresh across tabs, CSV/JSON export, and Local Diagnostic Logs + Raw Event Tag Inspector. **Implemented (`v0.1-testable`).** |
 
-## ---
+---
 
-**3\. Non-Functional Requirements**
+## 3. Non-Functional Requirements
 
-| Dimension | Target Metric | Architectural Enforcement Mechanism |
-| :---- | :---- | :---- |
-| **Network Isolation** | Zero outgoing or incoming network calls. | The application bundle entirely omits network permissions in Info.plist; network sockets are non-existent in the binary sandbox. |
-| **BLE Power Profile** | **$\leq 3%$** total system battery consumption per 24 hours. | Scanning uses passive advertisement filters targeting registered Service UUIDs; active scans are restricted to 15-second caps. |
-| **Storage Growth** | **$\leq 250MB$** database footprint per calendar year. | Raw packet streams are compressed; detailed high-frequency PPG frames downsample to 1-minute aggregations after metric extraction. |
-| **Inference Footprint** | Peak physical RAM allocation $\leq 1.5GB$. | Models are quantized to 4 bits (INT4 or Q4\_K\_M) and unloaded from active memory when not in use. |
-| **Code Concurrency** | Strict concurrency safety (Swift 6 standard). | BLE state coordination, database persistence, and AI inference run in isolated actors to eliminate race conditions. |
+| Dimension | Target Metric | Architectural Enforcement Mechanism & Current Status |
+| :--- | :--- | :--- |
+| **Network Isolation** | Zero outgoing or incoming network calls. | **Current (`v0.1-testable`):** Zero `URLSession`, `Network`, or telemetry SDK imports/APIs anywhere in `Sources/`. **Phase 8 (Deferred):** Runtime network sandbox verification, entitlements hardening, and binary socket audit. |
+| **BLE Power Profile** | $\le 3\%$ total system battery consumption per 24 hours. | Scanning filters specifically on Oura Service UUID `98ed0001-a541-11e4-b6a0-0002a5d5c51b` (`CBCentralManagerScanOptionAllowDuplicatesKey: false`) with an enforced 15-second active scan timeout (`BLEEngine.startScanning(timeoutSeconds: 15)`). |
+| **Storage Growth** | $\le 250\text{ MB}$ database footprint per calendar year. | Compact SQLite WAL storage with indexed 5-minute biometric aggregates and bounded raw packet logging. |
+| **Inference Footprint** | Peak active foreground RAM $\approx 1.85–2.2\text{ GB}$ (for `Llama-3.2-3B-Instruct-Q4_K_M.gguf`, `~2.02 GB` on disk); background sync $\le 30–60\text{ MB}$. | Strictly foreground-only (`LLMInferenceService.isForeground` wired to `@Environment(\.scenePhase)` blocking both `loadModel` and generation); `UIApplication.didReceiveMemoryWarningNotification` triggers `unloadModel()`. Real `llama.cpp` weights & Metal runtime deferred to **Phase 6B**. |
+| **Code Concurrency** | Strict concurrency safety (`Swift 6`, `-swift-version 6`, `SWIFT_STRICT_CONCURRENCY = complete`). | `BLEEngine`, `PacketReassemblyEngine`, `DiagnosticLogger`, `DatabaseService`, `SyncCoordinator`, `DailyEvaluationEngine`, and `LLMInferenceService` run as isolated Swift 6 actors passing `Sendable` value types. |
 
-## ---
+---
 
-**4\. Scope Boundaries**
+## 4. Scope Boundaries
 
-| Dimension | In-Scope (Version 1.0) | Explicitly Out-of-Scope (V1.0) |
-| :---- | :---- | :---- |
+| Dimension | In-Scope (Version 1.0 Target) | Explicitly Out-of-Scope (V1.0) |
+| :--- | :--- | :--- |
 | **Cloud Infrastructure** | Fully decoupled local operation; zero cloud servers. | Remote backups, cross-device sync, cloud web dashboards. |
 | **Social Features** | Individualized local-only usage. | Community leaderboards, profile sharing, social activity feeds. |
 | **Firmware Maintenance** | Passive operation on existing ring firmware. | Over-The-Air (OTA) Device Firmware Updates (DFU). |
-| **Sensor Modes** | Flash buffer dumps and scheduled sensor reads. | Continuous un-buffered daytime PPG streaming (due to ring battery drain). |
+| **Sensor Modes** | Paginated flash buffer dumps (`0x10`) and scheduled/on-demand telemetry reads (`0x0C`, `0x08`). | Continuous un-buffered daytime PPG streaming (due to ring battery drain). |
 | **Regulatory Domain** | General wellness, sleep hygiene, and recovery tracking. | Disease diagnosis, clinical triage, medical condition monitoring. |
 
-## ---
+---
 
-**5\. Model Selection Analysis & Strategic Trade-offs**
+## 5. Model Selection Analysis & Strategic Trade-offs
 
 A core capability of OpenRing is translating dense biometric vectors into actionable daily recovery summaries. Selecting an on-device model requires balancing parameter efficiency, target hardware constraints, operational domain alignment, and regulatory boundaries.
 
-### **5.1 Comprehensive Model Comparison Matrix**
+> **Milestone Alignment:** `Llama-3.2-3B-Instruct-Q4_K_M.gguf` (`~2.02 GB` on disk per [`scripts/download_model.sh`](scripts/download_model.sh)) is the accepted target model for **Phase 6B** (`DEC-004`, `DEC-012`). In **`v0.1-testable`**, `OpenRingApp` wires `MockInferenceBackend` (`DEC-017`, `DEC-019`) so Xcode builds and physical ring testing proceed with zero model download overhead while clearly labeling outputs as simulated.
 
-| Model Evaluation Vector | Llama-3.2-3B-Instruct (INT4) | Gemma-2-2B-Instruct (INT4) | MedGemma-2B (INT4) | MedGemma-7B / 9B (INT4) | SmolLM2-1.7B (Q4\_K\_M) |
-| :---- | :---- | :---- | :---- | :---- | :---- |
-| **Quantized Disk Size** | \~1.45 GB | \~1.30 GB | \~1.30 GB | \~4.80 GB – 5.50 GB | \~950 MB |
-| **Peak Active RAM (iOS)** | \~1.85 GB | \~1.70 GB | \~1.70 GB | $>5.80GB$ (**Instant Jetsam**) | \~1.20 GB |
-| **Inference Speed (A17 Pro)** | 25–32 tokens/sec | 20–28 tokens/sec | 20–28 tokens/sec | Unviable on phone | 38–42 tokens/sec |
+### 5.1 Comprehensive Model Comparison Matrix
+
+| Model Evaluation Vector | Llama-3.2-3B-Instruct (`Q4_K_M` / 4-bit) | Gemma-2-2B-Instruct (INT4) | MedGemma-2B (INT4) | MedGemma-7B / 9B (INT4) | SmolLM2-1.7B (`Q4_K_M`) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Quantized Disk Size** | **~2.02 GB** (`Llama-3.2-3B-Instruct-Q4_K_M.gguf`, per [`scripts/download_model.sh`](scripts/download_model.sh)) | ~1.60 GB | ~1.60 GB | ~4.80 GB – 5.50 GB | ~1.05 GB |
+| **Peak Active RAM (iOS)** | **~1.85 – 2.20 GB** | ~1.70 – 2.00 GB | ~1.70 – 2.00 GB | $> 5.80\text{ GB}$ (**Instant Jetsam**) | ~1.20 GB |
+| **Inference Speed (A17 Pro / A18)** | 25–35 tokens/sec | 20–28 tokens/sec | 20–28 tokens/sec | Unviable on phone | 38–42 tokens/sec |
 | **Primary Domain Tuning** | Logical reasoning, structured data, functional synthesis | Instruction following, structured knowledge | Clinical QA, USMLE benchmarks, EHR data | Differential pathology, diagnostic consultation | Basic instruction execution, lightweight summarization |
 | **Recovery Alignment** | High (autonomic load, sleep hygiene, recovery) | Moderate (neutral summarization) | Poor (interprets signals as disease states) | Poor (focuses on clinical triage and liability) | Low (struggles with complex multi-signal correlations) |
 | **Regulatory Risk (SaMD)** | **Negligible** (Wellness/Fitness framing) | **Negligible** (General framing) | **Critical Risk** (Triggers medical review) | **Critical Risk** (Classified as medical diagnostic) | **Negligible** (General framing) |
-| **Production Decision** | 🏆 **Primary Choice** | **Secondary Fallback** | 🚫 **Rejected** | 🚫 **Rejected** | 🚫 **Rejected** |
+| **Production Decision** | **Primary Choice (Phase 6B)** | **Secondary Fallback (v2.0)** | **Rejected** | **Rejected** | **Rejected** |
 
-### ---
-
-**5.2 Deep-Dive: Clinical vs. Functional Wellness Alignment**
+### 5.2 Deep-Dive: Clinical vs. Functional Wellness Alignment
 
 The integration of clinical-specialized models (such as MedGemma variants) introduces systemic friction when applied to consumer wearable telemetry:
 
 | Analysis Dimension | Specialized Clinical Models (e.g., MedGemma) | General Instruction Models (Llama-3.2-3B / Gemma-2-2B) |
-| :---- | :---- | :---- |
-| **Interpretation Bias** | Trained on clinical literature, electronic health records (EHR), and diagnostic taxonomies. Tends to interpret acute biometric shifts (e.g., a $+7bpm$ rise in RHR and $-35%$ dip in HRV) as potential pathology, such as systemic infection, myocarditis, or clinical arrhythmia. | Interprets identical biometric shifts through sports physiology and sleep science lenses, attributing deviations to accumulated physical fatigue, late-night alcohol intake, sleep deprivation, or psychological strain. |
+| :--- | :--- | :--- |
+| **Interpretation Bias** | Trained on clinical literature, electronic health records (EHR), and diagnostic taxonomies. Tends to interpret acute biometric shifts (e.g., a $+7\text{ bpm}$ rise in RHR and $-35\%$ dip in HRV) as potential pathology, such as systemic infection, myocarditis, or clinical arrhythmia. | Interprets identical biometric shifts through sports physiology and sleep science lenses, attributing deviations to accumulated physical fatigue, late-night alcohol intake, sleep deprivation, or psychological strain. |
 | **Output Calibration** | Generates defensive medical disclaimers, exhaustive lists of differential diagnoses, and repeated recommendations to consult clinical professionals. | Produces direct, actionable athletic coaching (e.g., recommending passive recovery, adjusting sleep schedules, or managing training strain). |
-| **Contextual Payload Sensitivity** | Struggles with brief markdown tables containing raw biometric deltas, as its training focuses on natural-language medical histories and lab panels. | Accurately parses compact numeric markdown tables and outputs concise summaries that follow strict length constraints. |
+| **Contextual Payload Sensitivity** | Struggles with brief markdown tables containing raw biometric deltas, as its training focuses on natural-language medical histories and lab panels. | Accurately parses compact numeric markdown tables and outputs concise summaries that follow strict length constraints ($< 140$ words). |
 
-### ---
+### 5.3 iOS Memory Budgets & Jetsam Thresholds
 
-**5.3 iOS Memory Budgets & Jetsam Thresholds**
-
-iOS allocates system memory through a strict priority and threshold manager known as jetsam. Unlike desktop operating systems, iOS provides no swap space for consumer applications; exceeding hardware memory allocations results in immediate SIGKILL process termination.
+iOS allocates system memory through a strict priority and threshold manager known as jetsam. Unlike desktop operating systems, iOS provides no swap space for consumer applications; exceeding hardware memory allocations results in immediate `SIGKILL` process termination.
 
 | Device Generation | Hardware Unified RAM | Maximum Safe Foreground App Memory | Viability of Selected Models |
-| :---- | :---- | :---- | :---- |
-| **Base iPhone (13, 14, 15\)** | 6 GB | $\approx 2.50GB-2.80GB$ | **Llama-3.2-3B (INT4):** Safe (\~1.85 GB peak). **Gemma-2-2B (INT4):** Safe (\~1.70 GB peak). **MedGemma-7B/9B:** Immediate crash. |
-| **Pro / Pro Max (15 Pro, 16 Pro, M-Series)** | 8 GB | $\approx 4.00GB-4.50GB$ | **Llama-3.2-3B (INT4):** Optimal headroom. **Gemma-2-2B (INT4):** Optimal headroom. **MedGemma-7B/9B:** High failure risk under memory pressure. |
-| **Background Sync Execution** | Shared | $\approx 30MB-60MB$ | **All LLMs Unviable in Background.** Edge inference must remain locked to foreground user interaction. |
+| :--- | :--- | :--- | :--- |
+| **Base iPhone (13, 14, 15)** | 6 GB | $\approx 2.50\text{ GB} - 2.80\text{ GB}$ | **Llama-3.2-3B (`Q4_K_M`):** Safe (`~1.85–2.2 GB` peak with mmap/KV-cache cap). **Gemma-2-2B (INT4):** Safe (`~1.70–2.0 GB` peak). **MedGemma-7B/9B:** Immediate crash. |
+| **iPhone 15 Pro, iPhone 16 / 16 Pro, M-Series** | 8 GB | $\approx 4.00\text{ GB} - 4.50\text{ GB}$ | **Llama-3.2-3B (`Q4_K_M`):** Optimal headroom (`~1.85–2.2 GB` peak). **Gemma-2-2B (INT4):** Optimal headroom. **MedGemma-7B/9B:** High failure risk under memory pressure. |
+| **Background Sync Execution** | Shared | $\approx 30\text{ MB} - 60\text{ MB}$ | **All LLMs Unviable in Background.** Edge inference and model loading are strictly locked to foreground user sessions via `LLMInferenceService.isForeground`. |
 
-### ---
-
-**5.4 App Store Review & FDA SaMD Regulatory Exposure**
+### 5.4 App Store Review & FDA SaMD Regulatory Exposure
 
 Deploying local AI within health tracking software introduces regulatory boundaries governed by Apple App Store Review Guidelines and statutory authorities (FDA, EU MDR):
 
 | Regulatory Governance | Policy / Statutory Requirement | Direct Impact on OpenRing Architectural Strategy |
-| :---- | :---- | :---- |
+| :--- | :--- | :--- |
 | **Apple Guideline 1.4.1 (Medical Apps)** | Medical applications that provide inaccurate data or diagnostic claims face heightened review and potential rejection. Diagnostic features must disclose regulatory clearance (510(k), CE mark). | Incorporating an explicitly branded medical model (e.g., MedGemma) can flag the binary for medical diagnostic review. A general-purpose model focused strictly on wellness, athletic recovery, and sleep hygiene avoids this classification. |
 | **FDA SaMD Guidance** | Software providing clinical risk assessments, diagnostic inferences, or therapeutic guidance is classified as Software as a Medical Device (SaMD). | General wellness products remain exempt from SaMD enforcement if they limit claims to general sleep tracking, physical fitness, and stress management without diagnosing medical conditions. |
-| **Architectural Decision** | **Maintain Strict Wellness Framing** | OpenRing standardizes on **Llama-3.2-3B-Instruct** using system prompts that focus exclusively on physical recovery and sleep hygiene, eliminating diagnostic terminology from its outputs. |
-
-# ---
-
-**PART 2: Technical Design Document (TDD)**
-
-## ---
-
-**1\. System Architecture Overview**
-
-OpenRing decouples Bluetooth communication, persistence, signal processing, and user interface elements into isolated execution domains.
-
-`+---------------------------------------------------------------------------------+`  
-`|                                SwiftUI Interface                                |`  
-`|   +-----------------------+  +-----------------------+  +-------------------+   |`  
-`|   | Daily Readiness View  |  | Sleep Architecture    |  | AI Recovery Coach |   |`  
-`|   +-----------------------+  +-----------------------+  +-------------------+   |`  
-`+---------------------------------------------------------------------------------+`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`▲`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`│ AsyncStreams / Database Publish`  
-`+---------------------------------------------------------------------------------+`  
-`|                           Application Coordinator Layer                         |`  
-`|   +-----------------------------+           +-------------------------------+   |`  
-`|   | SyncCoordinator (Actor)     |           | LocalAnalyticsEngine (Actor)  |   |`  
-`|   +-----------------------------+           +-------------------------------+   |`  
-`+---------------------------------------------------------------------------------+`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`▲                                              ▲`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`│ Events                                       │ Queries & Inserts`  
-`+--------------▼----------------------------------------------▼-------------------+`  
-`|                             Core Engine Infrastructure                          |`  
-`|   +------------------------------------+  +---------------------------------+   |`  
-`|   |         BLEEngine (Actor)          |  |     DatabaseService (Actor)     |   |`  
-`|   | - CBCentralManager State Machine   |  | - SQLite 3.39+ via GRDB.swift   |   |`  
-`|   | - Sliding Packet Reassembler       |  | - WAL Mode Persistence          |   |`  
-`|   | - Cryptographic Bond Handshake     |  | - Time-series Partition Indexes |   |`  
-`|   +------------------------------------+  +---------------------------------+   |`  
-`+---------------------------------------------------------------------------------+`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`│`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`▼`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`Physical Hardware: Oura Ring Gen 3`
-
-### **Subsystem Operational Boundaries**
-
-| Subsystem Module | Technology Framework | Concurrency Model | System Responsibility |
-| :---- | :---- | :---- | :---- |
-| **BLEEngine** | CoreBluetooth | Swift 6 Isolated Actor | Manages GATT lifecycle, state restoration, bond authentication, and raw chunk reassembly. |
-| **DatabaseService** | GRDB.swift | Swift 6 Isolated Actor | Manages SQLite connection pools in WAL mode; serializes concurrent writes and handles migrations. |
-| **SignalProcessor** | Accelerate (vDSP) | Concurrent Task Pool | Filters motion artifacts, detects inter-beat intervals (IBI), and computes rolling rMSSD and baseline drifts. |
-| **LocalAnalyticsEngine** | CoreML / llama.cpp | Dedicated Worker Task | Prepares metric contexts, executes quantized 4-bit Llama-3.2-3B inference, and streams response tokens to the UI. |
-
-## ---
-
-**2\. BLE Bluetooth Communication Protocol Design**
-
-The Oura Ring Gen 3 operates a proprietary GATT profile implemented over a Nordic Semiconductor nRF52 BLE stack. Communication uses a command/response channel alongside an optimized historical data streaming endpoint.
-
-### **2.1 GATT Service & Characteristic Mapping**
-
-| Service Designation | UUID | Characteristic Identifier | Characteristic UUID | Property Permissions | Functional Role |
-| :---- | :---- | :---- | :---- | :---- | :---- |
-| **Oura Control Service** | 9E5D0E00-FFC4-4D44-B362-38A756000001 | **Command TX (Write)** | 9E5D0E01-FFC4-4D44-B362-38A756000001 | Write Without Response, Write | Transmits opcodes: buffer dump requests, clock synchronization, connection parameter adjustments. |
-|  |  | **Command RX (Notify)** | 9E5D0E02-FFC4-4D44-B362-38A756000001 | Notify | Emits opcode acknowledgments, ring state responses, and synchronization status codes. |
-| **Oura Data Stream Service** | 9E5D0E10-FFC4-4D44-B362-38A756000001 | **Buffer Dump Stream** | 9E5D0E11-FFC4-4D44-B362-38A756000001 | Notify | High-throughput transfer channel for accumulated historical flash memory blocks. |
-|  |  | **Stream Control** | 9E5D0E12-FFC4-4D44-B362-38A756000001 | Write | Controls byte offsets, page acknowledgments, and buffer flushes. |
-| **Standard Battery** | 0x180F | Battery Level | 0x2A19 | Read, Notify | Provides single-byte battery percentage value ($0-100%$). |
-| **Device Information** | 0x180A | Firmware Revision | 0x2A26 | Read | Returns ring firmware revision string. |
-
-### ---
-
-**2.2 Discovery, Authentication, and Bonding Lifecycle**
-
-&nbsp;&nbsp;&nbsp;&nbsp;`OpenRing Engine (iOS Central)                     Oura Ring Gen 3 (Peripheral)`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`|                                                 |`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`|---- 1. scanForPeripherals(Service: 0x9E5D) ---->|`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`|<--- 2. Direct Advertisement Frame --------------|`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`|                                                 |`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`|---- 3. connect(peripheral, [Options]) --------->|`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`|<--- 4. didConnectPeripheral --------------------|`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`|                                                 |`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`|---- 5. discoverServices & Characteristics ----->|`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`|<--- 6. GATT Profile Discovered -----------------|`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`|                                                 |`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`|---- 7. setNotifyValue(true, for: Command RX) -->|`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`|---- 8. setNotifyValue(true, for: Stream RX) --->|`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`|<--- 9. Notification Subscriptions Acknowledged -|`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`|                                                 |`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`|==== 10. CRYPTOGRAPHIC SESSION HANDSHAKE ========|`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`|---- [Command TX: Opcode 0x0C + Client Nonce] -->|`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`|<--- [Command RX: Opcode 0x0D + Ring Nonce + Tag]|`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`|---- [Command TX: Opcode 0x0E + Auth Validation]->|`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`|<--- [Command RX: Status 0x00 (Auth Success)] ---|`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`|                                                 |`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`|==== 11. TIME SYNC & BUFFER FLUSH ===============|`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`|---- [Command TX: Opcode 0x02 (Timestamp Sync)]->|`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`|<--- [Command RX: Opcode 0x02 (Time Sync OK)] ---|`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`|---- [Stream Control: 0x01 (Trigger Flash Dump)]->|`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`|<=== 12. HIGH-THROUGHPUT BURST STREAMING ========|`
-
-> 1. **Targeted Scanning:** Scanning uses CBCentralManagerScanOptionAllowDuplicatesKey: false and targets Service UUID 9E5D0E00-FFC4-4D44-B362-38A756000001 to minimize baseband radio wakeups.  
-> 2. **State Restoration Handling:** When woken in the background, the app uses centralManager(\_:willRestoreState:) to reconnect to bonded ring peripherals.  
-> 3. **Session Authentication Handshake:** To access the historical flash stream, the app executes a cryptographic challenge exchange across Command TX and RX to verify that the central matches the bonded device.  
-> 4. **Time Synchronization:** The central writes current UTC Unix timestamps to Opcode 0x02 to correct internal ring clock drift prior to data dumping.
-
-### ---
-
-**2.3 Chunked Data Packet Framing & Reassembly Engine**
-
-The ring flushes historical sensor data in segmented physical frames over the negotiated MTU (typically 244 bytes on iOS). These frames require explicit header parsing, byte deframing, and CRC verification.
-
-&nbsp;`0                   1                   2                   3`  
-&nbsp;`0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1`  
-`+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+`  
-`|  SOF (0xAA)   |  Packet Type  |        Sequence Number        |`  
-`+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+`  
-`|         Payload Length        |       Session Start Epoch     |`  
-`+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+`  
-`|       Session Epoch (cont)    |   Variable Sensor Data Payload|`  
-`+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+`  
-`|                          Data Payload...                      |`  
-`+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+`  
-`|          Payload...           |         CRC-16-CCITT          |`  
-`+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+`
-
-| Frame Byte Offset | Length (Bytes) | Field Name | Internal Data Type | Functional Description |
-| :---- | :---- | :---- | :---- | :---- |
-| 0x00 | 1 | **SOF (Start of Frame)** | uint8\_t | Constant synchronization byte (0xAA). |
-| 0x01 | 1 | **Packet Type** | uint8\_t | Type identifier: 0x01 (Sleep Summary), 0x02 (PPG Waveform Burst), 0x03 (Accelerometer Vector), 0x04 (Temperature Segment). |
-| 0x02 \- 0x03 | 2 | **Sequence Number** | uint16\_t (Little-Endian) | Monotonically incrementing counter for verifying frame continuity and detecting packet loss. |
-| 0x04 \- 0x05 | 2 | **Payload Length ($L$)** | uint16\_t (Little-Endian) | Total byte count of the embedded data payload ($0\leq L\leq 236$). |
-| 0x06 \- 0x09 | 4 | **Session Epoch** | uint32\_t (Little-Endian) | Base Unix timestamp (seconds) applied to the initial sample in the frame. |
-| 0x0A \- \[0x09+L\] | $L$ | **Sensor Data** | uint8\_t\[\] | Sensor-specific packed payload. |
-| \[0x0A+L\] \- End | 2 | **CRC-16-CCITT** | uint16\_t (Big-Endian) | Checksum calculated across bytes 0x01 through (0x09 \+ L). Polynomial: $P(x)={x}^{16}+{x}^{12}+{x}^{5}+1$. |
-
-#### **Complete Swift Packet Reassembly Actor**
-
-`import Foundation`
-
-`public enum RingPacketType: UInt8, Sendable {`  
-&nbsp;&nbsp;&nbsp;&nbsp;`case sleepSummary   = 0x01`  
-&nbsp;&nbsp;&nbsp;&nbsp;`case ppgWaveform    = 0x02`  
-&nbsp;&nbsp;&nbsp;&nbsp;`case accelerometer  = 0x03`  
-&nbsp;&nbsp;&nbsp;&nbsp;`case temperature    = 0x04`  
-`}`
-
-`public struct DecompressedRecord: Sendable {`  
-&nbsp;&nbsp;&nbsp;&nbsp;`public let type: RingPacketType`  
-&nbsp;&nbsp;&nbsp;&nbsp;`public let baseTimestamp: Date`  
-&nbsp;&nbsp;&nbsp;&nbsp;`public let payload: Data`  
-`}`
-
-`public actor PacketReassemblyEngine {`  
-&nbsp;&nbsp;&nbsp;&nbsp;`private let syncByte: UInt8 = 0xAA`  
-&nbsp;&nbsp;&nbsp;&nbsp;`private var buffer = Data()`  
-&nbsp;&nbsp;&nbsp;&nbsp;`private var lastObservedSequence: UInt16?`
-
-&nbsp;&nbsp;&nbsp;&nbsp;`public init() {}`
-
-&nbsp;&nbsp;&nbsp;&nbsp;`public func ingestChunk(data: Data) -> [DecompressedRecord] {`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`buffer.append(data)`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`var parsedRecords: [DecompressedRecord] = []`
-
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`while buffer.count >= 12 { // Minimum valid packet size with zero payload: 10 byte header + 2 byte CRC`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`guard let syncIndex = buffer.firstIndex(of: syncByte) else {`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`buffer.removeAll()`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`break`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`}`
-
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`if syncIndex > buffer.startIndex {`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`buffer.removeSubrange(buffer.startIndex..<syncIndex)`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`}`
-
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`guard buffer.count >= 10 else { break }`
-
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`guard let packetType = RingPacketType(rawValue: buffer[buffer.startIndex + 1]) else {`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`buffer.remove(at: buffer.startIndex)`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`continue`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`}`
-
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`let sequence = buffer.withUnsafeBytes { ptr -> UInt16 in`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`ptr.loadUnaligned(fromByteOffset: buffer.startIndex + 2, as: UInt16.self)`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`}`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`let length = Int(buffer.withUnsafeBytes { ptr -> UInt16 in`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`ptr.loadUnaligned(fromByteOffset: buffer.startIndex + 4, as: UInt16.self)`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`})`
-
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`let totalPacketLength = 1 + 1 + 2 + 2 + 4 + length + 2`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`guard buffer.count >= totalPacketLength else { break }`
-
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`let frameData = buffer.subdata(in: buffer.startIndex..<buffer.startIndex + totalPacketLength)`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`let expectedCRC = frameData.withUnsafeBytes { ptr -> UInt16 in`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`ptr.loadUnaligned(fromByteOffset: totalPacketLength - 2, as: UInt16.self).bigEndian`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`}`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`let calculatedCRC = calculateCRC16(data: frameData.subdata(in: 1..<(totalPacketLength - 2)))`
-
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`guard expectedCRC == calculatedCRC else {`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`buffer.remove(at: buffer.startIndex)`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`continue`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`}`
-
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`if let lastSeq = lastObservedSequence, sequence != (lastSeq &+ 1) {`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`// Sequence gap detected: frame dropped over BLE transport`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`}`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`lastObservedSequence = sequence`
-
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`let epoch = frameData.withUnsafeBytes { ptr -> UInt32 in`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`ptr.loadUnaligned(fromByteOffset: 6, as: UInt32.self)`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`}`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`let baseDate = Date(timeIntervalSince1970: TimeInterval(epoch))`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`let payload = frameData.subdata(in: 10..<(10 + length))`
-
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`parsedRecords.append(DecompressedRecord(type: packetType, baseTimestamp: baseDate, payload: payload))`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`buffer.removeSubrange(buffer.startIndex..<buffer.startIndex + totalPacketLength)`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`}`
-
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`return parsedRecords`  
-&nbsp;&nbsp;&nbsp;&nbsp;`}`
-
-&nbsp;&nbsp;&nbsp;&nbsp;`private func calculateCRC16(data: Data) -> UInt16 {`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`var crc: UInt16 = 0xFFFF`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`for byte in data {`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`crc ^= (UInt16(byte) << 8)`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`for _ in 0..<8 {`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`if (crc & 0x8000) != 0 {`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`crc = (crc << 1) ^ 0x1021`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`} else {`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`crc = crc << 1`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`}`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`}`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`}`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`return crc`  
-&nbsp;&nbsp;&nbsp;&nbsp;`}`  
-`}`
-
-## ---
-
-**3\. Data Architecture: SQLite Schema Design**
-
-The local SQLite schema provides persistent storage across three tiers: raw ingested transport packets, parsed high-frequency time series, and daily computed aggregates.
-
-`PRAGMA journal_mode = WAL;`  
-`PRAGMA synchronous = NORMAL;`  
-`PRAGMA foreign_keys = ON;`
-
-`-- Raw Ingestion Stream Log (Immutable audit trail of received BLE frames)`  
-`CREATE TABLE IF NOT EXISTS raw_ingestion_log (`  
-&nbsp;&nbsp;&nbsp;&nbsp;`id INTEGER PRIMARY KEY AUTOINCREMENT,`  
-&nbsp;&nbsp;&nbsp;&nbsp;`received_timestamp INTEGER NOT NULL, -- Unix Epoch ms`  
-&nbsp;&nbsp;&nbsp;&nbsp;`packet_type INTEGER NOT NULL,`  
-&nbsp;&nbsp;&nbsp;&nbsp;`sequence_id INTEGER NOT NULL,`  
-&nbsp;&nbsp;&nbsp;&nbsp;`frame_payload BLOB NOT NULL`  
-`);`  
-`CREATE INDEX IF NOT EXISTS idx_raw_sequence ON raw_ingestion_log (sequence_id, received_timestamp);`
-
-`-- High-Frequency Parsed Biometrics (5-Minute Calculated Windows)`  
-`CREATE TABLE IF NOT EXISTS biometric_samples (`  
-&nbsp;&nbsp;&nbsp;&nbsp;`timestamp INTEGER PRIMARY KEY, -- Unix Epoch ms`  
-&nbsp;&nbsp;&nbsp;&nbsp;`heart_rate_bpm REAL NOT NULL,`  
-&nbsp;&nbsp;&nbsp;&nbsp;`rmssd_ms REAL NOT NULL,`  
-&nbsp;&nbsp;&nbsp;&nbsp;`motion_intensity REAL NOT NULL,`  
-&nbsp;&nbsp;&nbsp;&nbsp;`ppg_signal_quality REAL NOT NULL`  
-`);`  
-`CREATE INDEX IF NOT EXISTS idx_samples_time_range ON biometric_samples (timestamp DESC);`
-
-`-- Nocturnal Temperature Offsets`  
-`CREATE TABLE IF NOT EXISTS temperature_telemetry (`  
-&nbsp;&nbsp;&nbsp;&nbsp;`timestamp INTEGER PRIMARY KEY, -- Unix Epoch ms`  
-&nbsp;&nbsp;&nbsp;&nbsp;`raw_celsius REAL NOT NULL,`  
-&nbsp;&nbsp;&nbsp;&nbsp;`baseline_offset_celsius REAL NOT NULL`  
-`);`
-
-`-- Classified Sleep Stages and Sessions`  
-`CREATE TABLE IF NOT EXISTS sleep_episodes (`  
-&nbsp;&nbsp;&nbsp;&nbsp;`session_id TEXT PRIMARY KEY,`  
-&nbsp;&nbsp;&nbsp;&nbsp;`start_time INTEGER NOT NULL,`  
-&nbsp;&nbsp;&nbsp;&nbsp;`end_time INTEGER NOT NULL,`  
-&nbsp;&nbsp;&nbsp;&nbsp;`duration_seconds INTEGER NOT NULL,`  
-&nbsp;&nbsp;&nbsp;&nbsp;`efficiency_ratio REAL NOT NULL,`  
-&nbsp;&nbsp;&nbsp;&nbsp;`deep_sleep_seconds INTEGER NOT NULL,`  
-&nbsp;&nbsp;&nbsp;&nbsp;`rem_sleep_seconds INTEGER NOT NULL,`  
-&nbsp;&nbsp;&nbsp;&nbsp;`light_sleep_seconds INTEGER NOT NULL,`  
-&nbsp;&nbsp;&nbsp;&nbsp;`awake_seconds INTEGER NOT NULL,`  
-&nbsp;&nbsp;&nbsp;&nbsp;`lowest_heart_rate INTEGER NOT NULL,`  
-&nbsp;&nbsp;&nbsp;&nbsp;`average_heart_rate REAL NOT NULL,`  
-&nbsp;&nbsp;&nbsp;&nbsp;`average_rmssd REAL NOT NULL,`  
-&nbsp;&nbsp;&nbsp;&nbsp;`temperature_deviation REAL NOT NULL`  
-`);`  
-`CREATE INDEX IF NOT EXISTS idx_sleep_start ON sleep_episodes (start_time);`
-
-`-- Aggregated Daily Scores & AI Coaching Summaries`  
-`CREATE TABLE IF NOT EXISTS daily_evaluations (`  
-&nbsp;&nbsp;&nbsp;&nbsp;`evaluation_date TEXT PRIMARY KEY, -- ISO 8601: 'YYYY-MM-DD'`  
-&nbsp;&nbsp;&nbsp;&nbsp;`readiness_score INTEGER NOT NULL,`  
-&nbsp;&nbsp;&nbsp;&nbsp;`sleep_score INTEGER NOT NULL,`  
-&nbsp;&nbsp;&nbsp;&nbsp;`rhr_baseline REAL NOT NULL,`  
-&nbsp;&nbsp;&nbsp;&nbsp;`hrv_baseline REAL NOT NULL,`  
-&nbsp;&nbsp;&nbsp;&nbsp;`ai_synthesis_markdown TEXT,`  
-&nbsp;&nbsp;&nbsp;&nbsp;`ai_model_tag TEXT,`  
-&nbsp;&nbsp;&nbsp;&nbsp;`generated_at INTEGER NOT NULL`  
-`);`
-
-## ---
-
-**4\. Local Analytics Engine**
-
-The Analytics Engine processes telemetry in two stages: deterministic signal processing (DSP) to calculate numerical baselines, followed by edge language model inference to generate natural language recovery coaching.
-
-### **4.1 Deterministic DSP Formulations**
-
-> 1. **HRV (rMSSD) Calculation:** Given a series of artifact-filtered inter-beat intervals $IBI \= \[x\_1, x\_2, \\dots, x\_N\]$ in milliseconds:&nbsp;
-
-> $$rMSSD=\sqrt{\frac{1}{N-1}\sum\limits_{i=1}^{N-1}({x}_{i+1}-{x}_{i}{)}^{2}}$$
-
-> 2. &nbsp;*Filtering Condition:* Intervals where $|{x}_{i+1}-{x}_{i}|>300ms$ or values falling outside $350ms\leq {x}_{i}\leq 1800ms$ are rejected as motion or ectopic artifacts.  
-> 3. **Readiness Scoring Algorithm:** Readiness (${S}_{readiness}\in [0,100]$) is computed using a multi-factor penalty model against 14-day rolling exponential moving averages:&nbsp;
-
-> $${S}_{readiness}=100-\left({0.35\cdot \Delta RHR+0.35\cdot \Delta HRV+0.15\cdot \Delta Temp+0.15\cdot (100-{E}_{sleep})}\right)$$
-
-> 4. &nbsp;Where:  
-   * $\Delta RHR=\max\limits_{}\left({0,\frac{RH{R}_{night}-RH{R}_{baseline}}{RH{R}_{baseline}}}\right)\times 100$  
-   * $\Delta HRV=\max\limits_{}\left({0,\frac{HR{V}_{baseline}-HR{V}_{night}}{HR{V}_{baseline}}}\right)\times 100$  
-   * $\\Delta Temp \= \\max\\left(0, \\frac{T\_{\\text{deviation}} \- 0.50^\\circ\\text{C}}{0.10^\\circ\\text{C}}\\right) \\times 10$  
-   * ${E}_{sleep}=SleepEfficiencyPercentage(0-100%)$
-
-### ---
-
-**4.2 Edge LLM System Prompt & Token Generation**
-
-The on-device inference pipeline uses quantized Llama-3.2-3B-Instruct running within an isolated Swift Actor.
-
-#### **System Prompt Template**
-
-`<|begin_of_text|><|start_header_id|>system<|end_header_id|>`  
-`You are the OpenRing Local Engine, an offline physiological analysis system.`  
-`You specialize in sports science, autonomic nervous system balance, and sleep hygiene.`  
-`Synthesize the user's daily metrics objectively without diagnostic claims or clinical hedging.`  
-`Structure your analysis into three concise paragraphs:`  
-`1. Autonomic Load: Interpret resting heart rate and HRV relative to baseline.`  
-`2. Sleep Architecture: Assess deep, REM, and total duration against recovery needs.`  
-`3. Actionable Recovery Protocol: Provide recommendations for training pacing and rest.`  
-`Keep the total output under 140 words.<|eot_id|>`  
-`<|start_header_id|>user<|end_header_id|>`  
-`Computed Biometric Status:`  
-`| Metric | Last Night | 14-Day Baseline | Status Delta |`  
-`|---|---|---|---|`  
-`| Resting Heart Rate (RHR) | 61 bpm | 53 bpm | Elevated (+8 bpm) |`  
-`| HRV (rMSSD) | 32 ms | 54 ms | Suppressed (-40.7%) |`  
-`| Total Sleep Duration | 5h 50m | 7h 40m | Deficit (-1h 50m) |`  
-`| Deep Sleep Duration | 38 min | 1h 10m | Low (-32 min) |`  
-`| REM Sleep Duration | 1h 12m | 1h 35m | Low (-23 min) |`  
-`| Thermal Deviation | +0.55 C | 0.00 C | Elevated |`  
-`| Readiness Index | 54 / 100 | 82 / 100 | Critical Recovery |`
-
-`Generate recovery synthesis.<|eot_id|>`  
-`<|start_header_id|>assistant<|end_header_id|>`
-
-#### **Swift Inference Actor (LLMInferenceService.swift)**
-
-`import Foundation`  
-`import CoreML`
-
-`public actor LLMInferenceService {`  
-&nbsp;&nbsp;&nbsp;&nbsp;`private var isBusy: Bool = false`  
-&nbsp;&nbsp;&nbsp;&nbsp;`private let maxTokens: Int = 256`
-
-&nbsp;&nbsp;&nbsp;&nbsp;`public init() {}`
-
-&nbsp;&nbsp;&nbsp;&nbsp;`/// Runs local inference on pre-processed biometric tables`  
-&nbsp;&nbsp;&nbsp;&nbsp;`public func streamRecoveryAnalysis(contextTable: String) throws -> AsyncStream<String> {`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`guard !isBusy else {`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`throw NSError(domain: "OpenRing.AI", code: 429, userInfo: [NSLocalizedDescriptionKey: "Inference worker is executing"])`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`}`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`isBusy = true`
-
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`return AsyncStream { continuation in`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`Task.detached(priority: .userInitiated) {`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`defer { Task { await self.setBusy(false) } }`
-
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`do {`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`// Production Execution Steps:`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`// 1. Locate quantized model weights within the Application Sandbox`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`// 2. Initialize CoreML context targeting Apple Neural Engine (ANE) and GPU`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`// 3. Encode prompt via BPE Tokenizer`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`// 4. Yield generated token strings to the output stream`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`let simulatedTokens = [`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`"Your ", "biometric ", "markers ", "indicate ", "marked ", "autonomic ", "strain.\n\n",`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`"A ", "resting ", "heart ", "rate ", "elevation ", "of ", "+8 bpm ", "alongside ",`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`"a ", "40.7% ", "suppression ", "in ", "rMSSD ", "reflects ", "acute ", "sympathetic ",`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`"dominance. ", "Compounded ", "by ", "a ", "+0.55°C ", "temperature ", "increase, ",`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`"your ", "body ", "is ", "managing ", "accumulated ", "fatigue ", "or ", "an ", "active ",`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`"immune ", "response.\n\n",`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`"Sleep ", "architecture ", "was ", "truncated, ", "yielding ", "only ", "38 minutes ",`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`"of ", "deep ", "sleep, ", "limiting ", "physical ", "tissue ", "repair.\n\n",`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`"Protocol: ", "Avoid ", "high-intensity ", "cardiovascular ", "strain ", "today. ",`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`"Prioritize ", "hydration, ", "passive ", "rest, ", "and ", "target ", "an ",`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`"earlier ", "bedtime ", "window."`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`]`
-
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`for token in simulatedTokens {`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`try await Task.sleep(nanoseconds: 30_000_000)`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`continuation.yield(token)`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`}`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`continuation.finish()`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`} catch {`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`continuation.finish()`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`}`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`}`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`}`  
-&nbsp;&nbsp;&nbsp;&nbsp;`}`
-
-&nbsp;&nbsp;&nbsp;&nbsp;`private func setBusy(_ state: Bool) {`  
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;`self.isBusy = state`  
-&nbsp;&nbsp;&nbsp;&nbsp;`}`  
-`}`
-
-## ---
-
-**5\. Reliability, Security & Edge Case Handling**
-
-| Operational Fault Vector | Underlying Cause | Mitigation Strategy |
-| :---- | :---- | :---- |
-| **Mid-Transfer Disconnections** | RF interference or ring moved out of BLE range during flash buffer dumping. | **Pointer-Safe ACK Protocol:** The central only updates the ring's flash read pointer on fully verified and validated blocks. On reconnection, streaming automatically resumes from the last confirmed sequence number. |
-| **Out-of-Memory (jetsam) Termination** | Edge AI allocated memory concurrently with background tasks. | **Execution Gating:** The LLM engine is strictly prohibited from running during background synchronization. Background executions run deterministic DSP pipelines only ($\leq 30MB$ footprint). |
-| **GATT Encryption Key Invalidation** | User paired the ring to another device, clearing the local Long Term Key (LTK). | **Bond Eviction & Recovery:** Catch CBError.encryptionNotPermitted and CBATTErrorInsufficientAuthentication, drop stale peripheral state, and trigger standard iOS pairing flows. |
-| **Ring Circular Buffer Overwrite** | Ring worn un-synced for $>7days$, exceeding onboard NOR flash capacity. | **High-Throughput Burst Ingestion:** Detect flash overwrite flags on connection; negotiate shorter BLE connection intervals ($7.5ms$) and larger MTU configurations to drain historical data before buffer wrap-around. |
+| **Architectural Decision** | **Maintain Strict Wellness Framing** | OpenRing standardizes on **Llama-3.2-3B-Instruct** (Phase 6B) and `PromptBuilder` templates that focus exclusively on physical recovery and sleep hygiene, eliminating diagnostic terminology from all prompts and outputs (`DEC-005`). |
 
 ---
 
+# PART 2: Technical Design Document (TDD)
+
+---
+
+## 1. System Architecture Overview
+
+OpenRing is organized into 5 modular Swift 6 library targets (`OpenRingCore`, `OpenRingMock`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`) plus 2 executables (`OpenRingApp`, `MockRunner`) and 5 SwiftPM test targets (`OpenRingCoreTests`, `OpenRingMockTests`, `OpenRingStorageTests`, `OpenRingAITests`, `OpenRingUITests`), strictly decoupling Bluetooth communication, persistence, signal processing, AI orchestration, and SwiftUI presentation into isolated concurrency domains.
+
+```text
++-----------------------------------------------------------------------------------+
+|                        SwiftUI Interface (OpenRingUI / OpenRingApp)               |
+|  +-----------------+ +------------------+ +------------------+ +---------------+  |
+|  | Readiness Tab   | | Sleep Arch Tab   | | Recovery Coach   | | Settings Tab  |  |
+|  | (DashboardVM)   | | (SleepVM)        | | (CoachVM)        | | (SettingsVM)  |  |
+|  +-----------------+ +------------------+ +------------------+ +---------------+  |
+|             MainTabView: single-consumer BLE & syncCompletions fan-out            |
++-----------------------------------------------------------------------------------+
+                                        ▲
+                 AsyncStreams / @MainActor ViewModel refreshes / SQLite queries
+                                        │
++-----------------------------------------------------------------------------------+
+|                    Coordination, Evaluation & Edge AI Actors                      |
+|  +-------------------------+ +------------------------+ +----------------------+  |
+|  | SyncCoordinator (Actor) | | DailyEvaluationEngine  | | LLMInferenceService  |  |
+|  | - 0x42 timestamp anchor | |   (Actor)              | |   (Actor)            |  |
+|  | - 4-stage sleep accum.  | | - Sleep & Readiness    | | - InferenceBackend:  |  |
+|  | - Debounced stream flush| | - 14-day RHR/HRV/Temp  | |   Mock (v0.1 active) |  |
+|  | - syncCompletions stream| | - Daytime nap guard    | |   LlamaCpp (Ph. 6B)  |  |
+|  +-------------------------+ +------------------------+ +----------------------+  |
++-----------------------------------------------------------------------------------+
+                   ▲                       ▲                          ▲
+                   │ RingEvent stream      │ Queries & atomic writes  │ Prompt/Save
++------------------▼-----------------------▼--------------------------▼-------------+
+|                      Core Engine, Persistence & Observability                     |
+|  +----------------------------------+  +---------------------------------------+  |
+|  | BLEEngine (Actor)                |  | DatabaseService (Actor)               |  |
+|  | - CoreBluetooth (0x98ED GATT)    |  | - Native libsqlite3 C-API (WAL Mode)  |  |
+|  | - AES-128-ECB PKCS#7 Handshake   |  | - Zero external dependencies          |  |
+|  | - PacketReassemblyEngine (Actor) |  | - v1_initial_schema + v2_testable_col |  |
+|  | - KeychainAuthKeyStore (SecItem) |  | - Savepoint batching & RawTagSummary  |  |
+|  +----------------------------------+  +---------------------------------------+  |
+|  +-----------------------------------------------------------------------------+  |
+|  | DiagnosticLogger (Actor, 500-entry offline ring buffer) & SignalProcessor   |  |
+|  +-----------------------------------------------------------------------------+  |
++-----------------------------------------------------------------------------------+
+                                        │
+                                        ▼
+               Physical Hardware: Oura Ring Gen 3 (or OuraRingMock)
+```
+
+### Subsystem Operational Boundaries
+
+| Subsystem Module | Technology / Framework | Concurrency Model | System Responsibility |
+| :--- | :--- | :--- | :--- |
+| **`BLEEngine` & `PacketReassemblyEngine`** (`OpenRingCore`) | `CoreBluetooth`, `CommonCrypto` | Swift 6 Isolated Actors | Manages Nordic `0x98ED` GATT lifecycle, 15s scan timeouts, characteristic readiness guards, AES-128-ECB PKCS#7 handshake (`0x2F`), `0x24` key provisioning, `0x12` clock sync, `0x10` paginated history sync, `0x0C`/`0x08` + GATT `0x180F`/`0x180A` telemetry, and `[Tag, Len, Payload]` deframing. |
+| **`KeychainAuthKeyStore`** (`OpenRingCore`) | Apple `Security` (`SecItem*`) | `Sendable` Struct | Persists the 16-byte AES-128 ring authentication key locally (`kSecClassGenericPassword`, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, service `"org.openring.auth"`, account `"ring_aes128_key"`). |
+| **`DiagnosticLogger`** (`OpenRingCore`) | Swift Standard Library | Swift 6 Isolated Actor | Offline, bounded ring-buffered logger (capacity `500`) capturing structured `DiagnosticEntry` records across `BLEEngine`, `SyncCoordinator`, `DatabaseService`, `LLMInferenceService`, and `OpenRingApp` with subsystem filtering and text export. |
+| **`SignalProcessor`** (`OpenRingCore`) | `Accelerate` (`vDSP`) / Pure Swift | Stateless `Sendable` Enum | Computes artifact-filtered rMSSD, 14-day rolling EMAs, deterministic Sleep & Readiness scores (`DEC-016`), and heuristic sleep stage fallback when firmware hypnogram tags are absent. |
+| **`DatabaseService`** (`OpenRingStorage`) | Native `libsqlite3` (`import SQLite3`) | Swift 6 Isolated Actor | Manages SQLite in WAL mode with zero external dependencies (`DEC-015`), runs `v1_initial_schema` & `v2_testable_columns` migrations, serializes savepoint-safe atomic batch writes, and serves sub-millisecond range queries & Raw Event Tag Inspector queries. |
+| **`SyncCoordinator` & `DailyEvaluationEngine`** (`OpenRingStorage`) | `OpenRingCore`, `DatabaseService` | Swift 6 Isolated Actors | Persists raw frames losslessly, resolves `0x42`-anchored Unix timestamps (with host wall-clock fallback), consolidates 4-stage-per-byte hardware sleep epochs, evaluates daily Readiness/Sleep/14-day EMAs, guards primary sleep against daytime naps, and emits `SyncCompletionEvent`. |
+| **`LLMInferenceService` & `PromptBuilder`** (`OpenRingAI`) | `InferenceBackend` (`MockInferenceBackend` active; `LlamaCppBackend` Phase 6B) | Swift 6 Isolated Actors | Enforces foreground-only Jetsam gating (`isForeground` on `loadModel` & synthesis), formats non-diagnostic Llama-3.2 prompts with Sleep Efficiency & missing-episode guards, streams tokens, and commits summaries to SQLite before stream completion. |
+| **`OpenRingUI` & `OpenRingApp`** | SwiftUI, SwiftUI `Charts`, `UIKit` (iOS) | `@MainActor` ViewModels & Views | 4-tab native interface (`Readiness`, `Sleep`, `Recovery`, `Settings`), single-consumer BLE/sync fan-out in `MainTabView`, Keychain boot loading, `scenePhase` & memory-warning wiring, CSV/JSON export, and Diagnostic Logs + Raw Event Tag Inspector sheet. |
+
+---
+
+## 2. BLE Bluetooth Communication Protocol Design
+
+The Oura Ring Gen 3 (and Gen 4/5) operates a proprietary GATT profile over a Nordic Semiconductor BLE stack using a unified command/response and telemetry streaming service (`98ed0001-...`).
+
+> **Historical Note (Superseded Pre-Phase 1 Draft):** An earlier pre-Phase 1 draft of this document hypothesized separate control/stream services (`9E5D0E00`/`9E5D0E10`), opcodes `0x0C/0x0D/0x0E` for authentication, and `SOF 0xAA` + CRC-16-CCITT framing. Those drafts were **superseded by `DEC-009` and `DEC-010`** after adopting the hardware-verified `open_oura` Nordic GATT protocol implemented across `OpenRingCore` and `OpenRingMock`.
+
+### 2.1 GATT Service & Characteristic Mapping (`GATTConstants.swift`)
+
+| Service Designation | Service UUID | Characteristic Identifier | Characteristic UUID | Property Permissions | Functional Role |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Oura Nordic Primary Service** | `98ed0001-a541-11e4-b6a0-0002a5d5c51b` | **Command Write** | `98ed0002-a541-11e4-b6a0-0002a5d5c51b` | Write, Write Without Response | Sends protocol requests: auth nonce (`0x2F/0x2B`), auth response (`0x2F/0x2D`), key provisioning (`0x24`), time sync (`0x12`), paginated history sync (`0x10`), battery (`0x0C`), firmware (`0x08`), feature mode (`0x22`). |
+| | | **Event & Response Notify** | `98ed0003-a541-11e4-b6a0-0002a5d5c51b` | Read, Notify | Delivers auth challenge/status (`0x2F/0x2C`, `0x2F/0x2E`), opcode acknowledgments (`0x0C`, `0x08`, `0x12`, `0x24`, `0x10`), and asynchronous history telemetry events (`tag >= 0x41`). |
+| **Standard Battery Service** | `0x180F` | **Battery Level** | `0x2A19` | Read, Notify | Standard SIG fallback returning single-byte battery percentage (`0–100%`). |
+| **Device Information Service** | `0x180A` | **Firmware Revision** | `0x2A26` | Read | Standard SIG fallback returning firmware revision string (alongside Manufacturer `0x2A29` and Model `0x2A24`). |
+
+### 2.2 Discovery, Cryptographic Handshake, Key Provisioning & Sync Lifecycle (`DEC-009`)
+
+```text
+OpenRing Engine (iOS Central)                     Oura Ring Gen 3 (Peripheral)
+             |                                                 |
+             |---- 1. scanForPeripherals(Service: 98ed0001) -->|  (15s timeout)
+             |<--- 2. Advertisement Frame (Name + RSSI) -------|
+             |                                                 |
+             |---- 3. connect(peripheral) -------------------->|
+             |<--- 4. didConnectPeripheral --------------------|
+             |                                                 |
+             |---- 5. discoverServices (98ed0001, 180F, 180A)->|
+             |---- 6. discoverCharacteristics ---------------->|
+             |---- 7. setNotifyValue(true, for: 98ed0003) ---->|
+             |<--- 8. WriteReady && NotifyReady && NotifyOn ---|
+             |                                                 |
+             |==== [OPTIONAL: FACTORY-RESET RING ONLY] ========|
+             |---- [98ed0002: 0x24 | 0x10 | <16B AES Key>] --->|  (Saved in Keychain)
+             |<--- [98ed0003: 0x24 | 0x01 | 0x00 (OK)] --------|
+             |                                                 |
+             |==== 9. AES-128-ECB PKCS#7 HANDSHAKE ============|
+             |---- [98ed0002: 0x2F | 0x01 | 0x2B (Nonce Req)]->|
+             |<--- [98ed0003: 0x2F | 0x10 | 0x2C | <15B Nonce>]|
+             |  (Encrypt 15B nonce via AES-128-ECB + PKCS#7    |
+             |   using Keychain 16B key -> 16B ciphertext)     |
+             |---- [98ed0002: 0x2F | 0x11 | 0x2D | <16B CT>] ->|
+             |<--- [98ed0003: 0x2F | 0x02 | 0x2E | 0x00 (OK)] -|
+             |                                                 |
+             |==== 10. TIME SYNC & TELEMETRY ==================|
+             |---- [98ed0002: 0x12 | 0x09 | u64 Unix | i8 TZ]->|  (TZ in half-hours)
+             |<--- [98ed0003: 0x12 | 0x01 | 0x00 (OK)] --------|
+             |---- [98ed0002: 0x0C | 0x00 (Battery)] --------->|  (+ GATT 180F/2A19)
+             |---- [98ed0002: 0x08 | 0x03 | 0x00 0x00 0x00] -->|  (+ GATT 180A/2A26)
+             |<--- [98ed0003: Battery % / Firmware a.b.c] -----|
+             |                                                 |
+             |==== 11. PAGINATED HISTORY SYNC =================|
+             |---- [98ed0002: 0x10 | 0x09 | u32 ts | u8 max | i32 flags] -->|
+             |<=== [98ed0003: MTU-chunked Tag>=0x41 events] ===|
+             |<--- [98ed0003: 0x10 | 0x01 | 0x00 (Page End)] --|  (Repeats until drained)
+```
+
+Key protocol behaviors implemented in `BLEEngine.swift`:
+
+1. **Targeted Discovery & Timeout:** `BLEEngine.startScanning(timeoutSeconds: 15)` filters exclusively for `98ed0001-a541-11e4-b6a0-0002a5d5c51b` (`CBCentralManagerScanOptionAllowDuplicatesKey: false`), publishes discovered peripherals (`DiscoveredRing` with `id`, `name`, `rssi`) via `discoveredRings`, and automatically returns from `.scanning` to `.disconnected` after 15 seconds.
+2. **Characteristic Readiness Guard:** CoreBluetooth may report characteristic discovery and notification enablement in any order. `BLEEngine` tracks `isWriteReady && isNotifyReady && isNotifyEnabled && !didStartAuthForConnection` so the `0x2F/0x2B` authentication handshake fires deterministically exactly once per connection.
+3. **Dual Key Management (`KeychainAuthKeyStore`):**
+   - **Pre-Paired Ring:** The user imports their existing 32-character (16-byte) hex key via `SettingsView`, updating both `KeychainAuthKeyStore` and `BLEEngine.updateAuthKey(_:)`.
+   - **Factory-Reset Ring:** `BLEEngine.provisionAuthKey(_:)` writes Opcode `0x24` (`[0x24, 0x10, <16B key>]`) to `98ed0002`, updates the active in-memory key, and persists it in Apple Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
+4. **Timezone-Aware Clock Sync (`0x12`):** Encodes `[u64 LE unixSeconds, i8 timezoneOffsetHalfHours]` (computing `TimeZone.secondsFromGMT(for:) / 1800`).
+5. **Telemetry Aggregation (`RingTelemetry`):** Parses Oura opcode `0x0C` (battery percentage) and opcode `0x08` (firmware version `[a, b, c]`) as well as standard GATT `0x180F`/`0x2A19` and `0x180A`/`0x2A26` reads, publishing updates on `BLEEngine.telemetry`.
+6. **Paginated History Sync (`0x10`):** `requestHistorySync(startTimestamp:maxEventsPerPage:maxPages:)` sends `0x10` (`[u32 LE startTimestamp, u8 maxEvents (default 16), i32 LE flags (-1)]`), advancing page-by-page across MTU-fragmented notifications up to `maxPages` (default `32`) until receiving a `0x10` terminator (`[0x10, 0x01, 0x00]`) or idle timeout (`1.5 s`).
+7. **Background State Restoration:** `BLEEngine.start(restoreIdentifier: "OpenRingCentralRestoreID")` initializes `CBCentralManager` with a restoration identifier; full background wake & buffer-drain lifecycle validation is scheduled for **Phase 8**.
+
+### 2.3 Wire Framing, Packet Reassembly & Event Tag Catalog (`DEC-010`)
+
+All Oura protocol commands, responses, and history events share a uniform Length-Prefixed TLV framing transmitted over BLE GATT notifications (relying on BLE link-layer CRC-24 for transport integrity rather than an application-layer `SOF 0xAA` or CRC-16 trailer):
+
+```text
+ 0                   1                   2 ... (2 + Length - 1)
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|   Tag (1B)    |  Length (1B)  |       Payload (Length B)      |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+```
+
+- **Control / Response Frames (`Tag < 0x41`):** `0x08` (firmware), `0x0C` (battery), `0x10` (history sync control/terminator), `0x12` (time sync), `0x22` (feature mode), `0x24` (set auth key), `0x2F` (extended auth sub-opcodes `0x2B`/`0x2C`/`0x2D`/`0x2E`).
+- **History Telemetry Events (`Tag >= 0x41`):** The first 4 bytes of `Payload` are `timestampDeciseconds: UInt32` (little-endian, 1/10th-second ticks since ring epoch), followed by the event-specific body (`rawBody`). Multiple frames may be concatenated into one BLE notification or split arbitrarily across MTU boundaries (`20–512` bytes).
+
+#### Swift 6 Packet Reassembly Actor (`Sources/OpenRingCore/Engine/PacketReassemblyEngine.swift`)
+
+```swift
+import Foundation
+
+public actor PacketReassemblyEngine {
+    private var buffer = Data()
+    private var totalBytesIngested: Int = 0
+    private var totalPacketsExtracted: Int = 0
+    private var totalEventsExtracted: Int = 0
+
+    public init() {}
+
+    /// Ingests a raw chunk from a CoreBluetooth notification and extracts all complete `[Tag, Len, Payload]` frames.
+    public func ingestChunk(_ chunk: Data) -> [Packet] {
+        buffer.append(chunk)
+        totalBytesIngested += chunk.count
+
+        var extractedPackets: [Packet] = []
+        var index = buffer.startIndex
+
+        while index + 2 <= buffer.endIndex {
+            let tag = buffer[index]
+            let declaredLen = Int(buffer[index + 1])
+            let payloadStart = index + 2
+            let frameEnd = payloadStart + declaredLen
+
+            guard frameEnd <= buffer.endIndex else {
+                break // Incomplete frame; wait for subsequent MTU notifications
+            }
+
+            let payload = buffer.subdata(in: payloadStart..<frameEnd)
+            extractedPackets.append(Packet(tag: tag, payload: payload))
+            totalPacketsExtracted += 1
+            index = frameEnd
+        }
+
+        if index > buffer.startIndex {
+            buffer.removeSubrange(buffer.startIndex..<index)
+        }
+        return extractedPackets
+    }
+
+    public func ingestAndExtractEvents(_ chunk: Data) -> [RingEvent] {
+        let packets = ingestChunk(chunk)
+        let events = packets.compactMap { packet -> RingEvent? in
+            guard packet.isHistoryEvent else { return nil }
+            return RingEvent.from(packet: packet)
+        }
+        totalEventsExtracted += events.count
+        return events
+    }
+
+    public func reset() {
+        buffer.removeAll()
+    }
+}
+```
+
+#### Event Tag Decoder Catalog (`RingEvent.swift` & `RawTagSummary`)
+
+| Tag (Hex) | Event Name | Decoding Status (`v0.1-testable`) | Binary Payload Layout (after 4B LE `timestampDeciseconds`) |
+| :--- | :--- | :--- | :--- |
+| `0x41` | `ring_start` | **Decoded** | `[u32 LE reason][u8 unknown][fw a.b.c][bootloader a.b.c][api a.b.c]` |
+| `0x42` | `time_sync` | **Decoded** | `[u32 LE unixSeconds]` — anchors ring deciseconds to real Unix epoch ms |
+| `0x46`, `0x69`, `0x75` | `temp_event`, `temp_period`, `sleep_temp` | **Decoded** | Series of `i16` LE centi-degrees Celsius ($\text{val} / 100.0\,^\circ\text{C}$, filtered to $[-40, 85]\,^\circ\text{C}$) |
+| `0x5D` | `hrv_event` | **Decoded** | Pairs of `[u8 avg_hr_bpm, u8 avg_rmssd_ms]` per 5-minute window |
+| `0x4B`, `0x4E`, `0x5A` | `sleep_phase_info`, `sleep_phase_details`, `sleep_phase_data` | **Decoded** | Packed 2-bit hypnogram codes (**4 stages per byte**, bits `0..1`, `2..3`, `4..5`, `6..7`: Deep, Light, REM, Awake) |
+| `0x80` | `green_ibi_quality` | **Decoded** | Byte pairs: `ibi_ms = (b1 & 0x07) | (b0 << 3)`, `quality = (b1 >> 3) & 0x03` |
+| `0x47`, `0x6B`, `0x72` | `motion_event`, `motion_period`, `sleep_acm_period` | **Decoded** | Scaled per-byte accelerometer motion intensity values |
+| `0x44`, `0x60` | `ibi_event`, `ibi_and_amplitude` | **`.raw` (Phase 8 Triage)** | Persisted losslessly in `raw_ingestion_log`; surfaced in Raw Event Tag Inspector |
+| `0x6F`, `0x70` | `spo2_event`, `spo2_event_alt` | **`.raw` (Phase 8 Triage)** | Persisted losslessly in `raw_ingestion_log`; surfaced in Raw Event Tag Inspector |
+| `0x49`, `0x4C`, `0x4F`, `0x58` | `sleep_summary_1..4` | **`.raw` (Phase 8 Triage)** | Persisted losslessly in `raw_ingestion_log`; surfaced in Raw Event Tag Inspector |
+| Any other `>= 0x41` | `unknown_0xXX` | **`.raw` (Lossless)** | Never dropped; logged raw for post-T5 reverse engineering |
+
+### 2.4 `SyncCoordinator`: Timestamp Anchoring, 4-Stage Sleep Persistence & `syncCompletions`
+
+`SyncCoordinator` (`Sources/OpenRingStorage/SyncCoordinator.swift`) bridges `BLEEngine.events` to `DatabaseService` and `DailyEvaluationEngine`:
+
+1. **`0x42`-Anchored Timestamp Resolution:** Ring event headers carry 32-bit deciseconds since ring boot/epoch (which would decode to 1970/1975 if treated naively as Unix seconds). `SyncCoordinator` pre-scans incoming batches (and listens on live streams) for `.timeSync(unixSeconds:)` (`0x42`) anchor pairs and resolves every event via `RingEvent.anchoredTimestampMs(anchorRingDeciseconds:anchorUnixSeconds:)`:
+   $$\text{timestampMs} = \text{anchorUnixSeconds} \times 1000 + (\text{timestampDeciseconds} - \text{anchorRingDeciseconds}) \times 100$$
+   When no `0x42` anchor has arrived yet, `SyncCoordinator` establishes a host wall-clock fallback anchor so timestamps remain anchored to current local time (never 1970/1975) and logs anchor/drift telemetry to `DiagnosticLogger`.
+2. **4-Stage-Per-Byte Hardware Sleep Consolidation:** `SleepSessionAccumulator` consumes all 4 decoded stages from every byte of `0x4B`/`0x4E`/`0x5A` packets, indexing each 5-minute (`300 s`) epoch without dropping stages, computing exact stage durations (`deepSleepSeconds`, `remSleepSeconds`, `lightSleepSeconds`, `awakeSeconds`, `efficiencyRatio`), and persisting the ordered `[SleepStage]` array to `sleep_episodes.sleepStagesEncoded`. `SleepArchitectureView` plots these hardware stages directly (with a Hardware vs Heuristic badge) and falls back to `SignalProcessor.classifySleepStageHeuristic` only when `sleepStages` is nil or empty.
+3. **Transactional Batching & Debounced Stream Completion (`syncCompletions`):** `processEvents(_:)` commits all raw packets, biometrics, temperatures, and consolidated sleep episodes in a single atomic SQLite transaction (`database.saveSyncBatch(...)`) and evaluates each affected sleep session once. Live `startSync(from:)` streams debounce idle bursts (`streamFlushDebounceNanoseconds = 500_000_000`, 500 ms) before evaluating dirty sessions and emitting a `SyncCompletionEvent(completedAt:eventsProcessed:evaluationDate:)` on `syncCompletions: AsyncStream<SyncCompletionEvent>`. `MainTabView` subscribes to `syncCompletions` to refresh all 4 tabs automatically.
+
+---
+
+## 3. Data Architecture: Native SQLite3 WAL Schema Design (`DEC-015`)
+
+OpenRing uses Apple's native `libsqlite3` C-API (`import SQLite3`) inside the isolated `DatabaseService` actor (`Sources/OpenRingStorage/DatabaseService.swift`), with **zero external package dependencies** (superseding the earlier `GRDB.swift` draft).
+
+Connections are opened with `SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX` (or `:memory:` for unit tests) and configured with:
+
+```sql
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+-- Plus sqlite3_busy_timeout(db, 5000)
+```
+
+### Schema Migrations (`v1_initial_schema` & `v2_testable_columns`)
+
+Migrations are tracked in `schema_migrations` and executed transactionally with automatic rollback on failure. Migration `v2_testable_columns` uses `PRAGMA table_info(...)` column checks so both fresh installs and upgrades from existing `v1` databases are idempotent.
+
+```sql
+-- Migration Tracking Table
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version TEXT PRIMARY KEY,
+    applied_at INTEGER NOT NULL
+);
+
+-- =========================================================================
+-- Migration v1_initial_schema
+-- =========================================================================
+
+-- 1. Raw Ingestion Stream Log (Immutable lossless audit trail of BLE events)
+CREATE TABLE IF NOT EXISTS raw_ingestion_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    receivedTimestamp INTEGER NOT NULL, -- Unix Epoch ms
+    packetType INTEGER NOT NULL,        -- Oura tag byte (e.g. 0x5D, 0x46, 0x4B)
+    sequenceId INTEGER NOT NULL,
+    framePayload BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_raw_sequence
+    ON raw_ingestion_log (sequenceId, receivedTimestamp);
+
+-- 2. High-Frequency Parsed Biometrics (5-Minute Windows)
+CREATE TABLE IF NOT EXISTS biometric_samples (
+    timestamp INTEGER PRIMARY KEY,      -- Anchored Unix Epoch ms
+    heartRateBpm REAL NOT NULL,
+    rmssdMs REAL NOT NULL,
+    motionIntensity REAL NOT NULL,
+    ppgSignalQuality REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_samples_timestamp
+    ON biometric_samples (timestamp);
+
+-- 3. Nocturnal Skin Temperature Telemetry
+CREATE TABLE IF NOT EXISTS temperature_telemetry (
+    timestamp INTEGER PRIMARY KEY,      -- Anchored Unix Epoch ms
+    rawCelsius REAL NOT NULL,
+    baselineOffsetCelsius REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_temp_timestamp
+    ON temperature_telemetry (timestamp);
+
+-- 4. Consolidated Sleep Episodes (with v2 hardware stage column)
+CREATE TABLE IF NOT EXISTS sleep_episodes (
+    sessionId TEXT PRIMARY KEY,
+    startTime INTEGER NOT NULL,         -- Anchored Unix Epoch ms
+    endTime INTEGER NOT NULL,           -- Anchored Unix Epoch ms
+    durationSeconds INTEGER NOT NULL,
+    efficiencyRatio REAL NOT NULL,
+    deepSleepSeconds INTEGER NOT NULL,
+    remSleepSeconds INTEGER NOT NULL,
+    lightSleepSeconds INTEGER NOT NULL,
+    awakeSeconds INTEGER NOT NULL,
+    lowestHeartRate INTEGER NOT NULL,
+    averageHeartRate REAL NOT NULL,
+    averageRmssd REAL NOT NULL,
+    temperatureDeviation REAL NOT NULL,
+    sleepStagesEncoded TEXT             -- Added by v2_testable_columns (encoded [SleepStage])
+);
+CREATE INDEX IF NOT EXISTS idx_sleep_start ON sleep_episodes (startTime);
+CREATE INDEX IF NOT EXISTS idx_sleep_end   ON sleep_episodes (endTime);
+
+-- 5. Daily Evaluated Scores, 14-Day EMA Baselines & AI Synthesis
+CREATE TABLE IF NOT EXISTS daily_evaluations (
+    evaluationDate TEXT PRIMARY KEY,    -- ISO 8601 local wake date: 'YYYY-MM-DD'
+    readinessScore INTEGER NOT NULL,
+    sleepScore INTEGER NOT NULL,
+    rhrBaseline REAL NOT NULL,
+    hrvBaseline REAL NOT NULL,
+    temperatureBaseline REAL,           -- Added by v2_testable_columns (14-day rolling EMA °C)
+    aiSynthesisMarkdown TEXT,
+    aiModelTag TEXT,
+    generatedAt INTEGER NOT NULL        -- Unix Epoch ms
+);
+```
+
+### Key `DatabaseService` Queries & Transactional Guarantees
+
+- **Savepoint-Safe Transactions:** `beginTransaction()`, `commitTransaction()`, `rollbackTransaction()`, and `performTransaction(_:)` track nesting depth (issuing `BEGIN TRANSACTION` / `COMMIT` / `ROLLBACK` at depth 0 and `SAVEPOINT sp_N` / `RELEASE SAVEPOINT` / `ROLLBACK TO` when nested). `saveSyncBatch(rawPackets:biometrics:temperatures:sleepEpisodes:)` persists an entire sync burst atomically.
+- **Date-Matched Primary Sleep Lookup:** `fetchSleepEpisode(forDate:timeZone:)` matches episodes whose local wake-up date equals `"YYYY-MM-DD"` and selects the longest duration episode so daytime naps never displace primary nocturnal sleep on the dashboard or in AI prompts.
+- **Raw Event Tag Inspector Queries:**
+  - `fetchRawTagSummaries() -> [RawTagSummary]`: Aggregates `raw_ingestion_log` by `packetType`, returning event counts, latest timestamp, latest 32-byte lowercase hex preview (`RawIngestionRecord.formatHexPreview`), human-readable tag name, and `isRecognized` classification (`RawTagSummary.tagMetadata(for:)`).
+  - `fetchRecentRawEvents(limit: Int = 50) -> [RawIngestionRecord]`: Returns the most recent persisted packets with formatted `hexPayload` previews for live triage in `SettingsView`.
+- **Verified Query Performance:** 30-day 5-minute range query (`8,640` samples) verified at **`~0.72 ms`** (well inside the `< 10 ms` NFR target).
+
+---
+
+## 4. Local Analytics Engine & Edge AI Architecture
+
+The Analytics Engine processes telemetry in two stages: deterministic signal processing (DSP) in `SignalProcessor` and `DailyEvaluationEngine` to compute physiological baselines and scores, followed by foreground-gated LLM synthesis in `LLMInferenceService`.
+
+### 4.1 Deterministic DSP & Scoring Formulations (`DEC-016`)
+
+1. **HRV (rMSSD) Calculation:** Given a series of artifact-filtered inter-beat intervals $IBI = [x_1, x_2, \dots, x_N]$ in milliseconds:
+   $$\text{rMSSD} = \sqrt{\frac{1}{N-1}\sum_{i=1}^{N-1}(x_{i+1}-x_i)^2}$$
+   *Filtering Condition:* Intervals where $|x_{i+1}-x_i| > 300\text{ ms}$ or values outside $350\text{ ms} \le x_i \le 1800\text{ ms}$ are rejected as motion or ectopic artifacts.
+
+2. **Sleep Score ($S_{\text{sleep}} \in [0, 100]$, `DEC-016`):**
+   $$S_{\text{sleep}} = P_{\text{duration}} + P_{\text{efficiency}} + P_{\text{deep}} + P_{\text{rem}}$$
+   - **Duration (35 pts):** Linear up to $\ge 7\text{ hours}$ (`420 min`).
+   - **Efficiency (30 pts):** Asleep time / time in bed; full `30 pts` at $\ge 85\%$.
+   - **Deep Sleep (20 pts):** Full `20 pts` at $\ge 90\text{ min}$.
+   - **REM Sleep (15 pts):** Full `15 pts` at $\ge 90\text{ min}$.
+
+3. **Readiness Score ($S_{\text{readiness}} \in [0, 100]$):** Computed via a multi-factor penalty model against 14-day rolling exponential moving averages (`rhrBaseline`, `hrvBaseline`, `temperatureBaseline`):
+   $$S_{\text{readiness}} = 100 - \left(0.35 \cdot \Delta\text{RHR} + 0.35 \cdot \Delta\text{HRV} + 0.15 \cdot \Delta\text{Temp} + 0.15 \cdot (100 - E_{\text{sleep}})\right)$$
+   Where:
+   - $\Delta\text{RHR} = \max\left(0, \frac{\text{RHR}_{\text{night}} - \text{RHR}_{\text{baseline}}}{\text{RHR}_{\text{baseline}}}\right) \times 100$
+   - $\Delta\text{HRV} = \max\left(0, \frac{\text{HRV}_{\text{baseline}} - \text{HRV}_{\text{night}}}{\text{HRV}_{\text{baseline}}}\right) \times 100$
+   - $\Delta\text{Temp} = \max\left(0, \frac{T_{\text{deviation}} - 0.50\,^\circ\text{C}}{0.10\,^\circ\text{C}}\right) \times 10$
+   - $E_{\text{sleep}} = \text{Sleep Efficiency Percentage } (0–100\%)$
+
+4. **Rolling 14-Day Thermal EMA & Evaluation Isolation (`DailyEvaluationEngine`):**
+   - `temperatureBaseline` is updated nightly via a 14-day EMA from raw nocturnal skin temperatures (`temperature_telemetry.rawCelsius`) and persisted on `daily_evaluations` (falling back to `33.0°C` only when raw temperatures are absent).
+   - **Daytime Nap Guard:** Shorter episodes on the same wake-up date never overwrite the daily evaluation of a longer primary nocturnal sleep episode (`minimumPrimarySleepSeconds = 10_800`).
+   - **Same-Day AI Preservation:** Re-evaluating a date preserves only `existingToday?.aiSynthesisMarkdown` and `aiModelTag` — prior days' AI syntheses are never copied forward onto a new day.
+
+### 4.2 Edge LLM Prompting, Dual-Backend Service & `v0.1-testable` vs Phase 6B
+
+#### System Prompt & Biometric Table (`PromptBuilder.swift`)
+
+`PromptBuilder.buildPrompt(evaluation:episode:)` formats Llama-3.2 special tokens and enforces non-diagnostic wellness boundaries (`DEC-005`). When `episode == nil` (or RHR/HRV is missing), affected rows safely render `"N/A (No sleep episode synced)"` / `"Unavailable"` rather than fabricated zeros.
+
+```text
+<|begin_of_text|><|start_header_id|>system<|end_header_id|>
+You are the OpenRing Local Engine, an offline physiological analysis system.
+You specialize in sports science, autonomic nervous system balance, and sleep hygiene.
+Synthesize the user's daily metrics objectively without diagnostic claims or clinical hedging.
+Structure your analysis into three concise paragraphs:
+1. Autonomic Load: Interpret resting heart rate and HRV relative to baseline.
+2. Sleep Architecture: Assess deep, REM, and total duration against recovery needs.
+3. Actionable Recovery Protocol: Provide recommendations for training pacing and rest.
+Keep the total output under 140 words.<|eot_id|>
+<|start_header_id|>user<|end_header_id|>
+Computed Biometric Status:
+| Metric | Last Night | 14-Day Baseline | Status Delta |
+|---|---|---|---|
+| Resting Heart Rate (RHR) | 61 bpm | 53 bpm | Elevated (+8 bpm) |
+| HRV (rMSSD) | 32 ms | 54 ms | Suppressed (-40.7%) |
+| Total Sleep Duration | 5h 50m | 7h 00m (Target) | Deficit (-70m) |
+| Sleep Efficiency | 82.5% | 85% (Target) | Low (-2.5%) |
+| Deep Sleep Duration | 38 min | 90 min (Target) | Low (-52 min) |
+| REM Sleep Duration | 72 min | 90 min (Target) | Low (-18 min) |
+| Thermal Deviation | +0.55 C | 0.00 C | Elevated (Strain) |
+| Readiness Index | 54 / 100 | 85 / 100 | Critical Recovery |
+| Sleep Score | 68 / 100 | 85 / 100 | Fragmented Rest |
+
+Generate recovery synthesis.<|eot_id|>
+<|start_header_id|>assistant<|end_header_id|>
+```
+
+#### Dual-Backend Inference Architecture (`OpenRingAI`)
+
+`LLMInferenceService` (`Sources/OpenRingAI/Service/LLMInferenceService.swift`) wraps an abstract `InferenceBackend` actor protocol (`isLoaded`, `modelTag`, `isSimulated`, `backendDisplayName`, `loadModel(at:)`, `unloadModel()`, `generate(prompt:maxTokens:)`) and enforces:
+
+- **Foreground-Only Jetsam Gate:** Both `loadModel(at:)` and `synthesizeDailyRecovery(for:maxTokens:)` / `streamCustomPrompt(_:maxTokens:)` throw `InferenceError.backgroundExecutionBlocked` whenever `isForeground == false`. `OpenRingApp` forwards `@Environment(\.scenePhase)` to `setForeground(_:)` and observes `UIApplication.didReceiveMemoryWarningNotification` to invoke `unloadModel()`.
+- **Deadlock-Safe Concurrency:** Generation-scoped `beginGeneration()` / `finishGeneration(_:)` clears `isBusy` cleanly on throws, cancellations (`onTermination`), and normal completion.
+- **Pre-`finish()` SQLite Persistence:** `synthesizeDailyRecovery(for:)` fetches the date-matched `SleepEpisodeRecord` (`database.fetchSleepEpisode(forDate:)`), streams tokens, commits the updated `DailyEvaluationRecord` (preserving `temperatureBaseline` and refreshing `generatedAt`), and clears `isBusy` **before** calling `continuation.finish()`.
+- **Honest Backend Metadata (`backendStatus()`):** Surfaces `(modelTag, displayName, isSimulated, isLoaded)` directly to `CoachViewModel` and `SettingsViewModel`.
+
+| Component | Current Status (`v0.1-testable`) | Deferred Phase 6B Target |
+| :--- | :--- | :--- |
+| **`MockInferenceBackend`** | **Active in `OpenRingApp` & Tests.** `modelTag = "simulated-mock-v0.1"`, `isSimulated = true`, `backendDisplayName = "Simulated AI (Mock Backend — On-Device llama.cpp Deferred)"`. Explicitly flagged with a simulated-AI banner in `RecoveryCoachView` and `SettingsView`. | Retained exclusively for sub-second hermetic unit/CI testing (`DEC-017`). |
+| **`LlamaCppBackend`** | **Phase 6A Scaffold Stub (`isSimulated = true`).** Validates `.gguf` file paths and implements the `InferenceBackend` contract without linking native C++ `llama.cpp`. | Links `llama.cpp` + Metal GPU backend to load `Llama-3.2-3B-Instruct-Q4_K_M.gguf` (`~2.02 GB` disk via [`scripts/download_model.sh`](scripts/download_model.sh), `~1.85–2.2 GB` peak foreground RAM, `isSimulated = false`). |
+| **Xcode Bundle Packaging** | Mandatory `.gguf` Copy Bundle Resources entry removed from `OpenRing.xcodeproj` so physical iPhone deployment succeeds out of the box with zero downloads (`DEC-019`). | Re-enable optional/bundled `.gguf` packaging once native Metal inference is integrated and benchmarked on iPhone 16 hardware. |
+
+---
+
+## 5. Security, Observability, Reliability & Phase 8 Deferred Scope
+
+### 5.1 Keychain Persistence & Offline Diagnostics (`DEC-019`)
+
+- **`KeychainAuthKeyStore` (`Sources/OpenRingCore/Crypto/KeychainAuthKeyStore.swift`):** Stores and retrieves the 16-byte AES-128 Oura authentication key via Apple `SecItemCopyMatching` / `SecItemAdd` / `SecItemUpdate` / `SecItemDelete` under `kSecClassGenericPassword` with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` (never synced to iCloud Keychain, preserving local device sovereignty). `OpenRingApp` calls `loadOrCreateKey()` at startup so both imported hex keys and `0x24`-provisioned keys persist across force-quit and relaunch.
+- **`DiagnosticLogger` (`Sources/OpenRingCore/Diagnostics/DiagnosticLogger.swift`):** Isolated Swift 6 actor implementing a bounded 500-entry in-memory ring buffer across five subsystems (`BLEEngine`, `SyncCoordinator`, `DatabaseService`, `LLMInferenceService`, `OpenRingApp`) with ISO-8601 formatted text export (`exportText(subsystem:)`) and zero disk/network exfiltration.
+- **In-App Inspection (`SettingsView`):** Exposes **Local Diagnostic Logs & Raw Packets**, pairing live subsystem-filtered log viewing/copy/share with `DatabaseService.fetchRawTagSummaries()` and `fetchRecentRawEvents(limit:)` so physical ring captures and unknown binary tags can be triaged entirely offline.
+
+### 5.2 Reliability, Security & Edge Case Matrix
+
+| Operational Fault Vector | Underlying Cause | Mitigation Strategy | Implementation Status |
+| :--- | :--- | :--- | :--- |
+| **Out-of-Memory (Jetsam) Termination** | Edge AI allocates memory concurrently with background BLE tasks or under system memory pressure. | **Execution Gating & Memory Pressure Unload:** `LLMInferenceService` rejects `loadModel` and synthesis when `isForeground == false` (`@Environment(\.scenePhase)`); `didReceiveMemoryWarningNotification` calls `unloadModel()`. | **Implemented (`v0.1-testable`)**; re-benchmark with real `~1.85–2.2 GB` weights in **Phase 6B**. |
+| **Characteristic Discovery Race & Auth Loop** | CoreBluetooth delivers `writeUUID`/`notifyUUID` discovery and notify-enable callbacks out of order. | **Readiness Gate:** `BLEEngine` waits until `isWriteReady && isNotifyReady && isNotifyEnabled && !didStartAuthForConnection` before sending `[0x2F, 0x01, 0x2B]`. | **Implemented (`v0.1-testable`)**. |
+| **Unanchored Ring Epoch Timestamps** | Oura ring deciseconds reflect ring uptime/epoch rather than Unix wall clock. | **`0x42` Time-Sync Anchoring:** `SyncCoordinator` anchors via `.timeSync` (`0x42`) with batch pre-scan and host wall-clock fallback, preventing 1970/1975 records. | **Implemented (`v0.1-testable`)**. |
+| **Unknown Firmware Event Tags** | Oura Gen 3/4/5 firmware emits tags not yet structurally decoded (`0x44`, `0x60`, `0x6F`, `0x70`, `0x49`, `0x4C`, `0x4F`, `0x58`, etc.). | **Lossless Raw Archival & Inspector:** Every packet body is persisted to `raw_ingestion_log` before typed decoding and surfaced via `RawTagSummary` for T5 hardware capture triage. | **Archival & Inspector Implemented (`v0.1-testable`)**; additional binary decoders deferred to **Phase 8**. |
+| **Mid-Transfer Disconnections** | RF interference or ring moved out of BLE range during `0x10` paginated flash draining. | **Pointer-Safe ACK Protocol:** Only advance/acknowledge the ring's flash read pointer after atomic SQLite WAL commit so reconnections resume cleanly without gaps. | **Deferred to Phase 8** (`v0.1-testable` resets reassembly/pagination cleanly on disconnect). |
+| **Background State Restoration** | iOS suspends or evicts the app between overnight proximity syncs. | **`centralManager(_:willRestoreState:)` Lifecycle:** Restore bonded peripherals, reconnect, and complete `< 30 s` background flushes within `30–60 MB` RAM. | **Scaffolded (`OpenRingCentralRestoreID`); full validation deferred to Phase 8.** |
+| **Local Storage & Network Hardening** | Physical device extraction or unintended OS-level network linkage. | **Encryption at Rest & Sandbox Audit:** Validate iOS Data Protection / SQLCipher encryption at rest for `openring.sqlite`, strip/audit runtime network entitlements, and verify zero sockets in release binaries. | **Static zero-network code verified (`v0.1-testable`)**; encryption at rest & runtime sandbox audit **deferred to Phase 8**. |
+
+---

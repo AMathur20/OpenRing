@@ -52,41 +52,93 @@ public enum PromptBuilder {
         evaluation: DailyEvaluationRecord,
         episode: SleepEpisodeRecord?
     ) -> String {
-        let rhrNight = episode?.lowestHeartRate ?? Int(round(evaluation.rhrBaseline))
-        let rhrBase = Int(round(evaluation.rhrBaseline))
-        let rhrDelta = rhrNight - rhrBase
-        let rhrDeltaStr = rhrDelta > 0 ? "Elevated (+\(rhrDelta) bpm)" : (rhrDelta < 0 ? "Favorable (\(rhrDelta) bpm)" : "Nominal (0 bpm)")
+        let missingEpisodeValue = "N/A (No sleep episode synced)"
+        let unavailableDelta = "Unavailable"
         
-        let hrvNight = episode?.averageRmssd ?? evaluation.hrvBaseline
-        let hrvBase = max(1.0, evaluation.hrvBaseline)
-        let hrvPctDelta = ((hrvNight - hrvBase) / hrvBase) * 100.0
-        let hrvDeltaStr: String
-        if hrvPctDelta <= -15.0 {
-            hrvDeltaStr = String(format: "Suppressed (%.1f%%)", hrvPctDelta)
-        } else if hrvPctDelta >= 15.0 {
-            hrvDeltaStr = String(format: "Elevated (+%.1f%%)", hrvPctDelta)
+        let rhrBase = Int(round(evaluation.rhrBaseline))
+        let rhrLastNightStr: String
+        let rhrDeltaStr: String
+        if let episode, episode.lowestHeartRate > 0 {
+            let rhrNight = episode.lowestHeartRate
+            let rhrDelta = rhrNight - rhrBase
+            rhrLastNightStr = "\(rhrNight) bpm"
+            rhrDeltaStr = rhrDelta > 0 ? "Elevated (+\(rhrDelta) bpm)" : (rhrDelta < 0 ? "Favorable (\(rhrDelta) bpm)" : "Nominal (0 bpm)")
         } else {
-            hrvDeltaStr = String(format: "Balanced (%.1f%%)", hrvPctDelta)
+            rhrLastNightStr = missingEpisodeValue
+            rhrDeltaStr = unavailableDelta
         }
         
-        let durationSec = episode?.durationSeconds ?? 0
-        let durHours = durationSec / 3600
-        let durMins = (durationSec % 3600) / 60
-        let targetDurSec = 25200 // 7 hours
-        let durDeltaMin = (durationSec - targetDurSec) / 60
-        let durDeltaStr = durDeltaMin >= 0 ? "Optimal (+\(durDeltaMin)m)" : "Deficit (\(durDeltaMin)m)"
+        let hrvBase = max(1.0, evaluation.hrvBaseline)
+        let hrvLastNightStr: String
+        let hrvDeltaStr: String
+        if let episode, episode.averageRmssd > 0 {
+            let hrvNight = episode.averageRmssd
+            let hrvPctDelta = ((hrvNight - hrvBase) / hrvBase) * 100.0
+            hrvLastNightStr = "\(Int(round(hrvNight))) ms"
+            if hrvPctDelta <= -15.0 {
+                hrvDeltaStr = String(format: "Suppressed (%.1f%%)", hrvPctDelta)
+            } else if hrvPctDelta >= 15.0 {
+                hrvDeltaStr = String(format: "Elevated (+%.1f%%)", hrvPctDelta)
+            } else {
+                hrvDeltaStr = String(format: "Balanced (%.1f%%)", hrvPctDelta)
+            }
+        } else {
+            hrvLastNightStr = missingEpisodeValue
+            hrvDeltaStr = unavailableDelta
+        }
         
-        let deepMin = (episode?.deepSleepSeconds ?? 0) / 60
-        let deepDeltaMin = deepMin - 90
-        let deepDeltaStr = deepDeltaMin >= 0 ? "Optimal (+\(deepDeltaMin) min)" : "Low (\(deepDeltaMin) min)"
+        let durationValueStr: String
+        let durationDeltaStr: String
+        let efficiencyValueStr: String
+        let efficiencyDeltaStr: String
+        let deepValueStr: String
+        let deepDeltaStr: String
+        let remValueStr: String
+        let remDeltaStr: String
+        let tempValueStr: String
+        let tempStatusStr: String
         
-        let remMin = (episode?.remSleepSeconds ?? 0) / 60
-        let remDeltaMin = remMin - 90
-        let remDeltaStr = remDeltaMin >= 0 ? "Optimal (+\(remDeltaMin) min)" : "Low (\(remDeltaMin) min)"
-        
-        let tempDev = episode?.temperatureDeviation ?? 0.0
-        let tempDevStr = tempDev > 0 ? String(format: "+%.2f C", tempDev) : String(format: "%.2f C", tempDev)
-        let tempStatusStr = tempDev >= 0.50 ? "Elevated (Strain)" : (tempDev <= -0.50 ? "Suppressed" : "Optimal (Nominal)")
+        if let episode {
+            let durationSec = episode.durationSeconds
+            let durHours = durationSec / 3600
+            let durMins = (durationSec % 3600) / 60
+            let targetDurSec = 25200 // 7 hours
+            let durDeltaMin = (durationSec - targetDurSec) / 60
+            durationValueStr = "\(durHours)h \(durMins)m"
+            durationDeltaStr = durDeltaMin >= 0 ? "Optimal (+\(durDeltaMin)m)" : "Deficit (\(durDeltaMin)m)"
+            
+            let effPct = episode.efficiencyRatio * 100.0
+            let effDeltaPct = effPct - 85.0
+            efficiencyValueStr = String(format: "%.1f%%", effPct)
+            efficiencyDeltaStr = effDeltaPct >= 0
+                ? String(format: "Optimal (+%.1f%%)", effDeltaPct)
+                : String(format: "Low (%.1f%%)", effDeltaPct)
+            
+            let deepMin = episode.deepSleepSeconds / 60
+            let deepDeltaMin = deepMin - 90
+            deepValueStr = "\(deepMin) min"
+            deepDeltaStr = deepDeltaMin >= 0 ? "Optimal (+\(deepDeltaMin) min)" : "Low (\(deepDeltaMin) min)"
+            
+            let remMin = episode.remSleepSeconds / 60
+            let remDeltaMin = remMin - 90
+            remValueStr = "\(remMin) min"
+            remDeltaStr = remDeltaMin >= 0 ? "Optimal (+\(remDeltaMin) min)" : "Low (\(remDeltaMin) min)"
+            
+            let tempDev = episode.temperatureDeviation
+            tempValueStr = tempDev > 0 ? String(format: "+%.2f C", tempDev) : String(format: "%.2f C", tempDev)
+            tempStatusStr = tempDev >= 0.50 ? "Elevated (Strain)" : (tempDev <= -0.50 ? "Suppressed" : "Optimal (Nominal)")
+        } else {
+            durationValueStr = missingEpisodeValue
+            durationDeltaStr = unavailableDelta
+            efficiencyValueStr = missingEpisodeValue
+            efficiencyDeltaStr = unavailableDelta
+            deepValueStr = missingEpisodeValue
+            deepDeltaStr = unavailableDelta
+            remValueStr = missingEpisodeValue
+            remDeltaStr = unavailableDelta
+            tempValueStr = missingEpisodeValue
+            tempStatusStr = unavailableDelta
+        }
         
         let readinessTier: String
         switch evaluation.readinessScore {
@@ -106,12 +158,13 @@ public enum PromptBuilder {
         return """
         | Metric | Last Night | 14-Day Baseline | Status Delta |
         |---|---|---|---|
-        | Resting Heart Rate (RHR) | \(rhrNight) bpm | \(rhrBase) bpm | \(rhrDeltaStr) |
-        | HRV (rMSSD) | \(Int(round(hrvNight))) ms | \(Int(round(hrvBase))) ms | \(hrvDeltaStr) |
-        | Total Sleep Duration | \(durHours)h \(durMins)m | 7h 00m (Target) | \(durDeltaStr) |
-        | Deep Sleep Duration | \(deepMin) min | 90 min (Target) | \(deepDeltaStr) |
-        | REM Sleep Duration | \(remMin) min | 90 min (Target) | \(remDeltaStr) |
-        | Thermal Deviation | \(tempDevStr) | 0.00 C | \(tempStatusStr) |
+        | Resting Heart Rate (RHR) | \(rhrLastNightStr) | \(rhrBase) bpm | \(rhrDeltaStr) |
+        | HRV (rMSSD) | \(hrvLastNightStr) | \(Int(round(hrvBase))) ms | \(hrvDeltaStr) |
+        | Total Sleep Duration | \(durationValueStr) | 7h 00m (Target) | \(durationDeltaStr) |
+        | Sleep Efficiency | \(efficiencyValueStr) | 85% (Target) | \(efficiencyDeltaStr) |
+        | Deep Sleep Duration | \(deepValueStr) | 90 min (Target) | \(deepDeltaStr) |
+        | REM Sleep Duration | \(remValueStr) | 90 min (Target) | \(remDeltaStr) |
+        | Thermal Deviation | \(tempValueStr) | 0.00 C | \(tempStatusStr) |
         | Readiness Index | \(evaluation.readinessScore) / 100 | 85 / 100 | \(readinessTier) |
         | Sleep Score | \(evaluation.sleepScore) / 100 | 85 / 100 | \(sleepTier) |
         """
@@ -129,6 +182,7 @@ public enum PromptBuilder {
               prompt.contains("Computed Biometric Status:"),
               prompt.contains("Resting Heart Rate (RHR)"),
               prompt.contains("HRV (rMSSD)"),
+              prompt.contains("Sleep Efficiency"),
               prompt.contains("without diagnostic claims") else {
             return false
         }

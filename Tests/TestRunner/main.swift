@@ -363,7 +363,7 @@ func runAllTests() async {
         assert(nonce.count == 15)
     }
     
-    await runTest("Synthetic full night stream parses through reassembly engine") {
+    await runTest("Synthetic full night stream parses through reassembly engine (190 events, today-anchored 0x42, 4-stage packing)") {
         let generator = MockDataGenerator()
         let stream = generator.generateFullNightStream()
         assert(!stream.isEmpty)
@@ -371,14 +371,41 @@ func runAllTests() async {
         let engine = PacketReassemblyEngine()
         let events = await engine.ingestAndExtractEvents(stream)
         
-        assert(events.count >= 200, "Should extract all night intervals")
+        assert(events.count == 190, "Expected 190 events (1 timeSync + 84 HRV + 84 temp + 21 sleep), got \(events.count)")
+        let timeSyncEvents = events.filter { $0.tag == 0x42 }
         let hrvEvents = events.filter { $0.tag == 0x5D }
         let tempEvents = events.filter { $0.tag == 0x46 }
         let sleepEvents = events.filter { $0.tag == 0x4B }
         
+        assert(timeSyncEvents.count == 1, "Expected 1 time-sync anchor event (0x42)")
         assert(hrvEvents.count == 84, "Expected 84 HRV 5-min intervals")
         assert(tempEvents.count == 84, "Expected 84 Temperature intervals")
-        assert(sleepEvents.count == 84, "Expected 84 Sleep hypnogram intervals")
+        assert(sleepEvents.count == 21, "Expected 21 four-stage-per-byte Sleep hypnogram packets, got \(sleepEvents.count)")
+        
+        // Verify 0x42 time-sync anchor carries a today-anchored non-zero Unix timestamp
+        if case .timeSync(let unixSeconds) = timeSyncEvents[0].payload {
+            assert(unixSeconds > 1_700_000_000, "0x42 anchor must be modern Unix time, got \(unixSeconds)")
+            let expectedStart = MockDataGenerator.defaultNightStartUnixSeconds()
+            assert(abs(Int64(unixSeconds) - Int64(expectedStart)) <= 86_400, "0x42 anchor must be anchored to today's wake window")
+        } else {
+            fatalError("Expected .timeSync payload on 0x42 event")
+        }
+        
+        // Verify 4-stage-per-byte packing yields exact 84 realistic epochs with zero spurious .deep padding
+        var allStages: [SleepStage] = []
+        for sleepEvent in sleepEvents {
+            if case .sleepPhases(let stages) = sleepEvent.payload {
+                assert(stages.count == 4, "Each 0x4B packet must unpack exactly 4 stages, got \(stages.count)")
+                allStages.append(contentsOf: stages)
+            } else {
+                fatalError("Expected .sleepPhases payload on 0x4B event")
+            }
+        }
+        assert(allStages.count == 84, "Expected 84 total sleep epochs (21 x 4), got \(allStages.count)")
+        assert(allStages.filter { $0 == .awake }.count == 5, "Expected 5 awake epochs")
+        assert(allStages.filter { $0 == .light }.count == 39, "Expected 39 light epochs")
+        assert(allStages.filter { $0 == .deep }.count == 20, "Expected 20 deep epochs (zero padding)")
+        assert(allStages.filter { $0 == .rem }.count == 20, "Expected 20 REM epochs")
     }
     
     await runTest("Challenge-response simulation round-trip") {
@@ -690,6 +717,33 @@ func runAllTests() async {
         assert(elapsedMs < 10.0, "Query latency exceeded 10ms budget: \(elapsedMs) ms")
     }
     
+    await runTest("RawTagSummary inspector distinguishes recognized vs unrecognized tags") {
+        let db = try DatabaseService(inMemory: true)
+        let nowMs: Int64 = 1_780_000_000_000
+        try await db.saveRawPackets([
+            RawIngestionRecord(receivedTimestamp: nowMs, packetType: 0x5D, sequenceId: 1, framePayload: Data([0x01, 0x02])),
+            RawIngestionRecord(receivedTimestamp: nowMs + 1000, packetType: 0x5D, sequenceId: 2, framePayload: Data([0x03, 0x04])),
+            RawIngestionRecord(receivedTimestamp: nowMs + 2000, packetType: 0x42, sequenceId: 3, framePayload: Data([0x10, 0x20, 0x30, 0x40])),
+            RawIngestionRecord(receivedTimestamp: nowMs + 3000, packetType: 0x99, sequenceId: 4, framePayload: Data([0xDE, 0xAD, 0xBE, 0xEF]))
+        ])
+        
+        let summaries = try await db.fetchRawTagSummaries()
+        assert(summaries.count == 3, "Expected 3 distinct raw tag summaries, got \(summaries.count)")
+        
+        let hrvSummary = summaries.first { $0.tag == 0x5D }
+        assert(hrvSummary?.count == 2, "Expected 2 0x5D packets")
+        assert(hrvSummary?.isRecognized == true, "0x5D must be recognized")
+        
+        let unknownSummary = summaries.first { $0.tag == 0x99 }
+        assert(unknownSummary?.count == 1, "Expected 1 0x99 packet")
+        assert(unknownSummary?.isRecognized == false, "0x99 must be flagged as unrecognized (.raw)")
+        assert(unknownSummary?.latestHexPreview == "de ad be ef", "Latest hex preview must contain space-separated raw bytes, got \(unknownSummary?.latestHexPreview ?? "nil")")
+        
+        let recent = try await db.fetchRecentRawEvents(limit: 2)
+        assert(recent.count == 2, "Expected 2 most recent raw events")
+        assert(recent[0].packetType == 0x99, "Most recent event should be 0x99")
+    }
+    
     // MARK: - [8] SyncCoordinator Event Ingestion Pipeline
     print("\n--- [8] SyncCoordinator Event Ingestion Pipeline ---")
     
@@ -727,28 +781,31 @@ func runAllTests() async {
         let rawLogs = try await db.fetchRawPackets(limit: 10)
         assert(rawLogs.count == 3, "All 3 events must be losslessly logged")
         
-        let biometrics = try await db.fetchBiometrics(from: 0, to: 50000000)
+        let biometrics = try await db.fetchBiometrics(from: 0, to: Int64.max)
         assert(biometrics.count == 1, "Expected 1 biometric record from HRV event")
+        assert(biometrics[0].timestamp > 1_700_000_000_000, "Host fallback timestamp must not be in 1970/1975")
         assert(biometrics[0].heartRateBpm == 54.0)
         assert(biometrics[0].rmssdMs == 62.0)
         
-        let temps = try await db.fetchTemperature(from: 0, to: 50000000)
+        let temps = try await db.fetchTemperature(from: 0, to: Int64.max)
         assert(temps.count == 1, "Expected 1 temperature record")
         assert(abs(temps[0].rawCelsius - 33.5) < 0.001)
         
-        let episodes = try await db.fetchSleepEpisodes(from: 0, to: 50000000)
+        let episodes = try await db.fetchSleepEpisodes(from: 0, to: Int64.max)
         assert(episodes.count == 1, "Expected 1 sleep episode")
+        assert(episodes[0].durationSeconds == 1200, "4 stages x 300s should be 1200s")
         assert(episodes[0].deepSleepSeconds == 300)
         assert(episodes[0].awakeSeconds == 300)
+        assert(episodes[0].sleepStages == [.deep, .light, .rem, .awake], "All 4 unpacked hardware sleep stages must be persisted")
     }
     
-    await runTest("SyncCoordinator ingests full synthetic night (252 events)") {
+    await runTest("SyncCoordinator ingests full synthetic night (190 events, today-anchored 0x42)") {
         let generator = MockDataGenerator()
         let fullNightStream = generator.generateFullNightStream()
         
         let reassembler = PacketReassemblyEngine()
         let events = await reassembler.ingestAndExtractEvents(fullNightStream)
-        assert(events.count >= 252, "Expected at least 252 night events")
+        assert(events.count == 190, "Expected 190 night events, got \(events.count)")
         
         let db = try DatabaseService(inMemory: true)
         let coordinator = SyncCoordinator(database: db)
@@ -756,16 +813,20 @@ func runAllTests() async {
         try await coordinator.processEvents(events)
         
         let processed = await coordinator.eventsProcessedCount
-        assert(processed == events.count, "Coordinator should process all events")
+        assert(processed == 190, "Coordinator should process all 190 events")
+        
+        let anchorUnix = await coordinator.anchorUnixSeconds
+        assert(anchorUnix != nil && anchorUnix! > 1_700_000_000, "Coordinator must record modern 0x42 Unix anchor")
         
         let allBiometrics = try await db.fetchBiometrics(from: 0, to: Int64.max)
         assert(allBiometrics.count == 84, "Expected 84 5-minute biometric intervals in DB")
+        assert(allBiometrics[0].timestamp == Int64(anchorUnix!) * 1000, "First biometric timestamp must match 0x42 anchor")
         
         let allTemps = try await db.fetchTemperature(from: 0, to: Int64.max)
         assert(allTemps.count == 84, "Expected 84 temperature records in DB")
         
         let allRaw = try await db.fetchRawPackets(limit: 500)
-        assert(allRaw.count == events.count, "All raw event frames must be losslessly stored")
+        assert(allRaw.count == 190, "All 190 raw event frames must be losslessly stored")
     }
     
     await runTest("SyncCoordinator stream subscription lifecycle") {
@@ -907,7 +968,8 @@ func runAllTests() async {
         assert(updatedEpisode.lowestHeartRate == 48, "Lowest HR should be 48 bpm")
         assert(abs(updatedEpisode.averageHeartRate - 51.33) < 0.1, "Average HR should be ~51.33")
         assert(abs(updatedEpisode.averageRmssd - 76.0) < 0.1, "Average RMSSD should be 76.0 ms")
-        assert(abs(updatedEpisode.temperatureDeviation - 0.20) < 0.01, "Temp deviation should be +0.20 C")
+        assert(abs(updatedEpisode.temperatureDeviation) < 0.01, "First night establishes rolling thermal EMA baseline (deviation ~0.0 C)")
+        assert(abs((evaluation.temperatureBaseline ?? 0.0) - 33.65) < 0.01, "First night temperature baseline should be mean raw temp (33.65 C)")
         
         // Verify scores & baselines
         assert(evaluation.sleepScore == 100, "8 hours, 90% efficiency, >90m deep/REM must achieve Sleep Score 100")
@@ -916,9 +978,10 @@ func runAllTests() async {
         assert(abs(evaluation.hrvBaseline - 76.0) < 0.1, "First night HRV baseline should be 76.0")
     }
     
-    await runTest("DailyEvaluationEngine multi-day baseline tracking across consecutive nights") {
+    await runTest("DailyEvaluationEngine multi-day baseline tracking and non-copied prior AI synthesis") {
         let db = try DatabaseService(inMemory: true)
         let engine = DailyEvaluationEngine(database: db)
+        let utc = TimeZone(identifier: "UTC")!
         
         // Day 1: 2024-05-08 (ended at 07:00 UTC)
         let day1End: Int64 = 1715151600000 // 2024-05-08 07:00:00 UTC
@@ -942,12 +1005,35 @@ func runAllTests() async {
         try await db.saveBiometricSamples([
             BiometricSampleRecord(timestamp: day1Start + 1000, heartRateBpm: 50.0, rmssdMs: 70.0, motionIntensity: 0.0, ppgSignalQuality: 1.0)
         ])
-        let (eval1, _) = try await engine.evaluateSleepSession(day1Episode, timeZone: TimeZone(identifier: "UTC")!)
+        try await db.saveTemperatureRecords([
+            TemperatureTelemetryRecord(timestamp: day1Start + 1000, rawCelsius: 33.4, baselineOffsetCelsius: 0.4)
+        ])
+        let (eval1, _) = try await engine.evaluateSleepSession(day1Episode, timeZone: utc)
         assert(eval1.evaluationDate == "2024-05-08")
         assert(eval1.rhrBaseline == 50.0)
         assert(eval1.hrvBaseline == 70.0)
+        assert(abs((eval1.temperatureBaseline ?? 0.0) - 33.4) < 0.01)
         
-        // Day 2: 2024-05-09 (ended at 07:00 UTC, slightly elevated RHR 56 bpm, lower HRV 55 ms)
+        // Persist AI coaching synthesis on Day 1
+        let day1WithAI = DailyEvaluationRecord(
+            evaluationDate: eval1.evaluationDate,
+            readinessScore: eval1.readinessScore,
+            sleepScore: eval1.sleepScore,
+            rhrBaseline: eval1.rhrBaseline,
+            hrvBaseline: eval1.hrvBaseline,
+            temperatureBaseline: eval1.temperatureBaseline,
+            aiSynthesisMarkdown: "Day 1 unique AI synthesis.",
+            aiModelTag: "simulated-mock-v0.1",
+            generatedAt: eval1.generatedAt
+        )
+        try await db.saveDailyEvaluation(day1WithAI)
+        
+        // Re-evaluating Day 1 must preserve Day 1's own AI text
+        let (day1Reevaluated, _) = try await engine.evaluateSleepSession(day1Episode, timeZone: utc)
+        assert(day1Reevaluated.aiSynthesisMarkdown == "Day 1 unique AI synthesis.", "Same-day re-evaluation must preserve today's AI synthesis")
+        assert(day1Reevaluated.aiModelTag == "simulated-mock-v0.1")
+        
+        // Day 2: 2024-05-09 (ended at 07:00 UTC, slightly elevated RHR 56 bpm, lower HRV 55 ms, +0.60 C temp rise)
         let day2End: Int64 = day1End + (86400 * 1000)
         let day2Start: Int64 = day2End - (28800 * 1000)
         let day2Episode = SleepEpisodeRecord(
@@ -969,8 +1055,14 @@ func runAllTests() async {
         try await db.saveBiometricSamples([
             BiometricSampleRecord(timestamp: day2Start + 1000, heartRateBpm: 56.0, rmssdMs: 55.0, motionIntensity: 0.0, ppgSignalQuality: 1.0)
         ])
-        let (eval2, _) = try await engine.evaluateSleepSession(day2Episode, timeZone: TimeZone(identifier: "UTC")!)
+        try await db.saveTemperatureRecords([
+            TemperatureTelemetryRecord(timestamp: day2Start + 1000, rawCelsius: 34.0, baselineOffsetCelsius: 1.0)
+        ])
+        let (eval2, updatedDay2Ep) = try await engine.evaluateSleepSession(day2Episode, timeZone: utc)
         assert(eval2.evaluationDate == "2024-05-09")
+        assert(eval2.aiSynthesisMarkdown == nil, "Day 2 evaluation must NOT copy yesterday's AI synthesis")
+        assert(eval2.aiModelTag == nil, "Day 2 evaluation must NOT copy yesterday's AI model tag")
+        assert(abs(updatedDay2Ep.temperatureDeviation - 0.60) < 0.01, "Day 2 thermal deviation should be +0.60 C vs Day 1 EMA baseline")
         
         // Verify 14-day EMA update: alpha = 2/15 = 0.13333
         let alpha = 2.0 / 15.0
@@ -979,7 +1071,7 @@ func runAllTests() async {
         assert(abs(eval2.rhrBaseline - expectedRhr) < 0.001, "RHR baseline should update according to 14-day EMA")
         assert(abs(eval2.hrvBaseline - expectedHrv) < 0.001, "HRV baseline should update according to 14-day EMA")
         
-        // Readiness penalty due to elevated RHR and suppressed HRV
+        // Readiness penalty due to elevated RHR, suppressed HRV, and thermal strain
         assert(eval2.readinessScore < eval1.readinessScore, "Readiness score should drop on physiological strain")
     }
     
@@ -989,26 +1081,35 @@ func runAllTests() async {
         
         let reassembler = PacketReassemblyEngine()
         let events = await reassembler.ingestAndExtractEvents(fullNightStream)
+        assert(events.count == 190, "Expected 190 synthetic night events")
         
         let db = try DatabaseService(inMemory: true)
         let coordinator = SyncCoordinator(database: db)
         
-        // Process entire 252-event night history stream
+        // Process entire 190-event night history stream
         try await coordinator.processEvents(events)
         
-        // Verify sleep episode consolidation: 84 consecutive 5-minute epochs consolidated into 1 7-hour session
+        // Verify sleep episode consolidation: 21 four-stage packets (84 epochs) consolidated into 1 7-hour session
         let episodes = try await db.fetchSleepEpisodes(from: 0, to: Int64.max)
-        assert(episodes.count == 1, "84 contiguous 5-minute sleep stage frames must consolidate into 1 episode")
+        assert(episodes.count == 1, "21 four-stage packets must consolidate into 1 episode")
         let episode = episodes[0]
         assert(episode.durationSeconds == 25200, "Duration should be 25,200s (7 hours)")
+        assert(episode.deepSleepSeconds == 6000, "Expected 100 min (6000s) deep sleep")
+        assert(episode.remSleepSeconds == 6000, "Expected 100 min (6000s) REM sleep")
+        assert(episode.lightSleepSeconds == 11700, "Expected 195 min (11700s) light sleep")
+        assert(episode.awakeSeconds == 1500, "Expected 25 min (1500s) awake")
+        assert(episode.sleepStages?.count == 84, "Expected 84 persisted hardware sleep stages")
         assert(episode.lowestHeartRate == 50, "Lowest heart rate should be 50 bpm (from generator: 50 + (i % 8))")
         assert(episode.averageRmssd > 60.0, "Average RMSSD should be > 60 ms")
-        assert(episode.temperatureDeviation > 0.0, "Temperature deviation should be positive")
+        assert(abs(episode.temperatureDeviation) < 0.01, "First night establishes baseline so thermal deviation should be ~0.0 C")
         
-        // Verify daily evaluation was automatically generated and persisted in SQLite
+        // Verify daily evaluation was automatically generated for today's wake date (NOT 1975)
         let evaluations = try await db.fetchLatestDailyEvaluations(limit: 5)
         assert(evaluations.count == 1, "Exactly 1 daily evaluation record must be generated")
         let eval = evaluations[0]
+        let expectedTodayDate = DailyEvaluationEngine.calculateWakeDate(forEndTimeMs: Int64(Date().timeIntervalSince1970 * 1000))
+        assert(eval.evaluationDate == expectedTodayDate, "Evaluation date should match today (\(expectedTodayDate)), got \(eval.evaluationDate)")
+        assert((eval.temperatureBaseline ?? 0.0) > 33.0, "Rolling temperature baseline must be initialized")
         assert(eval.sleepScore >= 95, "Sleep score for 7h sleep with healthy stages should be >= 95, got \(eval.sleepScore)")
         assert(eval.readinessScore >= 90, "Readiness score should be high for nominal synthetic vitals, got \(eval.readinessScore)")
         assert(eval.rhrBaseline == 50.0, "Initial RHR baseline should match night RHR of 50.0")
@@ -1048,8 +1149,17 @@ func runAllTests() async {
         assert(prompt.hasPrefix("<|begin_of_text|><|start_header_id|>system<|end_header_id|>"), "Prompt must start with Llama-3.2 BOS and system header")
         assert(prompt.contains("<|start_header_id|>assistant<|end_header_id|>"), "Prompt must terminate ready for assistant generation")
         assert(prompt.contains("| Resting Heart Rate (RHR) | 58 bpm | 52 bpm | Elevated (+6 bpm) |"))
+        assert(prompt.contains("| Sleep Efficiency | 88.0% | 85% (Target) | Optimal (+3.0%) |"))
         assert(prompt.contains("Suppressed"), "HRV should be labeled as suppressed")
         assert(prompt.contains("Elevated (Strain)"), "Thermal deviation >= +0.50 should indicate strain")
+        
+        // Verify nil episode renders N/A rather than fabricated zeros
+        let nilEpisodePrompt = PromptBuilder.buildPrompt(evaluation: eval, episode: nil)
+        assert(PromptBuilder.validatePromptStructure(nilEpisodePrompt), "Nil-episode prompt must still pass structure validator")
+        assert(nilEpisodePrompt.contains("N/A (No sleep episode synced)"), "Nil episode must render N/A placeholder")
+        assert(nilEpisodePrompt.contains("Unavailable"), "Nil episode deltas must render Unavailable")
+        assert(!nilEpisodePrompt.contains("0h 0m"), "Nil episode must not fabricate 0h 0m duration")
+        assert(!nilEpisodePrompt.contains("Deficit (-420m)"), "Nil episode must not fabricate -420m deficit")
     }
     
     await runTest("PromptBuilder system prompt enforces non-diagnostic constraints and 3-paragraph format") {
@@ -1061,8 +1171,11 @@ func runAllTests() async {
         assert(systemPrompt.contains("under 140 words"), "Must specify word limit under 140 words")
     }
     
-    await runTest("MockInferenceBackend lifecycle management") {
+    await runTest("MockInferenceBackend lifecycle management and honest simulated metadata") {
         let backend = MockInferenceBackend(isLoadedInitially: false)
+        assert(backend.modelTag == "simulated-mock-v0.1", "MockInferenceBackend modelTag must be simulated-mock-v0.1")
+        assert(backend.isSimulated == true, "MockInferenceBackend must honestly declare isSimulated == true")
+        assert(backend.backendDisplayName.contains("Simulated AI"), "Display name must clearly label Simulated AI")
         let initialLoaded = await backend.isLoaded
         assert(!initialLoaded, "Backend should initially not be loaded")
         
@@ -1082,14 +1195,22 @@ func runAllTests() async {
         assert(!unloadedState, "Backend should be unloaded after unloadModel")
     }
     
-    await runTest("LLMInferenceService foreground Jetsam safety gate") {
-        let backend = MockInferenceBackend(isLoadedInitially: true)
+    await runTest("LLMInferenceService foreground Jetsam safety gate and isBusy throw recovery") {
+        let backend = MockInferenceBackend(isLoadedInitially: false)
         let db = try DatabaseService(inMemory: true)
         
         // Background state
         let service = LLMInferenceService(backend: backend, database: db, isForeground: false)
         let isFg = await service.isForeground
         assert(!isFg, "Service should be marked background")
+        
+        // Model loading should be blocked in background
+        do {
+            try await service.loadModel(at: "Models/mock.gguf")
+            fatalError("Background loadModel should be rejected")
+        } catch let err as InferenceError {
+            assert(err == .backgroundExecutionBlocked, "Expected backgroundExecutionBlocked on loadModel")
+        }
         
         // Synthesis should be blocked in background
         do {
@@ -1107,10 +1228,30 @@ func runAllTests() async {
             assert(err == .backgroundExecutionBlocked, "Expected backgroundExecutionBlocked error")
         }
         
-        // Restore foreground
+        // Restore foreground and verify isBusy recovers cleanly after backend throws .modelNotLoaded
         await service.setForeground(true)
         let restoredFg = await service.isForeground
         assert(restoredFg, "Service should now be foreground")
+        
+        do {
+            _ = try await service.streamCustomPrompt("test while unloaded")
+            fatalError("Expected modelNotLoaded when backend is unloaded")
+        } catch let err as InferenceError {
+            assert(err == .modelNotLoaded, "Expected modelNotLoaded error")
+        }
+        let busyAfterThrow = await service.isBusy
+        assert(!busyAfterThrow, "isBusy must reset to false after backend.generate throws")
+        
+        // Subsequent load + stream must succeed without .serviceBusy deadlock
+        try await service.loadModel(at: "Models/mock.gguf")
+        let recoveredStream = try await service.streamCustomPrompt("Computed Biometric Status: Optimal Recovery")
+        var recoveredText = ""
+        for await token in recoveredStream {
+            recoveredText.append(token)
+        }
+        assert(!recoveredText.isEmpty, "Service must recover and stream cleanly after prior throw")
+        let busyAfterRecovery = await service.isBusy
+        assert(!busyAfterRecovery, "isBusy must be false immediately after stream finishes")
     }
     
     await runTest("LLMInferenceService token streaming and output formatting (<140 words, 3 paragraphs)") {
@@ -1168,18 +1309,21 @@ func runAllTests() async {
         
         assert(!tokenBuffer.isEmpty, "Stream must deliver generated text")
         
-        // Give background write task a brief moment to commit to SQLite
-        try await Task.sleep(nanoseconds: 50_000_000)
+        // Persisted BEFORE continuation.finish() — no Task.sleep needed!
+        let busyAfterFinish = await service.isBusy
+        assert(!busyAfterFinish, "isBusy must be false immediately upon stream completion")
         
-        // Fetch updated evaluation record from SQLite
+        // Fetch updated evaluation record from SQLite immediately
         let updatedEval = try await db.fetchDailyEvaluation(for: evalDate)
-        assert(updatedEval?.aiSynthesisMarkdown != nil, "aiSynthesisMarkdown must be populated in SQLite")
+        assert(updatedEval?.aiSynthesisMarkdown != nil, "aiSynthesisMarkdown must be populated in SQLite immediately after stream finish")
         assert(updatedEval?.aiSynthesisMarkdown == tokenBuffer, "Persisted markdown must match streamed tokens")
+        assert(updatedEval?.aiModelTag == "simulated-mock-v0.1", "aiModelTag must match simulated-mock-v0.1")
         assert(updatedEval?.aiModelTag == backend.modelTag, "aiModelTag must match backend modelTag")
     }
     
     await runTest("LlamaCppBackend weight file validation") {
         let backend = LlamaCppBackend()
+        assert(backend.isSimulated == true, "Phase 6A LlamaCppBackend stub must report isSimulated == true")
         let isInitiallyLoaded = await backend.isLoaded
         assert(!isInitiallyLoaded)
         
@@ -1270,13 +1414,66 @@ func runAllTests() async {
         assert(vm.rhrStatus == .optimal)
         assert(vm.sleepEfficiencyStatus == .optimal)
         
-        // Test BLE state update
+        // Test BLE state update and telemetry
         vm.updateBLEState(.connected(authenticated: true), battery: 94)
         assert(vm.bleState == .connected(authenticated: true))
         assert(vm.ringBattery == 94)
+        vm.updateTelemetry(RingTelemetry(batteryPercent: 87, firmwareVersion: "3.0.1"))
+        assert(vm.batteryPercent == 87)
     }
     
-    await runTest("SleepViewModel episode parsing, hypnogram generation, and heuristic staging") {
+    await runTest("DashboardViewModel loads real SleepEpisodeRecord vitals from SQLite") {
+        let db = try DatabaseService(inMemory: true)
+        let vm = DashboardViewModel(database: db)
+        
+        // Seed both evaluation and date-matched SleepEpisodeRecord for today's local morning wake time
+        let wakeDate = Calendar.current.date(bySettingHour: 7, minute: 0, second: 0, of: Date()) ?? Date()
+        let endMs = Int64(wakeDate.timeIntervalSince1970 * 1000)
+        let startMs = endMs - (25_200 * 1000)
+        let evalDate = DailyEvaluationEngine.calculateWakeDate(forEndTimeMs: endMs)
+        
+        let episode = SleepEpisodeRecord(
+            sessionId: "dashboard_vitals_ep",
+            startTime: startMs,
+            endTime: endMs,
+            durationSeconds: 25_200,
+            efficiencyRatio: 0.91,
+            deepSleepSeconds: 5400,
+            remSleepSeconds: 5400,
+            lightSleepSeconds: 12_600,
+            awakeSeconds: 1800,
+            lowestHeartRate: 49,
+            averageHeartRate: 53.0,
+            averageRmssd: 74.0,
+            temperatureDeviation: -0.12
+        )
+        try await db.saveSleepEpisode(episode)
+        
+        let eval = DailyEvaluationRecord(
+            evaluationDate: evalDate,
+            readinessScore: 91,
+            sleepScore: 94,
+            rhrBaseline: 52.0,
+            hrvBaseline: 64.0,
+            generatedAt: endMs
+        )
+        try await db.saveDailyEvaluation(eval)
+        
+        // Refresh directly from SQLite without calling updateVitals
+        await vm.refresh(for: evalDate)
+        
+        assert(vm.hasEvaluation)
+        assert(vm.evaluationDate == evalDate)
+        assert(vm.rhrValue == 49, "Expected RHR 49 loaded from SleepEpisodeRecord, got \(vm.rhrValue)")
+        assert(vm.hrvValue == 74, "Expected HRV 74 loaded from SleepEpisodeRecord, got \(vm.hrvValue)")
+        assert(vm.sleepEfficiencyPct == 91, "Expected 91% efficiency loaded from SleepEpisodeRecord, got \(vm.sleepEfficiencyPct)")
+        assert(abs(vm.tempDeviation - (-0.12)) < 0.001, "Expected -0.12 C temp deviation loaded from SleepEpisodeRecord")
+        assert(vm.rhrDeltaString == "-3 bpm")
+        assert(vm.rhrStatus == .optimal)
+        assert(vm.sleepEfficiencyStatus == .optimal)
+    }
+    
+    await runTest("SleepViewModel hardware sleep stages and heuristic fallback staging") {
         let db = try DatabaseService(inMemory: true)
         let vm = SleepViewModel(database: db)
         
@@ -1285,7 +1482,7 @@ func runAllTests() async {
         assert(vm.sleepScore == 0)
         assert(vm.hypnogramEpochs.isEmpty)
         
-        // Seed a realistic sleep episode
+        // Seed a realistic sleep episode WITHOUT hardware stages -> exercises heuristic fallback
         let episode = SleepEpisodeRecord(
             sessionId: "sleep_test_1",
             startTime: 100_000,
@@ -1320,6 +1517,7 @@ func runAllTests() async {
         await vm.loadLatestSleep()
         
         assert(vm.hasSleepSession)
+        assert(!vm.isUsingHardwareStages, "Fallback heuristic staging should set isUsingHardwareStages == false")
         assert(vm.durationString == "8h 0m")
         assert(vm.efficiencyPercentage == 90)
         assert(vm.sleepScore >= 80, "Expected high sleep score for 8h sleep and 90% efficiency, got \(vm.sleepScore)")
@@ -1328,9 +1526,31 @@ func runAllTests() async {
         assert(vm.hypnogramEpochs[1].stage == .deep, "Epoch 1 should be deep")
         assert(vm.hypnogramEpochs[2].stage == .rem, "Epoch 2 should be rem")
         assert(vm.hypnogramEpochs[3].stage == .light, "Epoch 3 should be light")
+        
+        // Seed a newer episode WITH persisted hardware sleep stages -> exercises hardware hypnogram path
+        let hwEpisode = SleepEpisodeRecord(
+            sessionId: "sleep_hw_2",
+            startTime: 200_000,
+            endTime: 201_200_000,
+            durationSeconds: 1200,
+            efficiencyRatio: 0.75,
+            deepSleepSeconds: 300,
+            remSleepSeconds: 300,
+            lightSleepSeconds: 300,
+            awakeSeconds: 300,
+            lowestHeartRate: 50,
+            averageHeartRate: 52.0,
+            averageRmssd: 68.0,
+            temperatureDeviation: 0.0,
+            sleepStages: [.deep, .light, .rem, .awake]
+        )
+        try await db.saveSleepEpisode(hwEpisode)
+        await vm.refresh()
+        assert(vm.isUsingHardwareStages, "Persisted sleepStages must activate hardware hypnogram path")
+        assert(vm.hypnogramEpochs.map(\.stage) == [.deep, .light, .rem, .awake])
     }
     
-    await runTest("CoachViewModel synthesis state transitions and streaming consumption") {
+    await runTest("CoachViewModel synthesis state transitions, simulated AI labeling, and streaming consumption") {
         let db = try DatabaseService(inMemory: true)
         let backend = MockInferenceBackend(isLoadedInitially: true)
         let inferenceService = LLMInferenceService(backend: backend, database: db, isForeground: true)
@@ -1350,6 +1570,10 @@ func runAllTests() async {
         
         await vm.loadTodaySynthesis(date: "2026-05-15")
         assert(vm.hasEvaluation)
+        assert(vm.isSimulated == true, "CoachViewModel must reflect simulated mock backend")
+        assert(vm.modelTag == "simulated-mock-v0.1")
+        assert(vm.backendDisplayName.contains("Simulated AI"))
+        assert(vm.isModelLoaded == true)
         assert(vm.synthesisText.isEmpty)
         assert(!vm.isGenerating)
         assert(vm.errorMessage == nil)
@@ -1369,39 +1593,58 @@ func runAllTests() async {
         assert(vm.modelTag == "TestModel")
     }
     
-    await runTest("SettingsViewModel key management, validation, and zero-telemetry export") {
+    await runTest("SettingsViewModel key management, RawTagSummary inspector, honest offline posture, and export") {
         let db = try DatabaseService(inMemory: true)
-        let vm = SettingsViewModel(database: db)
+        let logger = DiagnosticLogger(capacity: 50)
+        let backend = MockInferenceBackend(isLoadedInitially: true)
+        let inferenceService = LLMInferenceService(backend: backend, database: db, isForeground: true, logger: logger)
+        let testKeyStore = KeychainAuthKeyStore(service: "org.openring.testrunner.\(UUID().uuidString)", account: "test_key")
+        defer { try? testKeyStore.deleteKey() }
         
-        // Key generation
-        vm.generateRandomKey()
+        let vm = SettingsViewModel(
+            database: db,
+            keyStore: testKeyStore,
+            inferenceService: inferenceService,
+            diagnosticLogger: logger
+        )
+        
+        // Key generation (async)
+        let generated = await vm.generateRandomKey()
+        assert(generated)
         assert(vm.currentKeyHex.count == 32)
         assert(vm.keyStatusMessage?.contains("pairing key") == true)
         assert(vm.showAlert)
         
         // Key import validation: invalid hex length
         vm.importKeyInput = "deadbeef"
-        vm.importSecretKey()
+        let invalidImported = await vm.importSecretKey()
+        assert(!invalidImported)
         assert(vm.keyStatusMessage?.contains("Invalid key") == true)
         assert(vm.currentKeyHex != "deadbeef")
         
         // Key import validation: valid 32-character hex
         let validKey = "0123456789abcdef0123456789abcdef"
         vm.importKeyInput = validKey
-        vm.importSecretKey()
+        let validImported = await vm.importSecretKey()
+        assert(validImported)
         assert(vm.currentKeyHex == validKey)
         assert(vm.keyStatusMessage?.contains("successfully") == true)
         
-        // BLE state update
+        // BLE state & telemetry update
         vm.updateBLEState(.connected(authenticated: true), name: "Oura Ring Gen3 1234", battery: 85)
         assert(vm.bleState == .connected(authenticated: true))
+        assert(vm.isConnected)
         assert(vm.connectedRingName == "Oura Ring Gen3 1234")
         assert(vm.ringBatteryLevel == 85)
+        vm.updateTelemetry(RingTelemetry(batteryPercent: 87, firmwareVersion: "3.0.1"))
+        assert(vm.ringBatteryLevel == 87)
+        assert(vm.firmwareVersion == "3.0.1")
         
-        // Zero-telemetry audit confirmation
-        assert(vm.zeroNetworkVerified)
+        // Honest offline-first posture (sandbox audit pending Phase 8)
+        assert(!vm.zeroNetworkVerified, "zeroNetworkVerified must honestly report false until Phase 8 audit")
+        assert(vm.networkPostureDetail.contains("Offline-First Architecture"))
         
-        // Seed samples and evaluations for export testing
+        // Seed samples, evaluations, and raw packets for stats, export, and RawTagSummary inspector
         let sample = BiometricSampleRecord(
             timestamp: 1715000000000,
             heartRateBpm: 58.0,
@@ -1418,14 +1661,26 @@ func runAllTests() async {
             rhrBaseline: 52.0,
             hrvBaseline: 60.0,
             aiSynthesisMarkdown: "Great recovery status.",
-            aiModelTag: "Llama-3.2-3B",
+            aiModelTag: "simulated-mock-v0.1",
             generatedAt: 1715000000000
         )
         try await db.saveDailyEvaluation(eval)
         
-        await vm.loadSettingsAndStats()
+        try await db.saveRawPackets([
+            RawIngestionRecord(receivedTimestamp: 1715000000000, packetType: 0x5D, sequenceId: 1, framePayload: Data([0x36, 0x3E])),
+            RawIngestionRecord(receivedTimestamp: 1715000001000, packetType: 0xEE, sequenceId: 2, framePayload: Data([0xCA, 0xFE]))
+        ])
+        
+        await vm.refresh()
         assert(vm.totalBiometricSamples == 1)
         assert(vm.totalDailyEvaluations == 1)
+        assert(vm.aiIsSimulated == true)
+        assert(vm.aiModelTag == "simulated-mock-v0.1")
+        assert(vm.rawTagSummaries.count == 2, "Expected 2 raw tag summaries in SettingsViewModel")
+        assert(vm.rawTagSummaries.contains { $0.tag == 0x5D && $0.isRecognized })
+        assert(vm.rawTagSummaries.contains { $0.tag == 0xEE && !$0.isRecognized })
+        assert(vm.recentRawEvents.count == 2)
+        assert(!vm.diagnosticEntries.isEmpty, "Diagnostic logger should contain entries from key operations")
         
         // Test CSV export
         let csv = await vm.exportBiometricsToCSV()
@@ -1437,7 +1692,7 @@ func runAllTests() async {
         let json = await vm.exportEvaluationsToJSON()
         assert(json.contains("\"evaluationDate\" : \"2026-05-15\""))
         assert(json.contains("\"readinessScore\" : 84"))
-        assert(json.contains("\"aiModelTag\" : \"Llama-3.2-3B\""))
+        assert(json.contains("\"aiModelTag\" : \"simulated-mock-v0.1\""))
         assert(vm.exportFormat == "JSON")
     }
     

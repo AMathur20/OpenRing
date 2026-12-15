@@ -25,6 +25,11 @@ public struct RingEvent: Sendable, Equatable {
         let seconds = Double(timestampDeciseconds) / 10.0
         return Date(timeIntervalSince1970: seconds)
     }
+
+    /// Anchors this event's ring decisecond timestamp to Unix epoch milliseconds using a `0x42` time-sync anchor pair.
+    public func anchoredTimestampMs(anchorRingDeciseconds: UInt32, anchorUnixSeconds: UInt32) -> Int64 {
+        return Int64(anchorUnixSeconds) * 1000 + (Int64(self.timestampDeciseconds) - Int64(anchorRingDeciseconds)) * 100
+    }
     
     /// Constructs and decodes a RingEvent from a raw protocol Packet.
     public static func from(packet: Packet) -> RingEvent {

@@ -1,5 +1,5 @@
 import Foundation
-import CoreBluetooth
+@preconcurrency import CoreBluetooth
 
 /// Connection and authentication states for the Oura Ring BLE connection.
 public enum BLEConnectionState: Sendable, Equatable {
@@ -20,7 +20,7 @@ public struct DiscoveredRing: Sendable, Identifiable, Equatable {
     public let id: UUID
     public let name: String
     public let rssi: Int
-    
+
     public init(id: UUID, name: String, rssi: Int) {
         self.id = id
         self.name = name
@@ -28,375 +28,866 @@ public struct DiscoveredRing: Sendable, Identifiable, Equatable {
     }
 }
 
+/// Live device telemetry reported by the Oura Ring (from Oura opcodes `0x0C`/`0x08` or standard GATT services).
+public struct RingTelemetry: Sendable, Equatable {
+    public let batteryPercent: Int?
+    public let firmwareVersion: String?
+
+    public init(batteryPercent: Int? = nil, firmwareVersion: String? = nil) {
+        self.batteryPercent = batteryPercent
+        self.firmwareVersion = firmwareVersion
+    }
+}
+
+/// Errors thrown by `BLEEngine` control and key management APIs.
+public enum BLEEngineError: Error, Sendable, Equatable, LocalizedError {
+    case invalidAuthKeyLength(Int)
+    case notConnected
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidAuthKeyLength(let actual):
+            return "Invalid AES-128 auth key length: expected 16 bytes, got \(actual)."
+        case .notConnected:
+            return "Ring is not connected or write characteristic is unavailable."
+        }
+    }
+}
+
 /// Swift 6 isolated actor coordinating Bluetooth Low Energy discovery, GATT connections,
 /// background state restoration, automated session authentication, and telemetry streaming.
 public actor BLEEngine {
-    
-    // MARK: - State & Dependencies
-    
-    public private(set) var state: BLEConnectionState = .disconnected {
-        didSet {
-            stateContinuation?.yield(state)
-        }
+
+    // MARK: - Internal Pagination State
+
+    private struct HistoryPaginationState {
+        var isActive: Bool = false
+        var maxEventsPerPage: Int = 16
+        var maxPages: Int = 32
+        var pagesRequested: Int = 0
+        var eventsInCurrentPage: Int = 0
+        var totalEventsReceived: Int = 0
+        var lastEventTimestamp: UInt32 = 0
+        var lastPageStartTimestamp: UInt32 = 0
     }
-    
-    private let authKey: Data
+
+    // MARK: - State & Dependencies
+
+    public private(set) var state: BLEConnectionState = .disconnected
+
+    private var authKey: Data
     private let reassemblyEngine = PacketReassemblyEngine()
-    
+    private let logger: DiagnosticLogger
+
     // CoreBluetooth Bridge
     private var bridge: BLECentralBridge?
     private var activePeripheral: CBPeripheral?
     private var writeCharacteristic: CBCharacteristic?
     private var notifyCharacteristic: CBCharacteristic?
-    
+    private var batteryLevelCharacteristic: CBCharacteristic?
+    private var firmwareRevisionCharacteristic: CBCharacteristic?
+
+    // Characteristic readiness / auth-once tracking
+    private var isWriteReady: Bool = false
+    private var isNotifyReady: Bool = false
+    private var isNotifyEnabled: Bool = false
+    private var didStartAuthForConnection: Bool = false
+
+    // Background Tasks & Pagination
+    private var scanTimeoutTask: Task<Void, Never>?
+    private var paginationIdleTask: Task<Void, Never>?
+    private var paginationState = HistoryPaginationState()
+
+    // Test hooks (internal for @testable unit tests)
+    internal var testWriteHandler: (@Sendable (Data) -> Void)?
+    internal var paginationIdleTimeoutNanos: UInt64 = 1_500_000_000
+
+    // Telemetry State
+    private var latestTelemetry = RingTelemetry()
+
     // Async Streams
     private var stateContinuation: AsyncStream<BLEConnectionState>.Continuation?
     public nonisolated let states: AsyncStream<BLEConnectionState>
-    
+
     private var eventContinuation: AsyncStream<RingEvent>.Continuation?
     public nonisolated let events: AsyncStream<RingEvent>
-    
+
     private var discoveryContinuation: AsyncStream<DiscoveredRing>.Continuation?
     public nonisolated let discoveredRings: AsyncStream<DiscoveredRing>
-    
+
+    private var telemetryContinuation: AsyncStream<RingTelemetry>.Continuation?
+    public nonisolated let telemetry: AsyncStream<RingTelemetry>
+
     // Handshake Tracker
     public private(set) var pendingChallengeNonce: Data?
-    
-    // MARK: - Initialization
-    
-    public init(authKey: Data) {
+
+    // MARK: - Initialization & Teardown
+
+    public init(authKey: Data, logger: DiagnosticLogger = .shared) {
         precondition(authKey.count == 16, "Auth key must be exactly 16 bytes")
         self.authKey = authKey
-        
+        self.logger = logger
+
         var sCont: AsyncStream<BLEConnectionState>.Continuation?
         self.states = AsyncStream { sCont = $0 }
         self.stateContinuation = sCont
-        
+
         var eCont: AsyncStream<RingEvent>.Continuation?
         self.events = AsyncStream { eCont = $0 }
         self.eventContinuation = eCont
-        
+
         var dCont: AsyncStream<DiscoveredRing>.Continuation?
         self.discoveredRings = AsyncStream { dCont = $0 }
         self.discoveryContinuation = dCont
+
+        var tCont: AsyncStream<RingTelemetry>.Continuation?
+        self.telemetry = AsyncStream { tCont = $0 }
+        self.telemetryContinuation = tCont
     }
-    
+
+    deinit {
+        scanTimeoutTask?.cancel()
+        paginationIdleTask?.cancel()
+        stateContinuation?.finish()
+        eventContinuation?.finish()
+        discoveryContinuation?.finish()
+        telemetryContinuation?.finish()
+    }
+
     /// Starts the underlying CBCentralManager.
     public func start(restoreIdentifier: String? = "OpenRingCentralRestoreID") {
         guard bridge == nil else { return }
+        log(.info, "Starting CBCentralManager (restoreID=\(restoreIdentifier ?? "none"))")
         self.bridge = BLECentralBridge(engine: self, restoreIdentifier: restoreIdentifier)
     }
-    
+
+    // MARK: - Auth Key Management
+
+    /// Returns the currently active 16-byte AES-128 authentication key.
+    public func currentAuthKey() -> Data {
+        authKey
+    }
+
+    /// Updates the in-memory 16-byte AES-128 authentication key used for subsequent handshakes.
+    public func updateAuthKey(_ newKey: Data) throws {
+        guard newKey.count == 16 else {
+            log(.error, "Rejected auth key update: invalid length \(newKey.count)")
+            throw BLEEngineError.invalidAuthKeyLength(newKey.count)
+        }
+        self.authKey = newKey
+        log(.info, "Updated active 16-byte AES-128 auth key")
+    }
+
+    /// Provisions a new 16-byte AES-128 authentication key onto a factory-reset ring via Packet `0x24`
+    /// and updates the engine's active key.
+    public func provisionAuthKey(_ newKey: Data) async throws {
+        guard newKey.count == 16 else {
+            await logger.log(.ble, level: .error, "Rejected 0x24 key provisioning: invalid length \(newKey.count)")
+            throw BLEEngineError.invalidAuthKeyLength(newKey.count)
+        }
+        guard canWriteToRing else {
+            await logger.log(.ble, level: .error, "Cannot provision 0x24 auth key: ring not connected or write characteristic unavailable")
+            throw BLEEngineError.notConnected
+        }
+
+        let request = OuraProtocolRequests.setAuthKey(newKey)
+        sendRawData(request)
+        self.authKey = newKey
+        await logger.log(.ble, level: .info, "Sent Packet 0x24 key provisioning command and updated active auth key")
+    }
+
+    // MARK: - Telemetry Accessors
+
+    /// Returns the latest known ring battery percentage and firmware version.
+    public func currentTelemetry() -> RingTelemetry {
+        latestTelemetry
+    }
+
     // MARK: - Public Control APIs
-    
+
     /// Starts scanning for nearby Oura rings targeting the primary Nordic service 0x98ED.
-    public func startScanning() {
+    /// Automatically stops scanning after `timeoutSeconds` if still scanning.
+    public func startScanning(timeoutSeconds: TimeInterval = 15) {
         guard let bridge = bridge, bridge.isPoweredOn else {
-            state = .error("Bluetooth central manager is not powered on")
+            updateState(.error("Bluetooth central manager is not powered on"))
             return
         }
-        state = .scanning
+        scanTimeoutTask?.cancel()
+        scanTimeoutTask = nil
+
+        updateState(.scanning)
+        log(.info, "Started scanning for Oura rings (timeout=\(Int(timeoutSeconds))s)")
         bridge.startScanning()
+        scheduleScanTimeout(timeoutSeconds: timeoutSeconds)
     }
-    
-    /// Stops scanning for peripherals.
+
+    /// Stops scanning for peripherals and cancels any pending scan timeout.
     public func stopScanning() {
+        scanTimeoutTask?.cancel()
+        scanTimeoutTask = nil
         bridge?.stopScanning()
         if state == .scanning {
-            state = .disconnected
+            log(.info, "Stopped scanning")
+            updateState(.disconnected)
         }
     }
-    
+
     /// Connects to a specific discovered ring by its CoreBluetooth identifier.
     public func connect(to identifier: UUID) {
-        state = .connecting
+        scanTimeoutTask?.cancel()
+        scanTimeoutTask = nil
+        resetConnectionHandshakeState()
+        updateState(.connecting)
+        log(.info, "Connecting to peripheral \(identifier.uuidString)")
         bridge?.connect(to: identifier)
     }
-    
-    /// Disconnects the active peripheral and resets the reassembly engine.
+
+    /// Disconnects the active peripheral and resets reassembly, pagination, and handshake state.
     public func disconnect() {
+        scanTimeoutTask?.cancel()
+        scanTimeoutTask = nil
+        cancelPagination(reason: "disconnect")
         bridge?.disconnect()
-        activePeripheral = nil
-        writeCharacteristic = nil
-        notifyCharacteristic = nil
-        pendingChallengeNonce = nil
+        clearPeripheralState()
         Task {
             await reassemblyEngine.reset()
         }
-        state = .disconnected
+        log(.info, "Disconnected from ring")
+        updateState(.disconnected)
     }
-    
-    /// Triggers an asynchronous history telemetry flash dump (Command 0x10).
-    public func requestHistorySync(startTimestamp: UInt32 = 0, maxEvents: UInt8 = 16) {
-        let request = OuraProtocolRequests.getEvents(startTimestamp: startTimestamp, maxEvents: maxEvents)
+
+    /// Triggers a paginated history telemetry flash dump (Command `0x10`).
+    /// Continues requesting subsequent pages when full pages arrive until a short page, `0x10` completion,
+    /// `maxPages` limit, or idle timeout occurs.
+    public func requestHistorySync(
+        startTimestamp: UInt32 = 0,
+        maxEventsPerPage: UInt8 = 16,
+        maxPages: Int = 32
+    ) {
+        paginationIdleTask?.cancel()
+        paginationIdleTask = nil
+
+        let clampedEvents = max(1, Int(maxEventsPerPage))
+        let clampedPages = max(1, maxPages)
+
+        paginationState = HistoryPaginationState(
+            isActive: true,
+            maxEventsPerPage: clampedEvents,
+            maxPages: clampedPages,
+            pagesRequested: 1,
+            eventsInCurrentPage: 0,
+            totalEventsReceived: 0,
+            lastEventTimestamp: startTimestamp,
+            lastPageStartTimestamp: startTimestamp
+        )
+
+        let request = OuraProtocolRequests.getEvents(
+            startTimestamp: startTimestamp,
+            maxEvents: UInt8(clamping: clampedEvents)
+        )
+        log(.info, "History sync page 1/\(clampedPages) requested (startTs=\(startTimestamp), maxEvents=\(clampedEvents))")
         sendRawData(request)
+        schedulePaginationIdleTimeout()
     }
-    
-    /// Requests battery percentage (Command 0x0C).
+
+    /// Requests battery percentage (Command `0x0C` plus standard GATT Battery Level `0x2A19` fallback if available).
     public func requestBatteryStatus() {
+        log(.info, "Requesting battery status (0x0C)")
         let request = OuraProtocolRequests.battery()
         sendRawData(request)
+        if let peripheral = activePeripheral, let batteryChar = batteryLevelCharacteristic {
+            peripheral.readValue(for: batteryChar)
+        }
     }
-    
-    /// Synchronizes the ring clock with current UTC time (Command 0x12).
-    public func synchronizeClock(date: Date = Date()) {
-        let request = OuraProtocolRequests.syncTime(date: date)
+
+    /// Requests firmware version (Command `0x08` plus standard GATT Firmware Revision `0x2A26` fallback if available).
+    public func requestFirmwareVersion() {
+        log(.info, "Requesting firmware version (0x08)")
+        let request = OuraProtocolRequests.firmware()
+        sendRawData(request)
+        if let peripheral = activePeripheral, let fwChar = firmwareRevisionCharacteristic {
+            peripheral.readValue(for: fwChar)
+        }
+    }
+
+    /// Synchronizes the ring clock with current UTC time and local timezone offset in half-hours (Command `0x12`).
+    public func synchronizeClock(date: Date = Date(), timeZone: TimeZone = .current) {
+        let tzHalfHours = Int8(clamping: timeZone.secondsFromGMT(for: date) / 1800)
+        let request = OuraProtocolRequests.syncTime(date: date, timezoneHalfHours: tzHalfHours)
+        log(.info, "Synchronizing clock (unix=\(UInt64(date.timeIntervalSince1970)), tzHalfHours=\(tzHalfHours))")
         sendRawData(request)
     }
-    
-    /// Sends raw byte payload to the ring write characteristic.
+
+    /// Sends raw byte payload to the ring write characteristic (or test write hook when configured).
     public func sendRawData(_ data: Data) {
+        if let handler = testWriteHandler {
+            handler(data)
+            return
+        }
         guard let peripheral = activePeripheral, let writeChar = writeCharacteristic else {
             return
         }
         let writeType: CBCharacteristicWriteType = writeChar.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
         peripheral.writeValue(data, for: writeChar, type: writeType)
     }
-    
-    // MARK: - Internal Delegate Handlers (invoked via BLECentralBridge)
-    
-    fileprivate func handleCentralStateChange(poweredOn: Bool, authStatus: CBManagerAuthorization, stateDescription: String) {
-        if !poweredOn {
-            switch authStatus {
-            case .denied, .restricted:
-                state = .unauthorized
-            default:
-                state = .poweredOff
+
+    // MARK: - Internal / Delegate Handlers (invoked via BLECentralBridge or Tests)
+
+    internal func handleCentralStateChange(cbState: CBManagerState, authStatus: CBManagerAuthorization) {
+        switch cbState {
+        case .poweredOn:
+            log(.info, "Bluetooth central powered on")
+            if state == .poweredOff || state == .unauthorized || state == .unsupported {
+                updateState(.disconnected)
             }
-        } else if state == .poweredOff || state == .unauthorized {
-            state = .disconnected
+        case .unsupported:
+            log(.warning, "Bluetooth LE unsupported on this device")
+            updateState(.unsupported)
+        case .unauthorized:
+            log(.warning, "Bluetooth permission unauthorized")
+            updateState(.unauthorized)
+        case .poweredOff:
+            if authStatus == .denied || authStatus == .restricted {
+                log(.warning, "Bluetooth authorization denied/restricted")
+                updateState(.unauthorized)
+            } else {
+                log(.warning, "Bluetooth powered off")
+                updateState(.poweredOff)
+            }
+        case .resetting, .unknown:
+            if authStatus == .denied || authStatus == .restricted {
+                updateState(.unauthorized)
+            } else {
+                updateState(.poweredOff)
+            }
+        @unknown default:
+            updateState(.poweredOff)
         }
     }
-    
+
     fileprivate func handleDiscoveredPeripheral(identifier: UUID, name: String, rssi: Int) {
+        log(.debug, "Discovered ring '\(name)' (\(identifier.uuidString)) RSSI=\(rssi)")
         discoveryContinuation?.yield(DiscoveredRing(id: identifier, name: name, rssi: rssi))
     }
-    
+
     fileprivate func handleConnected(peripheral: CBPeripheral) {
+        scanTimeoutTask?.cancel()
+        scanTimeoutTask = nil
+        resetConnectionHandshakeState()
+        latestTelemetry = RingTelemetry()
         self.activePeripheral = peripheral
-        self.state = .discoveringServices
-        peripheral.discoverServices([GATTConstants.serviceUUID])
+        updateState(.discoveringServices)
+        log(.info, "Connected to peripheral \(peripheral.identifier.uuidString); discovering GATT services")
+        peripheral.discoverServices([
+            GATTConstants.serviceUUID,
+            GATTConstants.batteryServiceUUID,
+            GATTConstants.deviceInformationServiceUUID
+        ])
     }
-    
+
     fileprivate func handleDisconnected(error: (any Error)?) {
-        activePeripheral = nil
-        writeCharacteristic = nil
-        notifyCharacteristic = nil
-        pendingChallengeNonce = nil
+        scanTimeoutTask?.cancel()
+        scanTimeoutTask = nil
+        cancelPagination(reason: "peripheral_disconnected")
+        clearPeripheralState()
         Task {
             await reassemblyEngine.reset()
         }
         if let error = error {
-            state = .error("Disconnected: \(error.localizedDescription)")
+            log(.error, "Peripheral disconnected with error: \(error.localizedDescription)")
+            updateState(.error("Disconnected: \(error.localizedDescription)"))
         } else {
-            state = .disconnected
+            log(.info, "Peripheral disconnected cleanly")
+            updateState(.disconnected)
         }
     }
-    
+
     fileprivate func handleDiscoveredCharacteristics(service: CBService) {
         guard let characteristics = service.characteristics else { return }
-        
+
         for char in characteristics {
             if char.uuid == GATTConstants.writeUUID {
                 self.writeCharacteristic = char
+                self.isWriteReady = true
+                log(.debug, "Discovered Oura write characteristic (98ed0002)")
             } else if char.uuid == GATTConstants.notifyUUID {
                 self.notifyCharacteristic = char
-                // Subscribe to notifications
+                self.isNotifyReady = true
+                self.isNotifyEnabled = char.isNotifying
+                log(.debug, "Discovered Oura notify characteristic (98ed0003); enabling notifications")
                 self.activePeripheral?.setNotifyValue(true, for: char)
+            } else if char.uuid == GATTConstants.batteryLevelUUID {
+                self.batteryLevelCharacteristic = char
+                log(.debug, "Discovered GATT Battery Level characteristic (2A19); reading value")
+                self.activePeripheral?.readValue(for: char)
+            } else if char.uuid == GATTConstants.firmwareRevisionUUID {
+                self.firmwareRevisionCharacteristic = char
+                log(.debug, "Discovered GATT Firmware Revision characteristic (2A26); reading value")
+                self.activePeripheral?.readValue(for: char)
             }
         }
+
+        beginAuthIfReady()
     }
-    
+
     fileprivate func handleNotificationStateUpdated(characteristic: CBCharacteristic) {
-        guard characteristic.uuid == GATTConstants.notifyUUID, characteristic.isNotifying else { return }
-        
-        // Notifications established: begin App-Level Authentication Handshake
-        self.state = .authenticating
-        let nonceRequest = OuraProtocolRequests.authNonce()
-        sendRawData(nonceRequest)
+        guard characteristic.uuid == GATTConstants.notifyUUID else { return }
+        self.isNotifyEnabled = characteristic.isNotifying
+        log(.debug, "Notify characteristic state updated: isNotifying=\(characteristic.isNotifying)")
+        beginAuthIfReady()
     }
-    
+
+    internal func handleGATTBatteryLevel(data: Data) {
+        guard let rawByte = data.first else { return }
+        let percent = min(100, max(0, Int(rawByte)))
+        updateTelemetry(batteryPercent: percent)
+        log(.info, "GATT Battery Level (0x2A19): \(percent)%")
+    }
+
+    internal func handleGATTFirmwareRevision(data: Data) {
+        guard let rawString = String(data: data, encoding: .utf8) else { return }
+        let version = rawString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !version.isEmpty else { return }
+        updateTelemetry(firmwareVersion: version)
+        log(.info, "GATT Firmware Revision (0x2A26): \(version)")
+    }
+
     public func handleIncomingNotification(data: Data) async {
         let packets = await reassemblyEngine.ingestChunk(data)
         for packet in packets {
             await processPacket(packet)
         }
     }
-    
+
+    // MARK: - Internal Test Helpers
+
+    internal func simulateCharacteristicReadiness(writeReady: Bool? = nil, notifyReady: Bool? = nil, isNotifying: Bool? = nil) {
+        if let writeReady { self.isWriteReady = writeReady }
+        if let notifyReady { self.isNotifyReady = notifyReady }
+        if let isNotifying { self.isNotifyEnabled = isNotifying }
+        beginAuthIfReady()
+    }
+
+    internal func enterScanningForTesting(timeoutSeconds: TimeInterval) {
+        scanTimeoutTask?.cancel()
+        scanTimeoutTask = nil
+        updateState(.scanning)
+        scheduleScanTimeout(timeoutSeconds: timeoutSeconds)
+    }
+
+    // MARK: - Packet Processing & Pagination
+
     private func processPacket(_ packet: Packet) async {
-        // 1. Check for Authentication Challenge Nonce (0x2F ext 0x2C)
+        // 1. Authentication Challenge Nonce (0x2F ext 0x2C)
         if packet.tag == 0x2f, let extTag = packet.extendedTag, extTag == 0x2c {
-            let nonce = packet.payload.subdata(in: 1..<packet.payload.count)
+            let nonce = Data(packet.payload.dropFirst())
             self.pendingChallengeNonce = nonce
-            
+            await logger.log(.ble, level: .info, "Received auth challenge nonce (\(nonce.count) bytes)")
+
             do {
                 let ciphertext = try OuraAuthCrypto.encryptNonce(nonce, key: authKey)
                 let authResponse = OuraProtocolRequests.authenticate(ciphertext: ciphertext)
                 sendRawData(authResponse)
+                await logger.log(.ble, level: .debug, "Sent AES-128 auth response (0x2F/0x2D)")
             } catch {
-                self.state = .error("Crypto error during auth challenge: \(error.localizedDescription)")
+                await logger.log(.ble, level: .error, "Crypto error during auth challenge: \(error.localizedDescription)")
+                updateState(.error("Crypto error during auth challenge: \(error.localizedDescription)"))
             }
             return
         }
-        
-        // 2. Check for Authentication Status Result (0x2F ext 0x2E)
+
+        // 2. Authentication Status Result (0x2F ext 0x2E)
         if packet.tag == 0x2f, let extTag = packet.extendedTag, extTag == 0x2e {
-            let statusByte = packet.payload.count >= 2 ? packet.payload[1] : 0xFF
+            let statusByte = packet.payload.dropFirst().first ?? 0xFF
             let result = AuthResult(byte: statusByte)
-            
+
             if result.isSuccess {
-                self.state = .connected(authenticated: true)
-                // Automatically sync time on successful connection
+                await logger.log(.ble, level: .info, "Authentication succeeded (status=0x00)")
+                updateState(.connected(authenticated: true))
                 synchronizeClock()
             } else {
-                self.state = .error("Authentication failed with code: \(result)")
+                await logger.log(.ble, level: .error, "Authentication failed: \(result) (0x\(String(format: "%02X", statusByte)))")
+                updateState(.error("Authentication failed with code: \(result)"))
             }
             return
         }
-        
-        // 3. Process History Events (Tag >= 0x41)
+
+        // 3. Battery Status Response (Tag 0x0C)
+        if packet.tag == 0x0C {
+            if let rawByte = packet.payload.first {
+                let percent = min(100, max(0, Int(rawByte)))
+                updateTelemetry(batteryPercent: percent)
+                await logger.log(.ble, level: .info, "Battery response (0x0C): \(percent)%")
+            } else {
+                await logger.log(.ble, level: .warning, "Received empty battery response (0x0C)")
+            }
+            return
+        }
+
+        // 4. Firmware Version Response (Tag 0x08)
+        if packet.tag == 0x08 {
+            if let version = parseFirmwareVersion(from: packet.payload) {
+                updateTelemetry(firmwareVersion: version)
+                await logger.log(.ble, level: .info, "Firmware response (0x08): \(version)")
+            } else {
+                await logger.log(.ble, level: .warning, "Received empty firmware response (0x08)")
+            }
+            return
+        }
+
+        // 5. Auth Key Provisioning Acknowledgment (Tag 0x24)
+        if packet.tag == 0x24 {
+            let statusByte = packet.payload.first
+            let statusText = statusByte.map { String(format: "0x%02X", $0) } ?? "empty"
+            await logger.log(.ble, level: .info, "Key provisioning response (0x24): status=\(statusText)")
+            return
+        }
+
+        // 6. History Sync Page Completion / Status (Tag 0x10)
+        if packet.tag == 0x10 {
+            await handleHistoryPageBoundary(reason: "0x10_completion")
+            return
+        }
+
+        // 7. History Telemetry Events (Tag >= 0x41)
         if packet.isHistoryEvent {
             let event = RingEvent.from(packet: packet)
             eventContinuation?.yield(event)
+
+            if paginationState.isActive {
+                paginationState.eventsInCurrentPage += 1
+                paginationState.totalEventsReceived += 1
+                if event.timestampDeciseconds > paginationState.lastEventTimestamp {
+                    paginationState.lastEventTimestamp = event.timestampDeciseconds
+                }
+                schedulePaginationIdleTimeout()
+            }
         }
+    }
+
+    // MARK: - Private Helpers
+
+    private var canWriteToRing: Bool {
+        if testWriteHandler != nil { return true }
+        return activePeripheral != nil && writeCharacteristic != nil
+    }
+
+    private func updateState(_ newState: BLEConnectionState) {
+        let previous = state
+        state = newState
+        stateContinuation?.yield(newState)
+        if previous != newState {
+            log(.info, "State: \(previous) -> \(newState)")
+        }
+    }
+
+    private func updateTelemetry(batteryPercent: Int? = nil, firmwareVersion: String? = nil) {
+        let updated = RingTelemetry(
+            batteryPercent: batteryPercent ?? latestTelemetry.batteryPercent,
+            firmwareVersion: firmwareVersion ?? latestTelemetry.firmwareVersion
+        )
+        latestTelemetry = updated
+        telemetryContinuation?.yield(updated)
+    }
+
+    private func beginAuthIfReady() {
+        guard !didStartAuthForConnection,
+              isWriteReady,
+              isNotifyReady,
+              isNotifyEnabled else {
+            return
+        }
+        didStartAuthForConnection = true
+        updateState(.authenticating)
+        log(.info, "Characteristics ready and notifications enabled; requesting auth nonce (0x2F/0x2B)")
+        sendRawData(OuraProtocolRequests.authNonce())
+    }
+
+    private func resetConnectionHandshakeState() {
+        isWriteReady = false
+        isNotifyReady = false
+        isNotifyEnabled = false
+        didStartAuthForConnection = false
+        pendingChallengeNonce = nil
+    }
+
+    private func clearPeripheralState() {
+        activePeripheral = nil
+        writeCharacteristic = nil
+        notifyCharacteristic = nil
+        batteryLevelCharacteristic = nil
+        firmwareRevisionCharacteristic = nil
+        resetConnectionHandshakeState()
+    }
+
+    private func scheduleScanTimeout(timeoutSeconds: TimeInterval) {
+        guard timeoutSeconds > 0 else { return }
+        let nanos = UInt64(timeoutSeconds * 1_000_000_000)
+        scanTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: nanos)
+            guard !Task.isCancelled else { return }
+            await self?.handleScanTimeout()
+        }
+    }
+
+    private func handleScanTimeout() {
+        guard state == .scanning else { return }
+        log(.info, "Scan timeout elapsed; stopping scan")
+        stopScanning()
+    }
+
+    private func schedulePaginationIdleTimeout() {
+        paginationIdleTask?.cancel()
+        let nanos = paginationIdleTimeoutNanos
+        paginationIdleTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: nanos)
+            guard !Task.isCancelled else { return }
+            await self?.handleHistoryPageBoundary(reason: "idle_timeout")
+        }
+    }
+
+    private func handleHistoryPageBoundary(reason: String) async {
+        guard paginationState.isActive else { return }
+        paginationIdleTask?.cancel()
+        paginationIdleTask = nil
+
+        let receivedFullPage = paginationState.eventsInCurrentPage >= paginationState.maxEventsPerPage
+        let hasRemainingPageBudget = paginationState.pagesRequested < paginationState.maxPages
+        let cursorAdvanced = paginationState.lastEventTimestamp > paginationState.lastPageStartTimestamp
+
+        if receivedFullPage && hasRemainingPageBudget && cursorAdvanced {
+            let nextPage = paginationState.pagesRequested + 1
+            let nextStart = paginationState.lastEventTimestamp
+            paginationState.pagesRequested = nextPage
+            paginationState.eventsInCurrentPage = 0
+            paginationState.lastPageStartTimestamp = nextStart
+
+            let request = OuraProtocolRequests.getEvents(
+                startTimestamp: nextStart,
+                maxEvents: UInt8(clamping: paginationState.maxEventsPerPage)
+            )
+            await logger.log(
+                .ble,
+                level: .info,
+                "History sync page \(nextPage)/\(paginationState.maxPages) requested (startTs=\(nextStart), reason=\(reason))"
+            )
+            sendRawData(request)
+            schedulePaginationIdleTimeout()
+        } else {
+            let pages = paginationState.pagesRequested
+            let total = paginationState.totalEventsReceived
+            paginationState.isActive = false
+            await logger.log(
+                .ble,
+                level: .info,
+                "History sync completed (pages=\(pages), totalEvents=\(total), reason=\(reason))"
+            )
+        }
+    }
+
+    private func cancelPagination(reason: String) {
+        paginationIdleTask?.cancel()
+        paginationIdleTask = nil
+        if paginationState.isActive {
+            let pages = paginationState.pagesRequested
+            let total = paginationState.totalEventsReceived
+            paginationState.isActive = false
+            log(.info, "History sync cancelled (pages=\(pages), totalEvents=\(total), reason=\(reason))")
+        }
+    }
+
+    private func parseFirmwareVersion(from payload: Data) -> String? {
+        guard !payload.isEmpty else { return nil }
+
+        // If payload is a printable ASCII version string containing '.', preserve it directly.
+        let isPrintableASCII = payload.allSatisfy { $0 >= 0x20 && $0 <= 0x7E }
+        if isPrintableASCII, payload.contains(UInt8(ascii: ".")),
+           let ascii = String(data: payload, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !ascii.isEmpty {
+            return ascii
+        }
+
+        // Otherwise decode numeric version components (e.g. [3, 0, 1] -> "3.0.1").
+        let bytes = Array(payload.prefix(3))
+        return bytes.map(String.init).joined(separator: ".")
+    }
+
+    private func log(_ level: DiagnosticLogger.Level, _ message: String) {
+        logger.logAsync(.ble, level: level, message)
     }
 }
 
 // MARK: - Private CoreBluetooth Bridge Class
 
 /// Non-isolated delegate bridge forwarding CoreBluetooth delegate events to the `BLEEngine` actor.
+/// All mutable dictionary accesses are synchronized via `peripheralsLock`.
 private final class BLECentralBridge: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, @unchecked Sendable {
-    private unowned let engine: BLEEngine
+    private weak var engine: BLEEngine?
+    private let centralQueue = DispatchQueue(label: "org.openring.ble.central", qos: .userInitiated)
     private var centralManager: CBCentralManager!
+
+    private let peripheralsLock = NSLock()
     private var discoveredPeripherals: [UUID: CBPeripheral] = [:]
-    
+
     var isPoweredOn: Bool {
-        return centralManager.state == .poweredOn
+        centralManager.state == .poweredOn
     }
-    
+
     init(engine: BLEEngine, restoreIdentifier: String?) {
         self.engine = engine
         super.init()
-        
+
         var options: [String: Any] = [
             CBCentralManagerOptionShowPowerAlertKey: true
         ]
         if let restoreId = restoreIdentifier {
             options[CBCentralManagerOptionRestoreIdentifierKey] = restoreId
         }
-        
+
         self.centralManager = CBCentralManager(
             delegate: self,
-            queue: DispatchQueue(label: "org.openring.ble.central", qos: .userInitiated),
+            queue: centralQueue,
             options: options
         )
     }
-    
+
+    private func storePeripheral(_ peripheral: CBPeripheral) {
+        peripheralsLock.lock()
+        discoveredPeripherals[peripheral.identifier] = peripheral
+        peripheralsLock.unlock()
+    }
+
+    private func peripheral(for identifier: UUID) -> CBPeripheral? {
+        peripheralsLock.lock()
+        defer { peripheralsLock.unlock() }
+        return discoveredPeripherals[identifier]
+    }
+
+    private func allDiscoveredPeripherals() -> [CBPeripheral] {
+        peripheralsLock.lock()
+        defer { peripheralsLock.unlock() }
+        return Array(discoveredPeripherals.values)
+    }
+
     func startScanning() {
         centralManager.scanForPeripherals(
             withServices: [GATTConstants.serviceUUID],
             options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
         )
     }
-    
+
     func stopScanning() {
         centralManager.stopScan()
     }
-    
+
     func connect(to identifier: UUID) {
-        guard let peripheral = discoveredPeripherals[identifier] else { return }
+        guard let peripheral = peripheral(for: identifier) else { return }
         stopScanning()
         centralManager.connect(peripheral, options: [
             CBConnectPeripheralOptionNotifyOnDisconnectionKey: true
         ])
     }
-    
+
     func disconnect() {
-        for peripheral in discoveredPeripherals.values {
+        for peripheral in allDiscoveredPeripherals() {
             if peripheral.state == .connected || peripheral.state == .connecting {
                 centralManager.cancelPeripheralConnection(peripheral)
             }
         }
     }
-    
+
     // MARK: - CBCentralManagerDelegate
-    
+
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        let isPowered = (central.state == .poweredOn)
+        let cbState = central.state
         let auth = CBCentralManager.authorization
         Task { [weak engine] in
-            await engine?.handleCentralStateChange(
-                poweredOn: isPowered,
-                authStatus: auth,
-                stateDescription: "\(central.state.rawValue)"
-            )
+            await engine?.handleCentralStateChange(cbState: cbState, authStatus: auth)
         }
     }
-    
-    func centralManager(_ central: CBCentralManager, willRestoreState dict: [String : Any]) {
+
+    func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
         if let peripherals = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] {
             for peripheral in peripherals {
-                discoveredPeripherals[peripheral.identifier] = peripheral
+                storePeripheral(peripheral)
                 peripheral.delegate = self
             }
         }
     }
-    
-    func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String : Any], rssi RSSI: NSNumber) {
+
+    func centralManager(
+        _ central: CBCentralManager,
+        didDiscover peripheral: CBPeripheral,
+        advertisementData: [String: Any],
+        rssi RSSI: NSNumber
+    ) {
         let id = peripheral.identifier
         let name = peripheral.name ?? (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? "Oura Ring"
-        discoveredPeripherals[id] = peripheral
+        storePeripheral(peripheral)
         peripheral.delegate = self
-        
+
         Task { [weak engine] in
             await engine?.handleDiscoveredPeripheral(identifier: id, name: name, rssi: RSSI.intValue)
         }
     }
-    
+
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         peripheral.delegate = self
         Task { [weak engine] in
             await engine?.handleConnected(peripheral: peripheral)
         }
     }
-    
+
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: (any Error)?) {
         Task { [weak engine] in
             await engine?.handleDisconnected(error: error)
         }
     }
-    
+
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: (any Error)?) {
         Task { [weak engine] in
             await engine?.handleDisconnected(error: error)
         }
     }
-    
+
     // MARK: - CBPeripheralDelegate
-    
+
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: (any Error)?) {
         guard let services = peripheral.services else { return }
-        for service in services where service.uuid == GATTConstants.serviceUUID {
-            peripheral.discoverCharacteristics([GATTConstants.writeUUID, GATTConstants.notifyUUID], for: service)
+        for service in services {
+            if service.uuid == GATTConstants.serviceUUID {
+                peripheral.discoverCharacteristics([GATTConstants.writeUUID, GATTConstants.notifyUUID], for: service)
+            } else if service.uuid == GATTConstants.batteryServiceUUID {
+                peripheral.discoverCharacteristics([GATTConstants.batteryLevelUUID], for: service)
+            } else if service.uuid == GATTConstants.deviceInformationServiceUUID {
+                peripheral.discoverCharacteristics([GATTConstants.firmwareRevisionUUID], for: service)
+            }
         }
     }
-    
+
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: (any Error)?) {
         Task { [weak engine] in
             await engine?.handleDiscoveredCharacteristics(service: service)
         }
     }
-    
+
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: (any Error)?) {
         Task { [weak engine] in
             await engine?.handleNotificationStateUpdated(characteristic: characteristic)
         }
     }
-    
+
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: (any Error)?) {
         guard let data = characteristic.value, !data.isEmpty else { return }
+        let uuid = characteristic.uuid
         Task { [weak engine] in
-            await engine?.handleIncomingNotification(data: data)
+            if uuid == GATTConstants.batteryLevelUUID {
+                await engine?.handleGATTBatteryLevel(data: data)
+            } else if uuid == GATTConstants.firmwareRevisionUUID {
+                await engine?.handleGATTFirmwareRevision(data: data)
+            } else {
+                await engine?.handleIncomingNotification(data: data)
+            }
         }
     }
 }

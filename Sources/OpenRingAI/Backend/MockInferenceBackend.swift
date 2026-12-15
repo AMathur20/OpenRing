@@ -1,6 +1,6 @@
 import Foundation
 
-/// Swift 6 isolated actor simulating local LLM inference for hermetic offline testing and CI workflows.
+/// Swift 6 isolated actor simulating local LLM inference for hermetic offline testing and `v0.1-testable` builds.
 /// Emits streaming token chunks matching the 3-paragraph sports physiology output standard.
 public actor MockInferenceBackend: InferenceBackend {
     
@@ -8,18 +8,22 @@ public actor MockInferenceBackend: InferenceBackend {
     
     public private(set) var isLoaded: Bool
     public nonisolated let modelTag: String
+    public nonisolated let isSimulated: Bool = true
+    public nonisolated let backendDisplayName: String
     public var tokenDelayNanos: UInt64
     
     // MARK: - Initialization
     
     public init(
-        modelTag: String = "mock-llama-3.2-3b-q4",
+        modelTag: String = "simulated-mock-v0.1",
         isLoadedInitially: Bool = false,
-        tokenDelayNanos: UInt64 = 0
+        tokenDelayNanos: UInt64 = 0,
+        backendDisplayName: String = "Simulated AI (Mock Backend — On-Device llama.cpp Deferred)"
     ) {
         self.modelTag = modelTag
         self.isLoaded = isLoadedInitially
         self.tokenDelayNanos = tokenDelayNanos
+        self.backendDisplayName = backendDisplayName
     }
     
     // MARK: - InferenceBackend Implementation
@@ -48,14 +52,19 @@ public actor MockInferenceBackend: InferenceBackend {
         let delay = self.tokenDelayNanos
         
         return AsyncStream { continuation in
-            Task {
+            let task = Task {
                 for token in tokens {
+                    if Task.isCancelled { break }
                     if delay > 0 {
                         try? await Task.sleep(nanoseconds: delay)
                     }
+                    if Task.isCancelled { break }
                     continuation.yield(token)
                 }
                 continuation.finish()
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
             }
         }
     }

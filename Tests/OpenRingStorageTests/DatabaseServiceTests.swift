@@ -1,22 +1,101 @@
 import Testing
 import Foundation
+import SQLite3
+import OpenRingCore
+import OpenRingMock
 @testable import OpenRingStorage
 
-@Suite("SQLite WAL Storage Tests")
+@Suite("OpenRingStorage SQLite, Evaluation & Sync Tests")
 struct DatabaseServiceTests {
-    
-    @Test("Database initialization in memory and migration execution")
-    func testDatabaseInit() async throws {
-        let dbService = try DatabaseService(inMemory: true)
-        
+
+    // MARK: - Helpers
+
+    private static func utcTimestampMs(year: Int, month: Int, day: Int, hour: Int, minute: Int = 0) -> Int64 {
+        var comps = DateComponents()
+        comps.calendar = Calendar(identifier: .gregorian)
+        comps.timeZone = TimeZone(secondsFromGMT: 0)
+        comps.year = year
+        comps.month = month
+        comps.day = day
+        comps.hour = hour
+        comps.minute = minute
+        let date = comps.date!
+        return Int64(date.timeIntervalSince1970 * 1000.0)
+    }
+
+    // MARK: - Migrations & Persistence
+
+    @Test("Database initialization in memory runs v1 and v2 migrations and logs diagnostics")
+    func testDatabaseInitAndMigrations() async throws {
+        let logger = DiagnosticLogger(capacity: 50)
+        let dbService = try DatabaseService(inMemory: true, logger: logger)
+
         let evaluations = try await dbService.fetchLatestDailyEvaluations(limit: 10)
         #expect(evaluations.isEmpty)
+
+        // Allow fire-and-forget logAsync tasks to flush
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let dbLogs = await logger.entries(subsystem: .database)
+        #expect(!dbLogs.isEmpty)
+        #expect(dbLogs.contains { $0.message.contains("v1_initial_schema") })
+        #expect(dbLogs.contains { $0.message.contains("v2_testable_columns") })
     }
-    
+
+    @Test("Migration v2 upgrades an existing v1-only disk database without losing existing rows")
+    func testV1ToV2UpgradeOnDisk() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+        let dbPath = tempDir.appendingPathComponent("openring-v1-upgrade-\(UUID().uuidString).sqlite").path
+        defer {
+            try? FileManager.default.removeItem(atPath: dbPath)
+            try? FileManager.default.removeItem(atPath: "\(dbPath)-wal")
+            try? FileManager.default.removeItem(atPath: "\(dbPath)-shm")
+        }
+
+        // Create a legacy v1-only database lacking temperatureBaseline & sleepStagesEncoded
+        var rawDb: OpaquePointer?
+        #expect(sqlite3_open_v2(dbPath, &rawDb, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK)
+        let legacySQL = """
+            CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, applied_at INTEGER NOT NULL);
+            CREATE TABLE raw_ingestion_log (id INTEGER PRIMARY KEY AUTOINCREMENT, receivedTimestamp INTEGER NOT NULL, packetType INTEGER NOT NULL, sequenceId INTEGER NOT NULL, framePayload BLOB NOT NULL);
+            CREATE TABLE biometric_samples (timestamp INTEGER PRIMARY KEY, heartRateBpm REAL NOT NULL, rmssdMs REAL NOT NULL, motionIntensity REAL NOT NULL, ppgSignalQuality REAL NOT NULL);
+            CREATE TABLE temperature_telemetry (timestamp INTEGER PRIMARY KEY, rawCelsius REAL NOT NULL, baselineOffsetCelsius REAL NOT NULL);
+            CREATE TABLE sleep_episodes (sessionId TEXT PRIMARY KEY, startTime INTEGER NOT NULL, endTime INTEGER NOT NULL, durationSeconds INTEGER NOT NULL, efficiencyRatio REAL NOT NULL, deepSleepSeconds INTEGER NOT NULL, remSleepSeconds INTEGER NOT NULL, lightSleepSeconds INTEGER NOT NULL, awakeSeconds INTEGER NOT NULL, lowestHeartRate INTEGER NOT NULL, averageHeartRate REAL NOT NULL, averageRmssd REAL NOT NULL, temperatureDeviation REAL NOT NULL);
+            CREATE TABLE daily_evaluations (evaluationDate TEXT PRIMARY KEY, readinessScore INTEGER NOT NULL, sleepScore INTEGER NOT NULL, rhrBaseline REAL NOT NULL, hrvBaseline REAL NOT NULL, aiSynthesisMarkdown TEXT, aiModelTag TEXT, generatedAt INTEGER NOT NULL);
+            INSERT INTO schema_migrations (version, applied_at) VALUES ('v1_initial_schema', 1700000000000);
+            INSERT INTO daily_evaluations (evaluationDate, readinessScore, sleepScore, rhrBaseline, hrvBaseline, aiSynthesisMarkdown, aiModelTag, generatedAt) VALUES ('2026-09-10', 81, 85, 53.0, 62.0, 'Legacy note', 'mock', 1700000000000);
+        """
+        #expect(sqlite3_exec(rawDb, legacySQL, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close_v2(rawDb)
+
+        // Reopen with DatabaseService -> v2 migration must succeed and keep legacy row intact
+        let dbService = try DatabaseService(customPath: dbPath)
+        let legacyEval = try await dbService.fetchDailyEvaluation(for: "2026-09-10")
+        #expect(legacyEval != nil)
+        #expect(legacyEval?.readinessScore == 81)
+        #expect(legacyEval?.temperatureBaseline == nil)
+        #expect(legacyEval?.aiSynthesisMarkdown == "Legacy note")
+
+        // Verify v2 columns are now writable and readable
+        let upgradedEval = DailyEvaluationRecord(
+            evaluationDate: "2026-09-11",
+            readinessScore: 86,
+            sleepScore: 89,
+            rhrBaseline: 52.0,
+            hrvBaseline: 65.0,
+            temperatureBaseline: 33.42,
+            aiSynthesisMarkdown: nil,
+            aiModelTag: nil,
+            generatedAt: 1700086400000
+        )
+        try await dbService.saveDailyEvaluation(upgradedEval)
+        let fetchedUpgraded = try await dbService.fetchDailyEvaluation(for: "2026-09-11")
+        #expect(fetchedUpgraded?.temperatureBaseline == 33.42)
+    }
+
     @Test("Save and range query biometric samples")
     func testBiometricSamplePersistence() async throws {
         let dbService = try DatabaseService(inMemory: true)
-        
+
         let sample1 = BiometricSampleRecord(
             timestamp: 1715000000000,
             heartRateBpm: 54.0,
@@ -31,37 +110,543 @@ struct DatabaseServiceTests {
             motionIntensity: 0.1,
             ppgSignalQuality: 0.98
         )
-        
+
         try await dbService.saveBiometricSamples([sample1, sample2])
-        
+
         let fetched = try await dbService.fetchBiometrics(from: 1715000000000, to: 1715000500000)
         #expect(fetched.count == 2)
         #expect(fetched[0].heartRateBpm == 54.0)
         #expect(fetched[1].heartRateBpm == 52.0)
     }
-    
-    @Test("Save and query daily evaluation record")
-    func testDailyEvaluationPersistence() async throws {
+
+    @Test("Round-trip persistence for temperatureBaseline and sleepStages")
+    func testV2ColumnsRoundTrip() async throws {
         let dbService = try DatabaseService(inMemory: true)
-        
+
         let eval = DailyEvaluationRecord(
             evaluationDate: "2026-09-16",
             readinessScore: 84,
             sleepScore: 88,
             rhrBaseline: 52.0,
             hrvBaseline: 64.0,
+            temperatureBaseline: 33.58,
             aiSynthesisMarkdown: "Your autonomic recovery is optimal today.",
-            aiModelTag: "Llama-3.2-3B-Instruct-Q4_K_M",
+            aiModelTag: "simulated-mock-v0.1",
             generatedAt: 1715010000000
         )
-        
         try await dbService.saveDailyEvaluation(eval)
-        
-        let records = try await dbService.fetchLatestDailyEvaluations(limit: 1)
-        #expect(records.count == 1)
-        #expect(records[0].evaluationDate == "2026-09-16")
-        #expect(records[0].readinessScore == 84)
-        #expect(records[0].aiModelTag == "Llama-3.2-3B-Instruct-Q4_K_M")
+
+        let fetchedEval = try await dbService.fetchDailyEvaluation(for: "2026-09-16")
+        #expect(fetchedEval == eval)
+        #expect(fetchedEval?.temperatureBaseline == 33.58)
+
+        let stages: [SleepStage] = [.awake, .light, .deep, .deep, .light, .rem, .rem, .awake]
+        let startMs = Self.utcTimestampMs(year: 2026, month: 9, day: 16, hour: 0)
+        let endMs = startMs + Int64(stages.count * 300_000)
+        let episode = SleepEpisodeRecord(
+            sessionId: "sleep_\(startMs)",
+            startTime: startMs,
+            endTime: endMs,
+            durationSeconds: stages.count * 300,
+            efficiencyRatio: 0.75,
+            deepSleepSeconds: 600,
+            remSleepSeconds: 600,
+            lightSleepSeconds: 600,
+            awakeSeconds: 600,
+            lowestHeartRate: 49,
+            averageHeartRate: 53.5,
+            averageRmssd: 66.0,
+            temperatureDeviation: -0.05,
+            sleepStages: stages
+        )
+        try await dbService.saveSleepEpisode(episode)
+
+        let fetchedEpisode = try await dbService.fetchSleepEpisode(sessionId: episode.sessionId)
+        #expect(fetchedEpisode == episode)
+        #expect(fetchedEpisode?.sleepStages == stages)
+    }
+
+    @Test("Transaction rollback reverts partial writes on error")
+    func testTransactionRollback() async throws {
+        let dbService = try DatabaseService(inMemory: true)
+        struct SimulatedFailure: Error {}
+
+        let sample = BiometricSampleRecord(
+            timestamp: 1715000000000,
+            heartRateBpm: 55.0,
+            rmssdMs: 60.0,
+            motionIntensity: 0.1,
+            ppgSignalQuality: 0.99
+        )
+
+        do {
+            try await dbService.beginTransaction()
+            try await dbService.saveBiometricSamples([sample])
+            throw SimulatedFailure()
+        } catch is SimulatedFailure {
+            try await dbService.rollbackTransaction()
+        }
+
+        let fetched = try await dbService.fetchBiometrics(from: 0, to: Int64.max)
+        #expect(fetched.isEmpty)
+    }
+
+    // MARK: - Date-Matched Sleep Episode Queries
+
+    @Test("fetchSleepEpisode(forDate:) matches exact wake-up date and prefers primary sleep over daytime naps")
+    func testFetchSleepEpisodeForDateAndNapPreference() async throws {
+        let dbService = try DatabaseService(inMemory: true)
+        let utc = TimeZone(secondsFromGMT: 0)!
+
+        // Primary night sleep waking on 2026-09-16 at 07:00 UTC (7h = 25,200s)
+        let nightStart = Self.utcTimestampMs(year: 2026, month: 9, day: 16, hour: 0)
+        let nightEnd = Self.utcTimestampMs(year: 2026, month: 9, day: 16, hour: 7)
+        let primarySleep = SleepEpisodeRecord(
+            sessionId: "sleep_primary_16",
+            startTime: nightStart,
+            endTime: nightEnd,
+            durationSeconds: 25_200,
+            efficiencyRatio: 0.92,
+            deepSleepSeconds: 6000,
+            remSleepSeconds: 6000,
+            lightSleepSeconds: 11_700,
+            awakeSeconds: 1500,
+            lowestHeartRate: 48,
+            averageHeartRate: 52.0,
+            averageRmssd: 68.0,
+            temperatureDeviation: 0.0,
+            sleepStages: [.light, .deep, .rem]
+        )
+
+        // Shorter afternoon nap on the same day 14:00–14:45 UTC (45m = 2,700s)
+        let napStart = Self.utcTimestampMs(year: 2026, month: 9, day: 16, hour: 14, minute: 0)
+        let napEnd = Self.utcTimestampMs(year: 2026, month: 9, day: 16, hour: 14, minute: 45)
+        let afternoonNap = SleepEpisodeRecord(
+            sessionId: "sleep_nap_16",
+            startTime: napStart,
+            endTime: napEnd,
+            durationSeconds: 2_700,
+            efficiencyRatio: 0.85,
+            deepSleepSeconds: 0,
+            remSleepSeconds: 0,
+            lightSleepSeconds: 2_400,
+            awakeSeconds: 300,
+            lowestHeartRate: 58,
+            averageHeartRate: 61.0,
+            averageRmssd: 45.0,
+            temperatureDeviation: 0.1
+        )
+
+        // Next day's sleep waking on 2026-09-17 at 06:30 UTC
+        let nextStart = Self.utcTimestampMs(year: 2026, month: 9, day: 16, hour: 23, minute: 30)
+        let nextEnd = Self.utcTimestampMs(year: 2026, month: 9, day: 17, hour: 6, minute: 30)
+        let nextDaySleep = SleepEpisodeRecord(
+            sessionId: "sleep_primary_17",
+            startTime: nextStart,
+            endTime: nextEnd,
+            durationSeconds: 25_200,
+            efficiencyRatio: 0.90,
+            deepSleepSeconds: 5400,
+            remSleepSeconds: 5400,
+            lightSleepSeconds: 12_600,
+            awakeSeconds: 1800,
+            lowestHeartRate: 50,
+            averageHeartRate: 54.0,
+            averageRmssd: 64.0,
+            temperatureDeviation: 0.05
+        )
+
+        try await dbService.saveSleepEpisodes([primarySleep, afternoonNap, nextDaySleep])
+
+        // 2026-09-16 must select the 7h primary sleep, NOT the more recent 45m afternoon nap!
+        let sep16 = try await dbService.fetchSleepEpisode(forDate: "2026-09-16", timeZone: utc)
+        #expect(sep16?.sessionId == "sleep_primary_16")
+        #expect(sep16?.durationSeconds == 25_200)
+
+        // 2026-09-17 must select the next day's sleep
+        let sep17 = try await dbService.fetchSleepEpisode(forDate: "2026-09-17", timeZone: utc)
+        #expect(sep17?.sessionId == "sleep_primary_17")
+
+        // Date with no sleep returns nil
+        let sep15 = try await dbService.fetchSleepEpisode(forDate: "2026-09-15", timeZone: utc)
+        #expect(sep15 == nil)
+    }
+
+    // MARK: - Raw Event Tag Inspector Queries
+
+    @Test("fetchRawTagSummaries and fetchRecentRawEvents distinguish recognized vs unrecognized .raw tags")
+    func testRawTagInspectorQueries() async throws {
+        let dbService = try DatabaseService(inMemory: true)
+
+        let longPayload = Data((0..<40).map { UInt8($0) })
+        let records = [
+            RawIngestionRecord(receivedTimestamp: 1_000, packetType: 0x42, sequenceId: 0, framePayload: Data([0x10, 0x20, 0x30, 0x40])),
+            RawIngestionRecord(receivedTimestamp: 2_000, packetType: 0x5D, sequenceId: 1, framePayload: Data([52, 65])),
+            RawIngestionRecord(receivedTimestamp: 3_000, packetType: 0x5D, sequenceId: 2, framePayload: Data([54, 62])),
+            RawIngestionRecord(receivedTimestamp: 4_000, packetType: 0x44, sequenceId: 3, framePayload: Data([0xAA, 0xBB, 0xCC])),
+            RawIngestionRecord(receivedTimestamp: 5_000, packetType: 0x6F, sequenceId: 4, framePayload: longPayload)
+        ]
+        try await dbService.saveRawPackets(records)
+
+        let summaries = try await dbService.fetchRawTagSummaries()
+        #expect(summaries.count == 4)
+
+        let hrvSummary = summaries.first { $0.tag == 0x5D }
+        #expect(hrvSummary?.count == 2)
+        #expect(hrvSummary?.isRecognized == true)
+        #expect(hrvSummary?.tagName == "hrv_event")
+        #expect(hrvSummary?.latestReceivedMs == 3_000)
+        #expect(hrvSummary?.latestHexPreview == "36 3e") // 54 = 0x36, 62 = 0x3e
+
+        let timeSyncSummary = summaries.first { $0.tag == 0x42 }
+        #expect(timeSyncSummary?.isRecognized == true)
+        #expect(timeSyncSummary?.tagName == "time_sync")
+
+        let ibiSummary = summaries.first { $0.tag == 0x44 }
+        #expect(ibiSummary?.isRecognized == false)
+        #expect(ibiSummary?.latestHexPreview == "aa bb cc")
+
+        let spo2Summary = summaries.first { $0.tag == 0x6F }
+        #expect(spo2Summary?.isRecognized == false)
+        #expect(spo2Summary?.latestHexPreview.contains("… (40B)") == true)
+
+        let recent = try await dbService.fetchRecentRawEvents(limit: 3)
+        #expect(recent.count == 3)
+        #expect(recent[0].packetType == 0x6F)
+        #expect(recent[0].receivedTimestampMs == 5_000)
+        #expect(recent[1].packetType == 0x44)
+        #expect(recent[2].packetType == 0x5D)
+    }
+
+    // MARK: - SyncCoordinator Anchoring & 4-Stage-Per-Byte Consolidation
+
+    @Test("SyncCoordinator anchors 0x42 timestamps to today and consolidates 21x4=84 sleep stages from MockDataGenerator")
+    func testSyncCoordinatorFullNightStream() async throws {
+        let logger = DiagnosticLogger(capacity: 100)
+        let dbService = try DatabaseService(inMemory: true, logger: logger)
+        let coordinator = SyncCoordinator(database: dbService, logger: logger)
+
+        let generator = MockDataGenerator()
+        let fullNightBytes = generator.generateFullNightStream()
+        let reassembler = PacketReassemblyEngine()
+        let events = await reassembler.ingestAndExtractEvents(fullNightBytes)
+
+        #expect(events.count == 190)
+
+        // Listen for SyncCompletionEvent emitted by processEvents
+        let completionTask = Task<SyncCompletionEvent?, Never> {
+            for await event in coordinator.syncCompletions {
+                return event
+            }
+            return nil
+        }
+
+        try await coordinator.processEvents(events)
+
+        let completion = await completionTask.value
+        #expect(completion != nil)
+        #expect(completion?.eventsProcessed == 190)
+        #expect(completion?.evaluationDate != nil)
+
+        // Verify counts in SQLite
+        let biometrics = try await dbService.fetchBiometrics(from: 0, to: Int64.max)
+        let temps = try await dbService.fetchTemperature(from: 0, to: Int64.max)
+        let rawEvents = try await dbService.fetchRecentRawEvents(limit: 250)
+        #expect(biometrics.count == 84)
+        #expect(temps.count == 84)
+        #expect(rawEvents.count == 190)
+
+        // Verify timestamps are anchored to the current year (NOT 1970 or 1975!)
+        let episode = try await dbService.fetchLatestSleepEpisode()
+        #expect(episode != nil)
+        let currentYear = Calendar.current.component(.year, from: Date())
+        let episodeYear = Calendar.current.component(.year, from: Date(timeIntervalSince1970: Double(episode!.endTime) / 1000.0))
+        #expect(episodeYear == currentYear)
+
+        // Verify exact 4-stage-per-byte consolidation (zero spurious .deep padding, zero baseDeep truncation)
+        let expectedStages = generator.generateRealisticNightSleepStages()
+        #expect(episode?.sleepStages == expectedStages)
+        #expect(episode?.durationSeconds == 84 * 300) // 25,200s = 7h
+        #expect(episode?.awakeSeconds == 5 * 300)     // 1,500s
+        #expect(episode?.lightSleepSeconds == 39 * 300) // 11,700s
+        #expect(episode?.deepSleepSeconds == 20 * 300)  // 6,000s
+        #expect(episode?.remSleepSeconds == 20 * 300)   // 6,000s
+
+        // Verify evaluation was created for today's anchored wake date with rolling thermal baseline
+        let evalDate = DailyEvaluationEngine.calculateWakeDate(forEndTimeMs: episode!.endTime)
+        let evaluation = try await dbService.fetchDailyEvaluation(for: evalDate)
+        #expect(evaluation != nil)
+        #expect(evaluation?.temperatureBaseline != nil)
+        #expect(evaluation!.temperatureBaseline! > 33.0)
+        #expect(evaluation?.aiSynthesisMarkdown == nil)
+
+        // Verify date-matched lookup returns the same episode
+        let matchedEpisode = try await dbService.fetchSleepEpisode(forDate: evalDate)
+        #expect(matchedEpisode?.sessionId == episode?.sessionId)
+
+        // Verify [SyncCoordinator] diagnostic logs were emitted
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let syncLogs = await logger.entries(subsystem: .sync)
+        #expect(!syncLogs.isEmpty)
+        #expect(syncLogs.contains { $0.message.contains("0x42 timeSync anchor") })
+        #expect(syncLogs.contains { $0.message.contains("Batch synced") })
+    }
+
+    @Test("SyncCoordinator pre-scans 0x42 anchor even when preceding events arrive first and falls back to host clock without 0x42")
+    func testSyncCoordinatorAnchoringEdgeCases() async throws {
+        // Case 1: Events precede 0x42 in the batch
+        let db1 = try DatabaseService(inMemory: true)
+        let coord1 = SyncCoordinator(database: db1)
+        let anchorUnix = UInt32(Self.utcTimestampMs(year: 2026, month: 10, day: 1, hour: 0) / 1000)
+
+        let hrvBeforeAnchor = RingEvent(
+            tag: 0x5D,
+            name: "hrv_event",
+            timestampDeciseconds: 500_000,
+            rawBody: Data([52, 66]),
+            payload: .hrv(samples: [HRVSample(averageHeartRateBpm: 52, averageRmssdMs: 66)])
+        )
+        let lateTimeSync = RingEvent(
+            tag: 0x42,
+            name: "time_sync",
+            timestampDeciseconds: 500_000,
+            rawBody: Data(count: 4),
+            payload: .timeSync(unixSeconds: anchorUnix)
+        )
+
+        try await coord1.processEvents([hrvBeforeAnchor, lateTimeSync])
+        let samples1 = try await db1.fetchBiometrics(from: 0, to: Int64.max)
+        #expect(samples1.count == 1)
+        #expect(samples1[0].timestamp == Int64(anchorUnix) * 1000)
+
+        // Case 2: No 0x42 present -> host wall-clock fallback (never 1970/1975!)
+        let db2 = try DatabaseService(inMemory: true)
+        let coord2 = SyncCoordinator(database: db2)
+        let unanchoredHrv = RingEvent(
+            tag: 0x5D,
+            name: "hrv_event",
+            timestampDeciseconds: 12_345,
+            rawBody: Data([55, 60]),
+            payload: .hrv(samples: [HRVSample(averageHeartRateBpm: 55, averageRmssdMs: 60)])
+        )
+        try await coord2.processEvents([unanchoredHrv])
+        let samples2 = try await db2.fetchBiometrics(from: 0, to: Int64.max)
+        #expect(samples2.count == 1)
+        let year2 = Calendar.current.component(.year, from: Date(timeIntervalSince1970: Double(samples2[0].timestamp) / 1000.0))
+        let currentYear = Calendar.current.component(.year, from: Date())
+        #expect(year2 == currentYear)
+    }
+
+    @Test("SyncCoordinator startSync debounces streaming burst and emits SyncCompletionEvent")
+    func testSyncCoordinatorStreamingDebounceFlush() async throws {
+        let dbService = try DatabaseService(inMemory: true)
+        let coordinator = SyncCoordinator(
+            database: dbService,
+            streamFlushDebounceNanoseconds: 80_000_000 // 80ms for fast deterministic test
+        )
+
+        let (eventStream, eventContinuation) = AsyncStream.makeStream(of: RingEvent.self)
+        await coordinator.startSync(from: eventStream)
+
+        let completionTask = Task<SyncCompletionEvent?, Never> {
+            for await event in coordinator.syncCompletions {
+                return event
+            }
+            return nil
+        }
+
+        let generator = MockDataGenerator()
+        let anchorUnix = MockDataGenerator.defaultNightStartUnixSeconds()
+        let tsEvent = RingEvent.from(packet: generator.generateTimeSyncPacket(timestampDeciseconds: 1_000_000, unixSeconds: anchorUnix))
+        let sleepPacket1 = RingEvent.from(packet: generator.generateSleepPhasePacket(timestampDeciseconds: 1_000_000, stages: [.awake, .light, .deep, .deep]))
+        let sleepPacket2 = RingEvent.from(packet: generator.generateSleepPhasePacket(timestampDeciseconds: 1_012_000, stages: [.light, .rem, .rem, .awake]))
+
+        eventContinuation.yield(tsEvent)
+        eventContinuation.yield(sleepPacket1)
+        eventContinuation.yield(sleepPacket2)
+        // Do NOT finish the stream yet — verify idle debounce flushes and emits SyncCompletionEvent!
+
+        let completion = await completionTask.value
+        #expect(completion != nil)
+        #expect(completion?.eventsProcessed == 3)
+        #expect(completion?.evaluationDate != nil)
+
+        let episode = try await dbService.fetchLatestSleepEpisode()
+        #expect(episode?.sleepStages == [.awake, .light, .deep, .deep, .light, .rem, .rem, .awake])
+        #expect(episode?.durationSeconds == 8 * 300)
+
+        eventContinuation.finish()
+        await coordinator.stopSync()
+    }
+
+    // MARK: - DailyEvaluationEngine: AI Isolation, Thermal EMA & Nap Guard
+
+    @Test("DailyEvaluationEngine never copies yesterday's AI synthesis onto today, preserves today's synthesis, and updates rolling temperatureBaseline EMA")
+    func testDailyEvaluationAIIsolationAndThermalEMA() async throws {
+        let dbService = try DatabaseService(inMemory: true)
+        let engine = DailyEvaluationEngine(database: dbService)
+        let utc = TimeZone(secondsFromGMT: 0)!
+
+        // Day 1: 2026-09-15 (mean nocturnal skin temp = 33.40 C)
+        let day1Start = Self.utcTimestampMs(year: 2026, month: 9, day: 15, hour: 0)
+        let day1End = Self.utcTimestampMs(year: 2026, month: 9, day: 15, hour: 7)
+        try await dbService.saveBiometricSamples([
+            BiometricSampleRecord(timestamp: day1Start + 300_000, heartRateBpm: 50.0, rmssdMs: 70.0, motionIntensity: 0.0, ppgSignalQuality: 1.0)
+        ])
+        try await dbService.saveTemperatureRecords([
+            TemperatureTelemetryRecord(timestamp: day1Start + 300_000, rawCelsius: 33.40, baselineOffsetCelsius: 0.40)
+        ])
+        let day1Episode = SleepEpisodeRecord(
+            sessionId: "sleep_day1",
+            startTime: day1Start,
+            endTime: day1End,
+            durationSeconds: 25_200,
+            efficiencyRatio: 0.92,
+            deepSleepSeconds: 5400,
+            remSleepSeconds: 5400,
+            lightSleepSeconds: 12_600,
+            awakeSeconds: 1800,
+            lowestHeartRate: 0,
+            averageHeartRate: 0,
+            averageRmssd: 0,
+            temperatureDeviation: 0,
+            sleepStages: [.light, .deep, .rem]
+        )
+
+        let (day1Eval, day1Updated) = try await engine.evaluateSleepSession(day1Episode, timeZone: utc)
+        #expect(day1Eval.evaluationDate == "2026-09-15")
+        #expect(day1Eval.temperatureBaseline == 33.40)
+        #expect(day1Updated.temperatureDeviation == 0.0) // First night establishes baseline -> 0.0 deviation!
+        #expect(day1Updated.sleepStages == [.light, .deep, .rem]) // Preserved!
+
+        // Attach AI coaching markdown to Day 1
+        let day1WithAI = DailyEvaluationRecord(
+            evaluationDate: day1Eval.evaluationDate,
+            readinessScore: day1Eval.readinessScore,
+            sleepScore: day1Eval.sleepScore,
+            rhrBaseline: day1Eval.rhrBaseline,
+            hrvBaseline: day1Eval.hrvBaseline,
+            temperatureBaseline: day1Eval.temperatureBaseline,
+            aiSynthesisMarkdown: "Yesterday's Day 1 AI summary — must NEVER appear on Day 2!",
+            aiModelTag: "simulated-mock-v0.1",
+            generatedAt: day1Eval.generatedAt
+        )
+        try await dbService.saveDailyEvaluation(day1WithAI)
+
+        // Day 2: 2026-09-16 (mean nocturnal skin temp = 34.00 C -> +0.60 C above Day 1 baseline 33.40 C)
+        let day2Start = Self.utcTimestampMs(year: 2026, month: 9, day: 16, hour: 0)
+        let day2End = Self.utcTimestampMs(year: 2026, month: 9, day: 16, hour: 7)
+        try await dbService.saveBiometricSamples([
+            BiometricSampleRecord(timestamp: day2Start + 300_000, heartRateBpm: 52.0, rmssdMs: 65.0, motionIntensity: 0.0, ppgSignalQuality: 1.0)
+        ])
+        try await dbService.saveTemperatureRecords([
+            TemperatureTelemetryRecord(timestamp: day2Start + 300_000, rawCelsius: 34.00, baselineOffsetCelsius: 1.00)
+        ])
+        let day2Episode = SleepEpisodeRecord(
+            sessionId: "sleep_day2",
+            startTime: day2Start,
+            endTime: day2End,
+            durationSeconds: 25_200,
+            efficiencyRatio: 0.90,
+            deepSleepSeconds: 5400,
+            remSleepSeconds: 5400,
+            lightSleepSeconds: 12_600,
+            awakeSeconds: 1800,
+            lowestHeartRate: 0,
+            averageHeartRate: 0,
+            averageRmssd: 0,
+            temperatureDeviation: 0
+        )
+
+        let (day2Eval, day2Updated) = try await engine.evaluateSleepSession(day2Episode, timeZone: utc)
+        #expect(day2Eval.evaluationDate == "2026-09-16")
+        // Yesterday's AI text MUST NOT be copied onto Day 2
+        #expect(day2Eval.aiSynthesisMarkdown == nil)
+        #expect(day2Eval.aiModelTag == nil)
+        // Deviation must reflect genuine +0.60 C delta against Day 1's 33.40 C baseline
+        #expect(abs(day2Updated.temperatureDeviation - 0.60) < 0.01)
+        // Rolling 14-day EMA: alpha = 2/15 => 33.40 + (2/15)*0.60 = 33.48
+        let expectedEma = SignalProcessor.updateExponentialMovingAverage(currentBaseline: 33.40, newDailyValue: 34.00, windowDays: 14.0)
+        #expect(day2Eval.temperatureBaseline != nil)
+        #expect(abs(day2Eval.temperatureBaseline! - expectedEma) < 0.0001)
+
+        // Now save Day 2's OWN AI synthesis and re-evaluate Day 2 -> Day 2's AI synthesis MUST be preserved!
+        let day2WithAI = DailyEvaluationRecord(
+            evaluationDate: day2Eval.evaluationDate,
+            readinessScore: day2Eval.readinessScore,
+            sleepScore: day2Eval.sleepScore,
+            rhrBaseline: day2Eval.rhrBaseline,
+            hrvBaseline: day2Eval.hrvBaseline,
+            temperatureBaseline: day2Eval.temperatureBaseline,
+            aiSynthesisMarkdown: "Today's Day 2 AI summary — must be preserved on re-eval!",
+            aiModelTag: "simulated-mock-v0.1",
+            generatedAt: day2Eval.generatedAt
+        )
+        try await dbService.saveDailyEvaluation(day2WithAI)
+
+        let (day2ReEval, _) = try await engine.evaluateSleepSession(day2Episode, timeZone: utc)
+        #expect(day2ReEval.aiSynthesisMarkdown == "Today's Day 2 AI summary — must be preserved on re-eval!")
+        #expect(day2ReEval.aiModelTag == "simulated-mock-v0.1")
+    }
+
+    @Test("DailyEvaluationEngine guards primary night evaluation from being overwritten by a shorter daytime nap")
+    func testDailyEvaluationNapGuard() async throws {
+        let dbService = try DatabaseService(inMemory: true)
+        let engine = DailyEvaluationEngine(database: dbService)
+        let utc = TimeZone(secondsFromGMT: 0)!
+
+        // 7-hour primary night sleep waking at 07:00 UTC
+        let nightStart = Self.utcTimestampMs(year: 2026, month: 9, day: 20, hour: 0)
+        let nightEnd = Self.utcTimestampMs(year: 2026, month: 9, day: 20, hour: 7)
+        let primarySleep = SleepEpisodeRecord(
+            sessionId: "sleep_primary_20",
+            startTime: nightStart,
+            endTime: nightEnd,
+            durationSeconds: 25_200,
+            efficiencyRatio: 0.94,
+            deepSleepSeconds: 6000,
+            remSleepSeconds: 6000,
+            lightSleepSeconds: 11_700,
+            awakeSeconds: 1500,
+            lowestHeartRate: 48,
+            averageHeartRate: 51.0,
+            averageRmssd: 72.0,
+            temperatureDeviation: 0.0
+        )
+
+        let (primaryEval, _) = try await engine.evaluateSleepSession(primarySleep, timeZone: utc)
+        #expect(primaryEval.sleepScore >= 90)
+
+        // 45-minute afternoon nap waking at 15:00 UTC on the same date
+        let napStart = Self.utcTimestampMs(year: 2026, month: 9, day: 20, hour: 14, minute: 15)
+        let napEnd = Self.utcTimestampMs(year: 2026, month: 9, day: 20, hour: 15, minute: 0)
+        let nap = SleepEpisodeRecord(
+            sessionId: "sleep_nap_20",
+            startTime: napStart,
+            endTime: napEnd,
+            durationSeconds: 2_700,
+            efficiencyRatio: 0.80,
+            deepSleepSeconds: 0,
+            remSleepSeconds: 0,
+            lightSleepSeconds: 2_160,
+            awakeSeconds: 540,
+            lowestHeartRate: 60,
+            averageHeartRate: 64.0,
+            averageRmssd: 40.0,
+            temperatureDeviation: 0.2
+        )
+
+        let (afterNapEval, _) = try await engine.evaluateSleepSession(nap, timeZone: utc)
+
+        // Primary evaluation must NOT be overwritten by the short nap's low sleep score!
+        #expect(afterNapEval.sleepScore == primaryEval.sleepScore)
+        #expect(afterNapEval.readinessScore == primaryEval.readinessScore)
+
+        let persistedEval = try await dbService.fetchDailyEvaluation(for: "2026-09-20")
+        #expect(persistedEval?.sleepScore == primaryEval.sleepScore)
+
+        // The nap record itself IS still persisted in sleep_episodes
+        let persistedNap = try await dbService.fetchSleepEpisode(sessionId: "sleep_nap_20")
+        #expect(persistedNap != nil)
     }
 }
-

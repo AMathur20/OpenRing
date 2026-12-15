@@ -1,41 +1,324 @@
 import Foundation
-import CoreBluetooth
+@preconcurrency import CoreBluetooth
 import OpenRingCore
 
 /// Virtual Oura Ring BLE Peripheral simulator running on macOS / iOS.
 /// Advertises GATT Service 0x98ED and simulates the challenge-response authentication
-/// handshake and history event buffer streaming.
+/// handshake, key provisioning (0x24), time sync (0x12), battery/firmware queries (0x0C/0x08),
+/// and MTU-chunked history event buffer streaming (0x10).
 public final class OuraRingMock: NSObject, CBPeripheralManagerDelegate, @unchecked Sendable {
+    
+    /// Default 16-byte testing AES-128 key (`0102030405060708090a0b0c0d0e0f10`).
+    public static let defaultAuthKey = Data((1...16).map { UInt8($0) })
+    
+    /// Default simulated battery percentage reported for opcode `0x0C`.
+    public static let defaultBatteryPercent: UInt8 = 87
+    
+    /// Default simulated firmware version bytes reported for opcode `0x08` (`3.0.1`).
+    public static let defaultFirmwareVersion: [UInt8] = [3, 0, 1]
+    
+    private let lock = NSLock()
+    private let bleQueue = DispatchQueue(label: "org.openring.mock.peripheral", qos: .userInitiated)
+    private let generator = MockDataGenerator()
     
     private var peripheralManager: CBPeripheralManager?
     private var writeCharacteristic: CBMutableCharacteristic?
     private var notifyCharacteristic: CBMutableCharacteristic?
     
-    private let activeKey: Data
-    private var pendingChallengeNonce: Data?
-    private let generator = MockDataGenerator()
+    private var _activeKey: Data
+    private var _pendingChallengeNonce: Data?
+    private var _isAuthenticated: Bool = false
+    private var _isAdvertising: Bool = false
+    private var _batteryPercent: UInt8
+    private var _firmwareVersion: [UInt8]
+    private var _onLog: (@Sendable (String) -> Void)?
     
-    public var isAdvertising: Bool = false
-    public var onLog: (@Sendable (String) -> Void)?
+    // MTU-safe notification FIFO queue state
+    private var _pendingNotificationQueue: [Data] = []
+    private var _subscribedCentralMTUs: [UUID: Int] = [:]
+    private var _negotiatedMTU: Int = 20
+    private var _isWaitingForSubscribers: Bool = false
     
-    public init(authKey: Data? = nil) {
-        if let key = authKey, key.count == 16 {
-            self.activeKey = key
-        } else {
-            // Default 16-byte testing key (0x01, 0x02, ... 0x10)
-            self.activeKey = Data((1...16).map { UInt8($0) })
+    /// Whether the virtual peripheral is currently advertising over BLE.
+    public var isAdvertising: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isAdvertising
+    }
+    
+    /// Whether the currently subscribed central has completed the 0x2F authentication handshake.
+    public var isAuthenticated: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isAuthenticated
+    }
+    
+    /// Returns the active 16-byte AES-128 authentication key.
+    public var activeAuthKey: Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return _activeKey
+    }
+    
+    /// Returns the active 16-byte AES-128 authentication key formatted as lowercase hexadecimal.
+    public var activeAuthKeyHex: String {
+        let key = activeAuthKey
+        return key.map { String(format: "%02x", $0) }.joined()
+    }
+    
+    /// Current negotiated ATT notification chunk size (at least 20 bytes).
+    public var negotiatedMTU: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _negotiatedMTU
+    }
+    
+    /// Number of queued notification chunks waiting to be sent to subscribers.
+    public var pendingChunkCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _pendingNotificationQueue.count
+    }
+    
+    /// Optional callback invoked for every diagnostic log line emitted by the mock peripheral.
+    public var onLog: (@Sendable (String) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onLog
         }
+        set {
+            lock.lock()
+            _onLog = newValue
+            lock.unlock()
+        }
+    }
+    
+    /// Splits arbitrary binary data into MTU-safe notification chunks of size `max(20, mtu)`.
+    public static func chunkData(_ data: Data, mtu: Int) -> [Data] {
+        guard !data.isEmpty else { return [] }
+        let chunkSize = max(20, mtu)
+        var chunks: [Data] = []
+        chunks.reserveCapacity((data.count + chunkSize - 1) / chunkSize)
+        var offset = data.startIndex
+        while offset < data.endIndex {
+            let end = min(offset + chunkSize, data.endIndex)
+            chunks.append(Data(data[offset..<end]))
+            offset = end
+        }
+        return chunks
+    }
+    
+    public init(
+        authKey: Data? = nil,
+        batteryPercent: UInt8 = OuraRingMock.defaultBatteryPercent,
+        firmwareVersion: [UInt8] = OuraRingMock.defaultFirmwareVersion
+    ) {
+        if let key = authKey, key.count == 16 {
+            self._activeKey = key
+        } else {
+            self._activeKey = Self.defaultAuthKey
+        }
+        self._batteryPercent = batteryPercent
+        self._firmwareVersion = firmwareVersion.isEmpty ? Self.defaultFirmwareVersion : firmwareVersion
         super.init()
     }
     
     public func start() {
-        peripheralManager = CBPeripheralManager(delegate: self, queue: nil)
+        bleQueue.async { [weak self] in
+            guard let self else { return }
+            self.peripheralManager = CBPeripheralManager(delegate: self, queue: self.bleQueue)
+        }
     }
     
     public func stop() {
-        peripheralManager?.stopAdvertising()
-        peripheralManager?.removeAllServices()
-        isAdvertising = false
+        bleQueue.async { [weak self] in
+            guard let self else { return }
+            self.peripheralManager?.stopAdvertising()
+            self.peripheralManager?.removeAllServices()
+            self.lock.lock()
+            self._isAdvertising = false
+            self._isAuthenticated = false
+            self._pendingChallengeNonce = nil
+            self._pendingNotificationQueue.removeAll()
+            self._subscribedCentralMTUs.removeAll()
+            self._negotiatedMTU = 20
+            self._isWaitingForSubscribers = false
+            self.lock.unlock()
+        }
+    }
+    
+    /// Resets session authentication and queued notifications (called when centrals unsubscribe).
+    public func resetSession() {
+        lock.lock()
+        _isAuthenticated = false
+        _pendingChallengeNonce = nil
+        _pendingNotificationQueue.removeAll()
+        _isWaitingForSubscribers = false
+        lock.unlock()
+    }
+    
+    // MARK: - Protocol Command Processor (Unit-Testable Core)
+    
+    /// Processes a raw write payload targeting the Oura write characteristic (`98ed0002`)
+    /// and returns the raw response bytes (if any) to be chunked and notified on `98ed0003`.
+    public func processCommand(_ data: Data) -> Data? {
+        log("Received write (\(data.count)B): \(data.map { String(format: "%02X", $0) }.joined(separator: " "))")
+        
+        guard let packet = Packet.parse(from: data) else {
+            log("WARNING: Ignoring malformed write (< 2 bytes)")
+            return nil
+        }
+        
+        // 1. Auth Nonce Request: Packet 0x2F, sub-tag 0x2B ([0x2f, 0x01, 0x2b])
+        if packet.tag == 0x2f, packet.extendedTag == 0x2b {
+            let nonce = generator.generateAuthChallengeNonce()
+            lock.lock()
+            _pendingChallengeNonce = nonce
+            lock.unlock()
+            
+            log("Generated 15-byte challenge nonce. Emitting notify challenge (0x2F/0x2C)...")
+            var challengePayload = Data([0x2c])
+            challengePayload.append(nonce)
+            return Packet(tag: 0x2f, payload: challengePayload).encode()
+        }
+        
+        // 2. Auth Response: Packet 0x2F, sub-tag 0x2D + 16-byte ciphertext
+        if packet.tag == 0x2f, packet.extendedTag == 0x2d {
+            guard packet.payload.count >= 17 else {
+                log("Handshake FAILED: Invalid auth response length (\(packet.payload.count) bytes)")
+                lock.lock()
+                _isAuthenticated = false
+                lock.unlock()
+                return Packet(tag: 0x2f, payload: Data([0x2e, 0x01])).encode()
+            }
+            
+            let ciphertextStart = packet.payload.startIndex + 1
+            let ciphertext = Data(packet.payload[ciphertextStart..<(ciphertextStart + 16)])
+            
+            lock.lock()
+            let key = _activeKey
+            let expectedNonce = _pendingChallengeNonce
+            lock.unlock()
+            
+            log("Received 16-byte auth response ciphertext. Verifying against active key...")
+            do {
+                let decryptedNonce = try OuraAuthCrypto.decryptCiphertext(ciphertext, key: key)
+                if let expected = expectedNonce, decryptedNonce.prefix(expected.count) == expected {
+                    lock.lock()
+                    _isAuthenticated = true
+                    _pendingChallengeNonce = nil
+                    lock.unlock()
+                    log("Handshake SUCCESS! Auth result: 0x00 (authenticated=true)")
+                    return Packet(tag: 0x2f, payload: Data([0x2e, 0x00])).encode()
+                } else {
+                    lock.lock()
+                    _isAuthenticated = false
+                    lock.unlock()
+                    log("Handshake FAILED: Nonce mismatch (check active AES-128 key)")
+                    return Packet(tag: 0x2f, payload: Data([0x2e, 0x01])).encode()
+                }
+            } catch {
+                lock.lock()
+                _isAuthenticated = false
+                lock.unlock()
+                log("Handshake Decryption error: \(error.localizedDescription)")
+                return Packet(tag: 0x2f, payload: Data([0x2e, 0x01])).encode()
+            }
+        }
+        
+        // 3. Set Auth Key / Factory Provisioning: Tag 0x24 + 16-byte key
+        if packet.tag == 0x24 {
+            guard packet.payload.count == 16 else {
+                log("WARNING: Rejected SetAuthKey (0x24) — expected 16-byte payload, got \(packet.payload.count) bytes.")
+                return Packet(tag: 0x24, payload: Data([0x01])).encode()
+            }
+            
+            let newKey = Data(packet.payload)
+            lock.lock()
+            _activeKey = newKey
+            _pendingChallengeNonce = nil
+            lock.unlock()
+            
+            let newKeyHex = newKey.map { String(format: "%02x", $0) }.joined()
+            log("Provisioned new 16-byte AES-128 auth key (0x24): \(newKeyHex)")
+            return Packet(tag: 0x24, payload: Data([0x00])).encode()
+        }
+        
+        // 4. Time Sync: Tag 0x12 ([8-byte LE unixSeconds, 1-byte Int8 timezoneHalfHours])
+        if packet.tag == 0x12 {
+            let p = packet.payload
+            let unixSeconds: UInt64
+            if p.count >= 8 {
+                unixSeconds = p.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt64.self).littleEndian }
+            } else if p.count >= 4 {
+                unixSeconds = UInt64(p.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self).littleEndian })
+            } else {
+                unixSeconds = 0
+            }
+            let tzHalfHours: Int8 = p.count >= 9 ? Int8(bitPattern: p[p.startIndex + 8]) : 0
+            let totalMinutes = Int(tzHalfHours) * 30
+            let sign = totalMinutes >= 0 ? "+" : "-"
+            let absMinutes = abs(totalMinutes)
+            let tzFormatted = String(format: "UTC%@%02d:%02d", sign, absMinutes / 60, absMinutes % 60)
+            let dateStr = ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: TimeInterval(unixSeconds)))
+            
+            log("TimeSync (0x12) acknowledged: hostUnix=\(unixSeconds) (\(dateStr)), tz=\(tzHalfHours) half-hours (\(tzFormatted))")
+            return Packet(tag: 0x12, payload: Data([0x00])).encode()
+        }
+        
+        // 5. Battery Status: Tag 0x0C
+        if packet.tag == 0x0C {
+            lock.lock()
+            let level = _batteryPercent
+            lock.unlock()
+            log("Battery request (0x0C): replying with \(level)%")
+            return Packet(tag: 0x0C, payload: Data([level])).encode()
+        }
+        
+        // 6. Firmware Version: Tag 0x08
+        if packet.tag == 0x08 {
+            lock.lock()
+            let fw = _firmwareVersion
+            lock.unlock()
+            let fwString = fw.map(String.init).joined(separator: ".")
+            log("Firmware request (0x08): replying with v\(fwString)")
+            return Packet(tag: 0x08, payload: Data(fw)).encode()
+        }
+        
+        // 7. Get Events (History Sync): Tag 0x10 — gated on authentication
+        if packet.tag == 0x10 {
+            lock.lock()
+            let authed = _isAuthenticated
+            lock.unlock()
+            
+            guard authed else {
+                log("WARNING: Rejected GetEvents (0x10) — central is not authenticated. Complete 0x2F handshake first.")
+                return nil
+            }
+            
+            // Inspect optional 4-byte LE startTimestamp so paginated sync requests past the end of mock data terminate cleanly
+            let requestedStart: UInt32
+            if packet.payload.count >= 4 {
+                requestedStart = packet.payload.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self).littleEndian }
+            } else {
+                requestedStart = 0
+            }
+            
+            let mockEndDeciseconds = MockDataGenerator.defaultBaseDeciseconds + UInt32(83 * 3000)
+            if requestedStart > 0 && requestedStart >= mockEndDeciseconds {
+                log("GetEvents (0x10) startTimestamp=\(requestedStart): end of synthetic history reached; sending 0x10 completion.")
+                return Packet(tag: 0x10, payload: Data([0x00])).encode()
+            }
+            
+            var stream = generator.generateFullNightStream()
+            stream.append(Packet(tag: 0x10, payload: Data([0x00])).encode())
+            log("Received GetEvents (0x10) from authenticated central (startTimestamp=\(requestedStart)). Streaming \(stream.count) bytes in MTU-safe chunks...")
+            return stream
+        }
+        
+        log("Unhandled opcode 0x\(String(format: "%02X", packet.tag)) (\(packet.payload.count) payload bytes)")
+        return nil
     }
     
     // MARK: - CBPeripheralManagerDelegate
@@ -47,9 +330,11 @@ public final class OuraRingMock: NSObject, CBPeripheralManagerDelegate, @uncheck
             setupServices()
         case .poweredOff:
             log("Bluetooth powered OFF")
-            isAdvertising = false
+            lock.lock()
+            _isAdvertising = false
+            lock.unlock()
         case .unauthorized:
-            log("Bluetooth unauthorized")
+            log("Bluetooth unauthorized — grant Bluetooth access in System Settings > Privacy & Security > Bluetooth")
         case .unsupported:
             log("Bluetooth unsupported on this hardware")
         default:
@@ -98,11 +383,41 @@ public final class OuraRingMock: NSObject, CBPeripheralManagerDelegate, @uncheck
     public func peripheralManagerDidStartAdvertising(_ peripheral: CBPeripheralManager, error: (any Error)?) {
         if let error = error {
             log("Failed to start advertising: \(error.localizedDescription)")
-            isAdvertising = false
+            lock.lock()
+            _isAdvertising = false
+            lock.unlock()
         } else {
-            log("Advertising as 'Oura Ring Gen3 Mock' on GATT 98ed0001-a541-11e4-b6a0-0002a5d5c51b")
-            isAdvertising = true
+            lock.lock()
+            _isAdvertising = true
+            lock.unlock()
+            log("Advertising as 'Oura Ring Gen3 Mock' on GATT \(GATTConstants.serviceUUID)")
         }
+    }
+    
+    public func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didSubscribeTo characteristic: CBCharacteristic) {
+        let centralMTU = max(20, central.maximumUpdateValueLength)
+        lock.lock()
+        _subscribedCentralMTUs[central.identifier] = centralMTU
+        _negotiatedMTU = max(20, _subscribedCentralMTUs.values.min() ?? 20)
+        let activeMTU = _negotiatedMTU
+        lock.unlock()
+        
+        log("Central \(central.identifier.uuidString) subscribed to \(characteristic.uuid) (maxUpdateValueLength=\(central.maximumUpdateValueLength), activeMTU=\(activeMTU))")
+    }
+    
+    public func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didUnsubscribeFrom characteristic: CBCharacteristic) {
+        lock.lock()
+        _subscribedCentralMTUs.removeValue(forKey: central.identifier)
+        _negotiatedMTU = max(20, _subscribedCentralMTUs.values.min() ?? 20)
+        _isAuthenticated = false
+        _pendingChallengeNonce = nil
+        if _subscribedCentralMTUs.isEmpty {
+            _pendingNotificationQueue.removeAll()
+            _isWaitingForSubscribers = false
+        }
+        lock.unlock()
+        
+        log("Central \(central.identifier.uuidString) unsubscribed from \(characteristic.uuid). Reset authentication state.")
     }
     
     public func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
@@ -112,72 +427,96 @@ public final class OuraRingMock: NSObject, CBPeripheralManagerDelegate, @uncheck
                 continue
             }
             
-            handleIncomingWrite(data: data)
-            peripheral.respond(to: request, withResult: .success)
-        }
-    }
-    
-    private func handleIncomingWrite(data: Data) {
-        log("Received write: \(data.map { String(format: "%02X", $0) }.joined(separator: " "))")
-        
-        // Check for Auth Nonce Request: [0x2f, 0x01, 0x2b]
-        if data == Data([0x2f, 0x01, 0x2b]) {
-            let nonce = generator.generateAuthChallengeNonce()
-            self.pendingChallengeNonce = nonce
-            log("Generated 15-byte challenge nonce. Emitting notify challenge...")
-            
-            var challengePayload = Data([0x2c]) // sub-tag for nonce response
-            challengePayload.append(nonce)
-            let challengePacket = Packet(tag: 0x2f, payload: challengePayload)
-            sendNotification(challengePacket.encode())
-            return
-        }
-        
-        // Check for Auth Response: Packet 0x2f, sub-tag 0x2d + 16-byte ciphertext
-        if data.count == 19 && data[0] == 0x2f && data[1] == 0x11 && data[2] == 0x2d {
-            let ciphertext = data.subdata(in: 3..<19)
-            log("Received 16-byte auth response ciphertext. Verifying...")
-            
-            do {
-                let decryptedNonce = try OuraAuthCrypto.decryptCiphertext(ciphertext, key: activeKey)
-                if let expected = pendingChallengeNonce, decryptedNonce.prefix(expected.count) == expected {
-                    log("Handshake SUCCESS! Auth result: 0x00")
-                    let successPacket = Packet(tag: 0x2f, payload: Data([0x2e, 0x00]))
-                    sendNotification(successPacket.encode())
-                } else {
-                    log("Handshake FAILED: Nonce mismatch")
-                    let failPacket = Packet(tag: 0x2f, payload: Data([0x2e, 0x01]))
-                    sendNotification(failPacket.encode())
-                }
-            } catch {
-                log("Handshake Decryption error: \(error.localizedDescription)")
-                let failPacket = Packet(tag: 0x2f, payload: Data([0x2e, 0x01]))
-                sendNotification(failPacket.encode())
+            // Record central MTU if write arrives before subscribe callback completes
+            let requestMTU = max(20, request.central.maximumUpdateValueLength)
+            lock.lock()
+            if _subscribedCentralMTUs.isEmpty {
+                _negotiatedMTU = requestMTU
             }
-            return
-        }
-        
-        // Check for Get Events Request: Tag 0x10
-        if data.first == 0x10 {
-            log("Received GetEvents request. Streaming synthetic telemetry frames...")
-            let stream = generator.generateFullNightStream()
-            sendNotification(stream)
-            return
+            lock.unlock()
+            
+            let response = processCommand(data)
+            peripheral.respond(to: request, withResult: .success)
+            
+            if let response, !response.isEmpty {
+                enqueueNotification(response)
+            }
         }
     }
     
-    private func sendNotification(_ data: Data) {
+    public func peripheralManagerIsReady(toUpdateSubscribers peripheral: CBPeripheralManager) {
+        lock.lock()
+        _isWaitingForSubscribers = false
+        let remaining = _pendingNotificationQueue.count
+        lock.unlock()
+        
+        if remaining > 0 {
+            log("Peripheral ready to update subscribers; resuming FIFO drain (\(remaining) chunks remaining)...")
+            drainNotificationQueue()
+        }
+    }
+    
+    // MARK: - MTU-Safe FIFO Notification Queue
+    
+    private func enqueueNotification(_ data: Data) {
+        lock.lock()
+        let mtu = _negotiatedMTU
+        let chunks = Self.chunkData(data, mtu: mtu)
+        _pendingNotificationQueue.append(contentsOf: chunks)
+        let queuedCount = _pendingNotificationQueue.count
+        lock.unlock()
+        
+        if chunks.count > 1 {
+            log("Enqueued \(data.count) bytes as \(chunks.count) MTU chunks (mtu=\(mtu), queueDepth=\(queuedCount))")
+        }
+        drainNotificationQueue()
+    }
+    
+    private func drainNotificationQueue() {
         guard let manager = peripheralManager, let notifyChar = notifyCharacteristic else { return }
-        let success = manager.updateValue(data, for: notifyChar, onSubscribedCentrals: nil)
-        if !success {
-            log("updateValue returned false (transmit queue full or no subscribed central)")
+        
+        var sentCount = 0
+        while true {
+            lock.lock()
+            guard let nextChunk = _pendingNotificationQueue.first else {
+                _isWaitingForSubscribers = false
+                lock.unlock()
+                if sentCount > 1 {
+                    log("Drained \(sentCount) notification chunks cleanly (queue empty).")
+                }
+                return
+            }
+            lock.unlock()
+            
+            let didSend = manager.updateValue(nextChunk, for: notifyChar, onSubscribedCentrals: nil)
+            if didSend {
+                lock.lock()
+                if !_pendingNotificationQueue.isEmpty {
+                    _pendingNotificationQueue.removeFirst()
+                }
+                lock.unlock()
+                sentCount += 1
+            } else {
+                lock.lock()
+                let alreadyWaiting = _isWaitingForSubscribers
+                _isWaitingForSubscribers = true
+                let remaining = _pendingNotificationQueue.count
+                lock.unlock()
+                
+                if !alreadyWaiting {
+                    log("Transmit queue full after \(sentCount) chunks (\(remaining) chunks queued); awaiting peripheralManagerIsReady(toUpdateSubscribers:)...")
+                }
+                return
+            }
         }
     }
     
     private func log(_ message: String) {
         let formatted = "[OuraRingMock] \(message)"
         print(formatted)
-        onLog?(formatted)
+        lock.lock()
+        let callback = _onLog
+        lock.unlock()
+        callback?(formatted)
     }
 }
-

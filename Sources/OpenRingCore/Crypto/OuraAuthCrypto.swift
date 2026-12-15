@@ -30,7 +30,7 @@ public enum AuthResult: UInt8, Sendable, Equatable {
 /// using a shared 16-byte key, producing a 16-byte response ciphertext block.
 public enum OuraAuthCrypto {
     
-    public enum CryptoError: Error, LocalizedError {
+    public enum CryptoError: Error, Sendable, Equatable, LocalizedError {
         case invalidKeyLength(expected: Int, actual: Int)
         case invalidNonceLength(actual: Int)
         case encryptionFailed(status: CCCryptorStatus)
@@ -159,6 +159,11 @@ public enum OuraAuthCrypto {
             index = nextIndex
         }
         return data
+    }
+
+    /// Formats raw bytes as a lowercase hexadecimal string (2 hex chars per byte).
+    public static func dataToHexString(_ data: Data) -> String {
+        data.map { String(format: "%02x", $0) }.joined()
     }
 }
 

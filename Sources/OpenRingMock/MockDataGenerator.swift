@@ -5,6 +5,18 @@ import OpenRingCore
 /// simulator development, and protocol verification.
 public final class MockDataGenerator: Sendable {
     
+    /// Default ring uptime base in deciseconds (100,000 seconds) used when generating synthetic streams.
+    public static let defaultBaseDeciseconds: UInt32 = 1_000_000
+    
+    /// Computes the default Unix start timestamp (seconds) for a 7-hour sleep session
+    /// ending at today's 07:00 local morning wake window (00:00–07:00 local time).
+    public static func defaultNightStartUnixSeconds(referenceDate: Date = Date()) -> UInt32 {
+        let calendar = Calendar.current
+        let wakeDate = calendar.date(bySettingHour: 7, minute: 0, second: 0, of: referenceDate) ?? referenceDate
+        let startDate = wakeDate.addingTimeInterval(-7 * 3600)
+        return UInt32(max(0, Int64(startDate.timeIntervalSince1970)))
+    }
+    
     public init() {}
     
     /// Creates a simulated 15-byte random challenge nonce for app-level authentication.
@@ -14,6 +26,20 @@ public final class MockDataGenerator: Sendable {
             nonce[i] = UInt8.random(in: 0...255)
         }
         return nonce
+    }
+    
+    /// Generates a synthetic time-sync anchor packet (Tag 0x42).
+    /// Payload layout is 8 bytes: `[4-byte LE ringDeciseconds, 4-byte LE unixSeconds]`.
+    public func generateTimeSyncPacket(
+        timestampDeciseconds: UInt32 = MockDataGenerator.defaultBaseDeciseconds,
+        unixSeconds: UInt32 = UInt32(Date().timeIntervalSince1970)
+    ) -> Packet {
+        var payload = Data(capacity: 8)
+        var leDeciseconds = timestampDeciseconds.littleEndian
+        var leUnix = unixSeconds.littleEndian
+        withUnsafeBytes(of: &leDeciseconds) { payload.append(contentsOf: $0) }
+        withUnsafeBytes(of: &leUnix) { payload.append(contentsOf: $0) }
+        return Packet(tag: 0x42, payload: payload)
     }
     
     /// Generates a synthetic 5-minute HRV history event packet (Tag 0x5D).
@@ -39,13 +65,18 @@ public final class MockDataGenerator: Sendable {
         return Packet(tag: 0x46, payload: payload)
     }
     
-    /// Generates a synthetic sleep phase hypnogram packet (Tag 0x4B) containing 2-bit stage codes.
-    public func generateSleepPhasePacket(timestampDeciseconds: UInt32, stages: [SleepStage] = [.light, .deep, .deep, .rem, .light, .awake]) -> Packet {
-        var payload = Data()
+    /// Generates a synthetic sleep phase hypnogram packet (Tag 0x4B) containing 2-bit stage codes
+    /// packed 4 stages per byte (bits 0..1, 2..3, 4..5, 6..7) matching Oura Gen 3 firmware.
+    /// Pass a multiple of 4 stages to avoid trailing 2-bit zero (`.deep`) padding in the final byte.
+    public func generateSleepPhasePacket(
+        timestampDeciseconds: UInt32,
+        stages: [SleepStage] = [.light, .deep, .rem, .awake]
+    ) -> Packet {
+        var payload = Data(capacity: 4 + (stages.count + 3) / 4)
         var leTimestamp = timestampDeciseconds.littleEndian
         withUnsafeBytes(of: &leTimestamp) { payload.append(contentsOf: $0) }
         
-        // Pack 4 stages per byte
+        // Pack 4 stages per byte (2 bits per stage: bits 0..1, 2..3, 4..5, 6..7)
         var currentByte: UInt8 = 0
         var bitOffset = 0
         
@@ -74,38 +105,85 @@ public final class MockDataGenerator: Sendable {
         return Packet(tag: 0x4B, payload: payload)
     }
     
-    /// Generates a complete synthetic night session stream of concatenated packets.
-    public func generateFullNightStream(baseTimestamp: UInt32 = 1715000000) -> Data {
-        var streamData = Data()
+    /// Returns a physiologically realistic 7-hour (84 five-minute epochs) sleep hypnogram across
+    /// 4 sleep cycles: 5 Awake (25m), 39 Light (195m), 20 Deep (100m, front-loaded), and 20 REM (100m, back-loaded).
+    public func generateRealisticNightSleepStages() -> [SleepStage] {
+        var stages: [SleepStage] = []
+        stages.reserveCapacity(84)
         
-        // 1. Time sync event
-        var timeSyncPayload = Data()
-        var leTs = baseTimestamp.littleEndian
-        withUnsafeBytes(of: &leTs) { timeSyncPayload.append(contentsOf: $0) }
-        streamData.append(Packet(tag: 0x42, payload: timeSyncPayload).encode())
+        // Cycle 1 (20 epochs = 100 min): onset awake -> light -> deep -> light -> short REM
+        stages.append(contentsOf: Array(repeating: .awake, count: 2))
+        stages.append(contentsOf: Array(repeating: .light, count: 4))
+        stages.append(contentsOf: Array(repeating: .deep, count: 10))
+        stages.append(contentsOf: Array(repeating: .light, count: 2))
+        stages.append(contentsOf: Array(repeating: .rem, count: 2))
+        
+        // Cycle 2 (20 epochs = 100 min): light -> deep -> light -> REM
+        stages.append(contentsOf: Array(repeating: .light, count: 4))
+        stages.append(contentsOf: Array(repeating: .deep, count: 8))
+        stages.append(contentsOf: Array(repeating: .light, count: 4))
+        stages.append(contentsOf: Array(repeating: .rem, count: 4))
+        
+        // Cycle 3 (20 epochs = 100 min): brief arousal -> light -> short deep -> light -> longer REM
+        stages.append(.awake)
+        stages.append(contentsOf: Array(repeating: .light, count: 9))
+        stages.append(contentsOf: Array(repeating: .deep, count: 2))
+        stages.append(contentsOf: Array(repeating: .light, count: 2))
+        stages.append(contentsOf: Array(repeating: .rem, count: 6))
+        
+        // Cycle 4 (24 epochs = 120 min): light -> extended morning REM -> wake
+        stages.append(contentsOf: Array(repeating: .light, count: 14))
+        stages.append(contentsOf: Array(repeating: .rem, count: 8))
+        stages.append(contentsOf: Array(repeating: .awake, count: 2))
+        
+        return stages
+    }
+    
+    /// Generates a complete synthetic 7-hour night session stream of concatenated packets:
+    /// - 1 `0x42` time-sync anchor packet linking `baseTimestamp` deciseconds to `anchorUnixSeconds`
+    ///   (defaulting to today's 00:00–07:00 local morning wake window).
+    /// - 84 `0x5D` HRV packets (one per 5-minute epoch).
+    /// - 84 `0x46` temperature packets (one per 5-minute epoch).
+    /// - 21 `0x4B` sleep-phase packets, each packing 4 real 5-minute stages per byte (84 epochs total).
+    public func generateFullNightStream(
+        baseTimestamp: UInt32 = MockDataGenerator.defaultBaseDeciseconds,
+        anchorUnixSeconds: UInt32? = nil
+    ) -> Data {
+        var streamData = Data()
+        let startUnixSeconds = anchorUnixSeconds ?? Self.defaultNightStartUnixSeconds()
+        
+        // 1. Time sync anchor event (8-byte payload: ring deciseconds + Unix seconds)
+        let timeSyncPacket = generateTimeSyncPacket(
+            timestampDeciseconds: baseTimestamp,
+            unixSeconds: startUnixSeconds
+        )
+        streamData.append(timeSyncPacket.encode())
         
         // 2. Series of 5-minute intervals across 7 hours (84 intervals)
+        let sleepStages = generateRealisticNightSleepStages()
+        
         for i in 0..<84 {
             let deciseconds = baseTimestamp + UInt32(i * 3000) // 3000 deciseconds = 300 seconds = 5 min
             
-            // HRV
+            // HRV (5-minute epoch)
             let hr = UInt8(50 + (i % 8))
             let rmssd = UInt8(68 - (i % 12))
             let hrvPacket = generateHrvEventPacket(timestampDeciseconds: deciseconds, avgHeartRate: hr, avgRmssd: rmssd)
             streamData.append(hrvPacket.encode())
             
-            // Temperature
+            // Temperature (5-minute epoch)
             let tempDeviation = 33.2 + (Double(i % 5) * 0.1)
             let tempPacket = generateTemperatureEventPacket(timestampDeciseconds: deciseconds, temperaturesCelsius: [tempDeviation])
             streamData.append(tempPacket.encode())
             
-            // Sleep stages (cycling)
-            let stage: SleepStage = (i < 10) ? .light : (i < 30 ? .deep : (i < 50 ? .rem : (i < 80 ? .light : .awake)))
-            let sleepPacket = generateSleepPhasePacket(timestampDeciseconds: deciseconds, stages: [stage])
-            streamData.append(sleepPacket.encode())
+            // Sleep stages: emit one 4-stage-per-byte packet every 4 epochs (21 packets x 4 = 84 epochs)
+            if i % 4 == 0 {
+                let slice = Array(sleepStages[i..<min(i + 4, sleepStages.count)])
+                let sleepPacket = generateSleepPhasePacket(timestampDeciseconds: deciseconds, stages: slice)
+                streamData.append(sleepPacket.encode())
+            }
         }
         
         return streamData
     }
 }
-

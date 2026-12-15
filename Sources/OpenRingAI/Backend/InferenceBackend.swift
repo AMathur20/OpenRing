@@ -1,7 +1,7 @@
 import Foundation
 
 /// Errors that can occur within the Edge AI inference engine and pipeline.
-public enum InferenceError: Error, LocalizedError, Equatable {
+public enum InferenceError: Error, LocalizedError, Equatable, Sendable {
     /// Thrown when an inference operation is attempted while the application is in the background.
     /// Protects against iOS Jetsam memory eviction (enforcing the 30-60 MB background memory limit).
     case backgroundExecutionBlocked
@@ -50,8 +50,14 @@ public protocol InferenceBackend: Sendable {
     /// Indicates whether model weights and execution context are currently active in RAM/VRAM.
     var isLoaded: Bool { get async }
     
-    /// Human-readable identifier for the active model architecture and quantization tag (e.g. "Llama-3.2-3B-Instruct-Q4_K_M").
+    /// Human-readable identifier for the active model architecture and quantization tag (e.g. "simulated-mock-v0.1" or "Llama-3.2-3B-Instruct-Q4_K_M").
     var modelTag: String { get }
+    
+    /// Indicates whether this backend produces simulated/stubbed output rather than real on-device neural inference.
+    var isSimulated: Bool { get }
+    
+    /// Honest user-facing display label describing the active inference backend.
+    var backendDisplayName: String { get }
     
     /// Loads model weights from the local filesystem into memory / Metal GPU buffers.
     func loadModel(at path: String) async throws
@@ -61,5 +67,10 @@ public protocol InferenceBackend: Sendable {
     
     /// Autoregressively streams generated tokens for a formatted prompt string.
     func generate(prompt: String, maxTokens: Int) async throws -> AsyncStream<String>
+}
+
+public extension InferenceBackend {
+    var isSimulated: Bool { false }
+    var backendDisplayName: String { modelTag }
 }
 

@@ -5,21 +5,34 @@ import OpenRingStorage
 /// Tab 1: Daily Readiness Dashboard View (DEC-018).
 public struct ReadinessDashboardView: View {
     @ObservedObject public var viewModel: DashboardViewModel
-    
-    public init(viewModel: DashboardViewModel) {
+    private let observeBLE: Bool
+
+    public init(viewModel: DashboardViewModel, observeBLE: Bool = true) {
         self.viewModel = viewModel
+        self.observeBLE = observeBLE
     }
-    
+
     public var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 20) {
                     // Top BLE Ring Status Banner
                     bleStatusBar
-                    
+
                     if !viewModel.hasEvaluation {
                         emptyStateCard
                     } else {
+                        if let evalDate = viewModel.evaluationDate {
+                            HStack(spacing: 6) {
+                                Image(systemName: "calendar")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                                Text("Evaluation Date: \(evalDate)")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+
                         // Central Radial Readiness Gauge
                         ScoreGaugeView(
                             score: viewModel.readinessScore,
@@ -29,7 +42,7 @@ public struct ReadinessDashboardView: View {
                             lineWidth: 16
                         )
                         .padding(.vertical, 8)
-                        
+
                         // 2x2 Grid of Physiological Metric Cards
                         LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)], spacing: 14) {
                             MetricDeltaCard(
@@ -40,7 +53,7 @@ public struct ReadinessDashboardView: View {
                                 deltaString: viewModel.rhrDeltaString,
                                 status: viewModel.rhrStatus
                             )
-                            
+
                             MetricDeltaCard(
                                 title: "HRV (rMSSD)",
                                 iconName: "waveform.path.ecg",
@@ -49,7 +62,7 @@ public struct ReadinessDashboardView: View {
                                 deltaString: viewModel.hrvDeltaString,
                                 status: viewModel.hrvStatus
                             )
-                            
+
                             MetricDeltaCard(
                                 title: "Temperature",
                                 iconName: "thermometer.medium",
@@ -58,7 +71,7 @@ public struct ReadinessDashboardView: View {
                                 deltaString: viewModel.tempDeltaString,
                                 status: viewModel.tempStatus
                             )
-                            
+
                             MetricDeltaCard(
                                 title: "Sleep Efficiency",
                                 iconName: "bed.double.fill",
@@ -68,7 +81,7 @@ public struct ReadinessDashboardView: View {
                                 status: viewModel.sleepEfficiencyStatus
                             )
                         }
-                        
+
                         // Autonomic Load Summary Card
                         autonomicSummaryCard
                     }
@@ -81,27 +94,30 @@ public struct ReadinessDashboardView: View {
                 await viewModel.refresh()
             }
             .task {
+                if observeBLE {
+                    viewModel.startObservingBLE()
+                }
                 await viewModel.refresh()
             }
         }
     }
-    
+
     // MARK: - Subviews
-    
+
     private var bleStatusBar: some View {
         HStack(spacing: 8) {
             Circle()
                 .fill(bleStatusColor)
                 .frame(width: 8, height: 8)
-            
+
             Text(bleStatusTitle)
                 .font(.caption)
                 .fontWeight(.medium)
                 .foregroundColor(.primary)
-            
+
             Spacer()
-            
-            if let battery = viewModel.ringBattery {
+
+            if let battery = viewModel.batteryPercent {
                 HStack(spacing: 4) {
                     Image(systemName: batteryIcon(for: battery))
                         .font(.caption)
@@ -121,17 +137,17 @@ public struct ReadinessDashboardView: View {
         .background(Theme.secondaryBackground)
         .cornerRadius(10)
     }
-    
+
     private var emptyStateCard: some View {
         VStack(spacing: 14) {
             Image(systemName: "waveform.badge.magnifyingglass")
                 .font(.system(size: 44))
                 .foregroundColor(.secondary)
-            
+
             Text("No Telemetry Synced Yet")
                 .font(.headline)
                 .foregroundColor(.primary)
-            
+
             Text("Connect your Oura Ring in the Settings tab to sync nocturnal biometrics and compute today's readiness score.")
                 .font(.subheadline)
                 .foregroundColor(.secondary)
@@ -147,7 +163,7 @@ public struct ReadinessDashboardView: View {
                 .stroke(Theme.cardBorder, lineWidth: 1)
         )
     }
-    
+
     private var autonomicSummaryCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
@@ -158,7 +174,7 @@ public struct ReadinessDashboardView: View {
                     .fontWeight(.semibold)
                     .foregroundColor(.primary)
             }
-            
+
             Text(autonomicDescription)
                 .font(.footnote)
                 .foregroundColor(.secondary)
@@ -173,30 +189,33 @@ public struct ReadinessDashboardView: View {
                 .stroke(Theme.cardBorder, lineWidth: 1)
         )
     }
-    
+
     // MARK: - Computed Status Helpers
-    
+
     private var bleStatusColor: Color {
         switch viewModel.bleState {
-        case .connected: return Theme.optimal
-        case .connecting, .authenticating, .discoveringServices: return Theme.strain
-        case .error: return Theme.critical
-        default: return .secondary
+        case .connected(let authenticated): return authenticated ? Theme.optimal : Theme.strain
+        case .connecting, .authenticating, .discoveringServices, .scanning: return Theme.strain
+        case .error, .unauthorized, .unsupported, .poweredOff: return Theme.critical
+        case .disconnected: return .secondary
         }
     }
-    
+
     private var bleStatusTitle: String {
         switch viewModel.bleState {
-        case .connected: return "Oura Ring Connected"
+        case .connected(let authenticated): return authenticated ? "Oura Ring Connected" : "Ring Connected (Unauthenticated)"
         case .connecting: return "Connecting to Ring..."
         case .authenticating: return "Authenticating Session..."
         case .discoveringServices: return "Discovering Services..."
         case .scanning: return "Scanning for Ring..."
+        case .poweredOff: return "Bluetooth Powered Off"
+        case .unauthorized: return "Bluetooth Unauthorized"
+        case .unsupported: return "Bluetooth LE Unsupported"
         case .error(let msg): return "Error: \(msg)"
-        default: return "Ring Disconnected"
+        case .disconnected: return "Ring Disconnected"
         }
     }
-    
+
     private func batteryIcon(for level: Int) -> String {
         switch level {
         case 75...100: return "battery.100"
@@ -205,7 +224,7 @@ public struct ReadinessDashboardView: View {
         default: return "battery.25"
         }
     }
-    
+
     private var autonomicDescription: String {
         switch viewModel.readinessScore {
         case 85...100:

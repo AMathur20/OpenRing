@@ -1,6 +1,9 @@
-# OpenRing Physical Ring Testing Protocol (v0.1)
+# OpenRing Physical Ring Testing Protocol (`v0.1-testable`)
 
-This document provides a comprehensive, step-by-step engineering guide for deploying **OpenRing v0.1** to a physical iPhone and verifying real-world Bluetooth Low Energy (BLE) discovery, cryptographic authentication, biometric telemetry ingestion, deterministic scoring, and on-device Edge AI inference with an actual **Oura Ring Gen 3** (Horizon or Heritage).
+This document provides a step-by-step engineering runbook for deploying **OpenRing `v0.1-testable`** to a physical iPhone and verifying real-world Bluetooth Low Energy (BLE) discovery, AES-128 cryptographic authentication, Keychain persistence, biometric telemetry ingestion, deterministic scoring, local diagnostic inspection, and simulated offline Edge AI streaming with an actual **Oura Ring Gen 3** (Horizon or Heritage).
+
+> [!TIP]
+> **Full Structured Test-Case Suite (`T5`):** For the complete numbered validation matrix (macOS Swift 6 tests, `openring-mock` virtual ring checks, physical iPhone + Gen 3 triage cases, and raw firmware tag capture templates), see [**`TEST_VALIDATION_GUIDE.md`**](TEST_VALIDATION_GUIDE.md).
 
 ---
 
@@ -9,13 +12,15 @@ This document provides a comprehensive, step-by-step engineering guide for deplo
 1. **Hardware**:
    - **Oura Ring Gen 3** (Size 6–13, firmware 2.8.0+ recommended).
    - **Oura Charging Dock** with USB-C power connection.
-   - **iPhone** running **iOS 17.0+** (iPhone 11 or newer; iPhone 15 Pro / 16 recommended for on-device Metal GPU LLM inference).
-   - **Apple Mac** with **Xcode 15+** or **Xcode 16+** installed.
+   - **iPhone** running **iOS 17.0+** (iPhone 11 or newer; iPhone 15 Pro / 16 recommended for future Phase 6B Metal GPU LLM inference).
+   - **Apple Mac** with **Xcode 16+** (Swift 6.0+ toolchain) installed.
    - USB-C or Lightning cable to connect iPhone to Mac.
 2. **Apple Developer Account**:
    - A free personal Apple ID is sufficient (no paid developer program required).
-3. **Repository State**:
-   - Bundled or downloaded GGUF weights: [`Models/Llama-3.2-3B-Instruct-Q4_K_M.gguf`](Models/Llama-3.2-3B-Instruct-Q4_K_M.gguf) (~1.9 GB).
+3. **No `.gguf` Model Download Required for `v0.1-testable`**:
+   - **`OpenRing.xcodeproj` builds and deploys directly out of the box without any `.gguf` model file.**
+   - `v0.1-testable` runs the offline simulated backend (`MockInferenceBackend`, labeled in the UI as `"Simulated AI (Mock Backend — On-Device llama.cpp Deferred)"`) so BLE, SQLite WAL, DSP, and UI testing are completely unblocked.
+   - Optional preparation for future **Phase 6B** (real `llama.cpp` + Metal GPU integration): [`scripts/download_model.sh`](scripts/download_model.sh) downloads `Llama-3.2-3B-Instruct-Q4_K_M.gguf` (`~2.02 GB`), which is **not** needed for this protocol.
 
 ---
 
@@ -29,7 +34,7 @@ This document provides a comprehensive, step-by-step engineering guide for deplo
    - Toggle **Developer Mode** to **ON**.
    - Your iPhone will reboot. After restarting, unlock and tap **"Turn On"** when prompted.
 3. **Open the Project in Xcode**:
-   - Open terminal on your Mac and navigate to the project directory:
+   - Open Terminal on your Mac and navigate to the project directory:
      ```bash
      cd /path/to/openring
      open OpenRing.xcodeproj
@@ -40,12 +45,12 @@ This document provides a comprehensive, step-by-step engineering guide for deplo
    - Open the **"Signing & Capabilities"** tab.
    - Ensure **"Automatically manage signing"** is checked.
    - In the **Team** dropdown, select your name (**Personal Team** with your Apple ID).
-   - Bundle Identifier defaults to `org.openring.OpenRingApp` (or change prefix to unique string if necessary).
+   - Bundle Identifier defaults to `org.openring.OpenRingApp` (change the prefix if Xcode reports a signing collision).
 5. **Install and Run**:
-   - In Xcode's top toolbar, select the destination dropdown (next to the Play button) and select your **physical iPhone** (e.g., *Ankur's iPhone*).
-   - Press **Run** ($\mathbf{\Cmd + R}$) or click the **Play** button.
-   - Xcode will compile `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, and `OpenRingUI`, bundle `Llama-3.2-3B-Instruct-Q4_K_M.gguf`, and install `OpenRing.app` directly onto your iPhone.
-   - When the app launches on your iPhone, iOS will show a permission modal:
+   - In Xcode's top toolbar, select your **physical iPhone** in the destination dropdown.
+   - Press **Run** (`Cmd + R`) or click the **Play** button.
+   - Xcode compiles `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, and `OpenRingUI` under Swift `6.0` (with **no `.gguf` bundle step**) and installs `OpenRing.app` directly onto your iPhone.
+   - On launch, `OpenRingApp` calls `await bleEngine.start()` and iOS displays the Bluetooth permission prompt:
      > **"OpenRing Would Like to Use Bluetooth"**
      > *Tap **"Allow"**.*
 
@@ -53,119 +58,117 @@ This document provides a comprehensive, step-by-step engineering guide for deplo
 
 ## Step 2: Preparing Your Oura Ring for Pairing
 
-Oura Ring Gen 3 uses a single-bonded BLE stack: it will only communicate with a central device that possesses its 16-byte AES-128 secret key. Follow the scenario matching your ring's current state:
+Oura Ring Gen 3 uses a single-bonded BLE stack: it only authenticates a central device that holds its 16-byte AES-128 secret key. Follow the scenario matching your ring's state:
 
-### Scenario A: Unbonded Ring on Charger (Recommended)
+### Scenario A: Unbonded / Factory-Reset Ring on Charger (Recommended)
 
-If your ring has been factory reset or is unbonded:
 1. **Place the Ring on the Charger**:
-   - Place the ring on its USB-powered charging dock.
-   - Ensure the charger LED pulses gently (white or light green).
-   - Being on the charger keeps the ring in a high-power advertising state and ready for fresh cryptographic key provisioning.
-2. **Launch OpenRing on Your iPhone**:
-   - Switch to **Tab 4: Settings** in OpenRing.
-   - The app will automatically scan for peripherals advertising the Nordic GATT service UUID `98ed0001-a541-11e4-b6a0-0002a5d5c51b` (named `Oura Ring Gen3 <XXXX>`).
-   - If pairing a factory-unbonded ring, OpenRing generates a cryptographically secure 16-byte random key (`OuraAuthCrypto.generateRandomKey()`), provisions the key to the ring via Packet `0x24`, and stores it in local secure storage.
-   - Within 3–5 seconds, the BLE status pill in the top header transitions to:
-     $$\mathbf{\text{Connected (Authenticated)} \quad \checkmark}$$
-   - The ring's battery percentage and peripheral name will populate in the header.
+   - Place the ring on its USB-powered charging dock and confirm the charger LED pulses gently (white or light green), keeping the ring in continuous BLE advertising mode.
+2. **Scan & Connect in OpenRing**:
+   - Switch to **Tab 4: Settings** (`SettingsView`).
+   - Under **Ring Hardware & Connectivity**, tap **"Scan for Oura Ring"** (toggles to **"Stop Scanning"** with a 15-second scan timeout).
+   - Watch the discovered ring list populate with your ring's name (e.g., `Oura Ring Gen3 <XXXX>`) and signal strength (`RSSI: -XX dBm`).
+   - Tap **"Connect"** next to your ring.
+3. **Provision a New AES-128 Key (`Packet 0x24`)**:
+   - Under **Cryptographic Handshake (AES-128)**, tap **"Factory-Reset: Generate & Provision Key (0x24)"** (or tap **"Provision Key to Ring (0x24)"** to provision the currently active key shown under **Active 16-Byte Secret Key**).
+   - OpenRing writes `Packet 0x24` with the 16-byte key, persists it in the iOS Keychain (`KeychainAuthKeyStore`), and authenticates.
+   - Confirm **Status** transitions to **`Connected (Authenticated)`** and persists across a full force-quit and relaunch of OpenRing.
 
 ---
 
 ### Scenario B: Ring Currently Paired to the Official Oura App
 
-If your ring is currently paired and in use with the official Oura iOS app:
 1. **Option B1: Factory Reset via Official App (Cleanest)**:
-   - In the official Oura app: go to **Settings > Back up all data** (wait for cloud sync to finish).
-   - Tap **Settings > Factory Reset** (or tap the ring icon > Disconnect / Reset).
+   - In the official Oura app: go to **Settings > Back up all data** (wait for cloud sync to finish), then tap **Settings > Factory Reset**.
    - Place the ring on the charger.
-   - Open iPhone **Settings > Bluetooth**, find your Oura Ring under "My Devices", tap the **(i)** icon, and tap **"Forget This Device"**.
-   - Now follow **Scenario A** above using OpenRing.
-2. **Option B2: Retaining Existing Secret Key (No Reset)**:
-   - If you have previously extracted the 16-byte hex key from an Android backup or packet capture:
-   - In OpenRing, navigate to **Tab 4: Settings > Secret Key Management**.
-   - Tap **"Import 16-Byte Secret Key"**.
-   - Paste the 32-character hexadecimal key (e.g., `4f2a7b...`) and tap **Save**.
-   - Turn off Bluetooth on any other devices running the official Oura app to prevent GATT connection contention.
-   - Tap **"Scan for Ring"**. OpenRing will execute the challenge-response handshake using the imported key and establish an authenticated session.
+   - Open iPhone **Settings > Bluetooth**, locate your Oura Ring under "My Devices", tap **(i)**, and tap **"Forget This Device"**.
+   - Follow **Scenario A** above.
+2. **Option B2: Retaining an Existing 16-Byte Secret Key (No Reset)**:
+   - If you already extracted the 16-byte hex key (or are testing against the macOS `openring-mock` peripheral with default key `0102030405060708090a0b0c0d0e0f10`):
+   - In OpenRing **Tab 4: Settings**, under **Cryptographic Handshake (AES-128)**, tap **"Import 16-Byte Hex Key..."**.
+   - Enter the 32-character hexadecimal key and tap **"Save Key to BLE Engine & Keychain"**.
+   - Disable Bluetooth on any other device running the official Oura app to avoid GATT connection contention.
+   - Tap **"Scan for Oura Ring"**, locate your ring (with RSSI), and tap **"Connect"**. OpenRing executes the AES-128-ECB-PKCS#7 handshake automatically.
 
 ---
 
-## Step 3: Verification of the Cryptographic Handshake
+## Step 3: Verification of Handshake, Telemetry & Local Posture
 
-Navigate to **Tab 4: Settings** and verify the following live connection diagnostics:
+In **Tab 4: Settings**, verify the following controls and indicators:
 
-1. **BLE State**: Confirms `Connected (Authenticated)`.
-2. **Ring Battery Level**: Displays current percentage (e.g., `88%`).
-3. **Secret Key Status**: Shows active key confirmation (`16-byte cryptographic key active`).
-4. **Data Sovereignty Audit**:
-   - **Zero-Network Architecture Badge**: Confirms `0 External Sockets Open`.
-   - **Local Database Engine**: Confirms `SQLite 3.39+ (WAL Mode)`.
-   - **Stored Records**: Confirms raw samples, sleep episodes, and evaluations stored strictly locally on device flash.
+1. **Ring Hardware & Connectivity**:
+   - **Status**: `Connected (Authenticated)`.
+   - **Selected Ring**: Shows the connected peripheral name.
+   - Tap **"Read Battery (0x0C) & Firmware (0x08)"** → confirm **Ring Battery** (e.g., `88%`, via opcode `0x0C` or standard GATT `0x180F`/`0x2A19` fallback) and **Firmware** populate.
+   - Confirm **"Disconnect Ring"** cleanly transitions status back to `Disconnected` when tested.
+2. **Cryptographic Handshake (AES-128)**:
+   - **Active 16-Byte Secret Key**: Displays the active 32-char hex key stored in Keychain (survives force-quit + relaunch).
+3. **Data Sovereignty & Local Storage**:
+   - **Offline Posture Banner**: Displays **`Offline-First Architecture`** with detail **`Offline-First Architecture (No Network APIs in Code; Sandbox Audit Pending Phase 8)`**.
+   - **Local Database Engine**: `SQLite 3 (WAL Mode)`.
+   - **Counters & Size**: Shows live counts for **Biometric Samples Stored**, **Sleep Episodes Stored**, **Daily Evaluations Stored**, and **Database File Size** (`KB`).
+4. **Edge AI Engine Status**:
+   - **Backend Mode**: `Simulated (Mock)`.
+   - **Active Model Tag**: `simulated-mock-v0.1`.
+   - **Runtime Details**: `Simulated AI (Mock Backend — On-Device llama.cpp Deferred)`.
 
 ---
 
-## Step 4: Wear Protocol & Telemetry Synchronization
+## Step 4: Wear Protocol & History Synchronization (`0x10`)
 
-1. **Put the Ring On**:
-   - Remove the ring from the charger and slide it onto your finger (index, middle, or ring finger).
-   - **Important**: Ensure the 3 sensor bumps are firmly positioned against the **palm side** (underside) of your finger for optimal PPG optical coupling.
-2. **Wear for Telemetry Generation**:
-   - **Quick Test (15–30 minutes)**: Walk around or sit quietly to generate immediate daytime heart rate, motion (accelerometer), and temperature samples.
-   - **Full Night Sleep Test (Recommended)**: Wear the ring overnight. The ring continuously writes high-frequency photoplethysmography (PPG), inter-beat intervals (IBI), 3-axis accelerometer vectors, and negative temperature coefficient (NTC) thermistor samples into its internal NOR flash circular buffer.
-3. **Morning Ingestion & Draining**:
-   - When you wake up, open OpenRing on your iPhone within BLE range (~2–3 meters).
-   - OpenRing automatically initiates the circular buffer download:
-     - **Tag `0x5D` (`hrv_event`)**: Decodes 5-minute averaged heart rate and rMSSD values.
-     - **Tag `0x46` (`temp_event`)**: Decodes nocturnal skin temperature readings in centi-°C.
-     - **Tag `0x4B` (`hypnogram_event`)**: Decodes on-device sleep stage classifications (Deep, Light, REM, Awake).
-   - The Lossless Archiver commits every raw frame into the SQLite `raw_ingestion_log` table before parsing into typed records.
+1. **Wear the Ring**:
+   - Remove the ring from the charger and place it on your finger with the 3 sensor bumps oriented against the **palm side** (underside) of your finger.
+   - **Quick Triage Test (15–30 minutes)**: Wear while walking/resting to generate immediate telemetry packets.
+   - **Full Night Sleep Test (Recommended)**: Wear overnight so the ring buffers PPG/HRV, NTC temperature, and on-device hypnogram packets in NOR flash.
+2. **Trigger Paginated History Sync**:
+   - Open OpenRing within BLE range (~2–3 meters), connect in **Tab 4: Settings**, and tap **"Sync History (0x10)"**.
+   - `BLEEngine` drains paginated `0x10` event batches and forwards frames through `PacketReassemblyEngine` to `SyncCoordinator`:
+     - **Tag `0x42` (`time_sync`)**: Anchors ring decisecond timestamps to wall-clock Unix time (falling back to host sync time if absent — never 1970/1975).
+     - **Tag `0x5D` (`hrv_event`)**: Decodes 5-minute averaged heart rate and rMSSD samples.
+     - **Tags `0x46` / `0x69` / `0x75`**: Decodes nocturnal skin temperature readings in centi-°C.
+     - **Tags `0x4B` / `0x4E` / `0x5A`**: Decodes 4-stage-per-byte on-device sleep hypnograms (Deep, Light, REM, Awake).
+     - **All Frames (including unrecognized tags)**: Losslessly archived into SQLite `raw_ingestion_log` before evaluation.
+   - Upon batch completion, `SyncCoordinator` commits atomically in SQLite WAL, runs `DailyEvaluationEngine`, updates **Last Sync**, and triggers automatic refresh across all 4 tabs.
 
 ---
 
 ## Step 5: End-to-End Verification Across All 4 Tabs
 
-### Tab 1: Readiness Dashboard (`ReadinessDashboardView`)
-* **Circular Score Gauge**: Displays your computed morning Readiness Score ($0–100$).
-* **Recovery Tiers**: The gauge ring and background glow adapt dynamically based on physiological state:
-  - **Optimal Recovery** ($\ge 85$): Emerald Green.
-  - **Good Recovery** ($70–84$): Sky Blue.
-  - **Moderate Strain** ($55–69$): Amber.
-  - **Critical Rest Needed** ($< 55$): Coral Red.
-* **Biometric Comparison Cards**:
-  - **Resting Heart Rate (RHR)**: Compares nightly average against your 14-day rolling baseline with exact $\Delta\text{ bpm}$ pill.
-  - **HRV (rMSSD)**: Compares parasympathetic tone against baseline with % delta indicator.
-  - **Sleep Efficiency**: Reports ratio of actual sleep time to total time in bed.
-  - **Thermal Deviation**: Reports temperature baseline offset in $\pm^\circ\text{C}$ (alerts when $> +0.50^\circ\text{C}$).
+### Tab 1: Readiness (`ReadinessDashboardView`)
+* **Top BLE Status Bar**: Shows live connection state and battery percentage.
+* **Evaluation Date**: Displays `Evaluation Date: YYYY-MM-DD` matching today's wake-up date (never `1970` or `1975`).
+* **Circular Readiness Gauge ($0–100$)**: Adapts color and tier title from `Theme.swift`:
+  - **`Optimal Recovery`** ($\ge 85$): Emerald Green.
+  - **`Good Recovery`** ($70–84$): Sky Blue.
+  - **`Moderate Strain`** ($55–69$): Amber.
+  - **`Critical Recovery`** ($< 55$): Coral Red.
+* **2×2 Biometric Comparison Grid**:
+  - **`Resting HR`**: Nightly lowest RHR (fallback to average HR) vs `14d Base` with delta badge (non-zero once synced).
+  - **`HRV (rMSSD)`**: Nightly parasympathetic rMSSD vs `14d Base`.
+  - **`Temperature`**: Deviation in `±X.XX °C` against the persisted rolling 14-day `temperatureBaseline` (flags elevation $> +0.50^\circ\text{C}$).
+  - **`Sleep Efficiency`**: Percentage against `Target: >= 85%`.
 
-### Tab 2: Sleep Architecture (`SleepArchitectureView`)
-* **Sleep Score Gauge**: Computes your deterministic Sleep Score ($0–100$, DEC-016) based on total sleep duration, efficiency, deep sleep, and REM sleep.
-* **Interactive 60 FPS Hypnogram**:
-  - Renders your full sleep stage timeline (Awake, REM, Light, Deep).
-  - **Interactive Scrubbing**: Touch and drag your finger across the hypnogram chart to inspect specific epochs, exact clock times, and stage classifications in real time.
-* **Stage Proportion Metrics**:
-  - Confirms Deep Sleep duration (target $\ge 90\text{ min}$) and REM Sleep duration.
-  - Confirms automatic heuristic fallback activation (DEC-011) if firmware reports contained intermittent gaps.
+### Tab 2: Sleep (`SleepArchitectureView`)
+* **Circular Sleep Score Gauge ($0–100$, `DEC-016`)**: Tier titles `Optimal Sleep` ($\ge 85$), `Good Rest` ($70–84$), `Fair Rest` ($55–69$), and `Fragmented Sleep` ($< 55$).
+* **Interactive 60 FPS Hypnogram (`HypnogramChartView`)**:
+  - Touch and drag across the chart to scrub individual 5-minute epochs across Awake, REM, Light, and Deep stages.
+  - Confirm the source badge underneath the chart reads **`Hardware Hypnogram (Ring Firmware 0x4B/0x4E/0x5A)`** when hardware stages were synced, or **`Heuristic Sleep Staging (Biometric Fallback)`** (`DEC-011`) when hardware stage epochs are absent.
+* **Stage Breakdown**: Confirms durations for **`Deep Sleep`** (`Target: >= 1h 30m`), **`REM Sleep`** (`Target: >= 1h 30m`), **`Light Sleep`**, and **`Awake / Latency`**.
 
-### Tab 3: Edge AI Recovery Coach (`RecoveryCoachView`)
-* **On-Device LLM Synthesis**:
-  - Tap **"Synthesize Recovery Protocol"**.
-  - Observe the live **Typewriter Token Streaming** powered by the bundled `Llama-3.2-3B-Instruct` model running locally on your iPhone's Apple Neural Engine / Metal GPU.
-* **Validation Criteria**:
-  1. *Speed*: Yields tokens fluidly with zero lag.
-  2. *Structure*: Formats exactly 3 paragraphs:
-     - **Autonomic Load**: Interprets RHR and HRV vs your 14-day baseline.
-     - **Sleep Architecture**: Evaluates restorative sleep proportions.
-     - **Actionable Recovery Protocol**: Suggests functional adjustments for training, hydration, and wind-down timing.
-  3. *Safety & Tone*: Non-diagnostic sports physiology advice strictly under 140 words; displays FDA SaMD disclaimer footer.
-  4. *Offline Confirmation*: Put your iPhone in **Airplane Mode** (Wi-Fi and Cellular OFF, Bluetooth ON) and trigger synthesis to prove 100% offline edge inference!
+### Tab 3: Recovery (`RecoveryCoachView`)
+* **Honest Simulated Backend Banner**:
+  - Confirm the amber banner explicitly states: **`Simulated AI (Mock Backend — On-Device llama.cpp Deferred)`**, and the engine header shows **`Simulated Recovery Engine`** / **`Mock Backend`** / **`Model Tag: simulated-mock-v0.1`**.
+* **Offline Simulated Token Streaming**:
+  - Tap **`Synthesize Morning Recovery`** (button updates to **`Synthesizing Offline...`** while streaming, and **`Regenerate Coaching`** after completion).
+  - Verify live typewriter streaming completes in 3 structured paragraphs under 140 words with the FDA SaMD non-diagnostic disclaimer footer, persists to SQLite for the current evaluation date, and works in **Airplane Mode** (Wi-Fi and Cellular OFF, Bluetooth ON).
+  - *(Note: Real on-device `llama.cpp` + Metal GPU inference is deferred to Phase 6B.)*
 
-### Tab 4: Settings & Data Sovereignty (`SettingsView`)
-* **Data Portability & Export**:
-  - Tap **"Export Biometrics (CSV)"**: Opens the iOS Share Sheet with your complete, uncompressed raw time-series ready to AirDrop, save to Files, or open in Python/Numbers/Excel.
-  - Tap **"Export Daily Evaluations (JSON)"**: Generates structured JSON containing all scores, baselines, and AI syntheses.
-* **Live Database Statistics**:
-  - Inspect total biometric rows, sleep episodes, and database size in KB.
+### Tab 4: Settings (`SettingsView`)
+* **Data Portability & Raw Export**:
+  - Tap **`Export Biometric Samples (CSV)`** → opens preview sheet + iOS `ShareLink` (`Share / Save CSV`).
+  - Tap **`Export Daily Evaluations (JSON)`** → opens preview sheet + iOS `ShareLink` (`Share / Save JSON`).
+* **Diagnostics & Hardware Triage**:
+  - Tap **`View Local Diagnostic Logs & Raw Packets`** (see Step 7 below).
 
 ---
 
@@ -173,21 +176,23 @@ Navigate to **Tab 4: Settings** and verify the following live connection diagnos
 
 | Issue | Root Cause | Solution |
 | :--- | :--- | :--- |
-| **Ring not discovered during scan** | Ring is asleep or battery is depleted | Place the ring on its USB charger. The charger LED will pulse, waking the ring into continuous BLE advertising mode. |
-| **Bluetooth permission denied** | iOS permission was dismissed or denied | Open iPhone **Settings > Privacy & Security > Bluetooth**, find **OpenRing**, and ensure the toggle is **ON**. |
-| **Authentication Rejected (Status `0x01`)** | Key mismatch between OpenRing and the ring | If the ring was previously bonded to another phone, factory-reset it on the charger, or re-import the known 16-byte key in Settings. |
-| **Charger Hardware Reset (Hard Reset)** | Ring firmware in an unresponsive state | Place the ring on the charger. Tap the charger base firmly against a flat table 3 times within 2 seconds. The charger LED will flash to confirm a hardware reset. |
-| **Another device steals connection** | Previous phone holds the GATT connection | Disable Bluetooth on the secondary phone or tablet that was previously paired with the Oura Ring. |
-| **App Store / Developer Signing error** | Developer certificate untrusted | On iPhone, go to **Settings > General > VPN & Device Management**, tap your Apple ID under Developer App, and tap **"Trust"**. |
+| **Ring not discovered during scan** | Ring is asleep or battery is depleted | Place the ring on its USB charger until the LED pulses, then tap **"Scan for Oura Ring"** again. |
+| **Bluetooth permission denied** | iOS permission was dismissed or denied | Open iPhone **Settings > Privacy & Security > Bluetooth**, find **OpenRing**, and toggle **ON**. |
+| **Authentication Rejected (`0x01`)** | Key mismatch between OpenRing and the ring | Factory-reset the ring on the charger and run **"Factory-Reset: Generate & Provision Key (0x24)"**, or import the known 16-byte hex key via **"Import 16-Byte Hex Key..."**. |
+| **Charger Hardware Reset** | Ring firmware unresponsive | Place the ring on the charger and tap the charger base firmly against a flat table 3 times within 2 seconds until the LED flashes. |
+| **Another device steals connection** | Another phone holds the GATT link | Disable Bluetooth on any secondary phone/tablet paired to the Oura Ring. |
+| **Developer Signing untrusted** | Personal Team certificate not trusted yet | On iPhone, open **Settings > General > VPN & Device Management**, select your Apple ID under Developer App, and tap **"Trust"**. |
 
 ---
 
-## Technical Support & Local Log Inspection
+## Step 7: Local Diagnostic Logs & Raw Packet Triage Inspector
 
-OpenRing includes an internal offline diagnostic logger. To inspect local SQLite transactions and BLE state machine transitions:
-- In OpenRing **Settings**, tap **"View Local Diagnostic Logs"**.
-- All log statements are generated with subsystem tags:
-  - `[BLEEngine]`: Central state transitions, peripheral discovery, and GATT characteristics.
-  - `[SyncCoordinator]`: Raw packet reassembly, sequence verification, and database commits.
-  - `[SignalProcessor]`: vDSP rMSSD calculations, EMA updates, and score outputs.
-  - `[LLMInferenceService]`: Metal GPU context allocation, prompt generation, and token throughput.
+OpenRing includes an offline ring-buffered diagnostic logger (`DiagnosticLogger`) and a live SQLite raw packet inspector for hardware triage:
+
+1. In **Tab 4: Settings**, under **Diagnostics & Hardware Triage**, tap **`View Local Diagnostic Logs & Raw Packets`**.
+2. Use the segmented control at the top of the **Local Diagnostics** sheet to switch between:
+   - **`Subsystem Logs`**: Filter by `All` or any of the 5 subsystems — **`BLEEngine`**, **`SyncCoordinator`**, **`DatabaseService`**, **`LLMInferenceService`**, and **`OpenRingApp`** — with **Copy Logs**, **Share**, **Refresh**, and **Clear** actions.
+   - **`Raw Event Tag Inspector`**: Inspects `raw_ingestion_log` directly:
+     - **Observed Packet Tags**: Displays hex tag ID, name, packet count, **`Recognized`** vs **`Unrecognized (.raw)`** badge, and latest hex payload preview.
+     - **Recent Raw Packets**: Displays tag hex, sequence ID, receive timestamp, and raw hex payload.
+3. Record all **`Unrecognized (.raw)`** tags (e.g., IBI `0x44`/`0x60`, SpO2 `0x6F`/`0x70`, sleep summaries `0x49`/`0x4C`/`0x4F`/`0x58`, or new Gen 3 firmware tags) using the capture template in [**`TEST_VALIDATION_GUIDE.md`**](TEST_VALIDATION_GUIDE.md) to guide Phase 8 decoder implementation.

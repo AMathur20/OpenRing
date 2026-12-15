@@ -1,35 +1,152 @@
 import Foundation
+import OpenRingCore
 
 /// Lossless raw immutable packet record stored in `raw_ingestion_log`.
 public struct RawIngestionRecord: Codable, Sendable, Equatable, Identifiable {
     public static let databaseTableName = "raw_ingestion_log"
-    
-    public var id: Int64?
-    public let receivedTimestamp: Int64 // Unix Epoch ms
-    public let packetType: Int
+
+    public let id: Int64
+    public let receivedTimestampMs: Int64 // Unix Epoch ms
+    public let packetType: UInt8
     public let sequenceId: Int
     public let framePayload: Data
-    
-    public init(id: Int64? = nil, receivedTimestamp: Int64, packetType: Int, sequenceId: Int, framePayload: Data) {
+    public let hexPayload: String
+
+    /// Backwards-compatible alias for `receivedTimestampMs`.
+    public var receivedTimestamp: Int64 { receivedTimestampMs }
+
+    /// Inspector-oriented initializer accepting `UInt8` packet tag and preformatted hex preview.
+    public init(
+        id: Int64 = 0,
+        receivedTimestampMs: Int64,
+        packetType: UInt8,
+        sequenceId: Int,
+        hexPayload: String,
+        framePayload: Data = Data()
+    ) {
         self.id = id
-        self.receivedTimestamp = receivedTimestamp
+        self.receivedTimestampMs = receivedTimestampMs
         self.packetType = packetType
         self.sequenceId = sequenceId
         self.framePayload = framePayload
+        self.hexPayload = hexPayload
+    }
+
+    /// Backwards-compatible initializer accepting `Int` packetType and binary `Data` payload.
+    public init(
+        id: Int64? = nil,
+        receivedTimestamp: Int64,
+        packetType: Int,
+        sequenceId: Int,
+        framePayload: Data
+    ) {
+        self.id = id ?? 0
+        self.receivedTimestampMs = receivedTimestamp
+        self.packetType = UInt8(clamping: packetType)
+        self.sequenceId = sequenceId
+        self.framePayload = framePayload
+        self.hexPayload = Self.formatHexPreview(framePayload, maxBytes: 32)
+    }
+
+    /// Formats up to `maxBytes` of raw payload bytes as a space-separated lowercase hex preview.
+    public static func formatHexPreview(_ data: Data, maxBytes: Int = 32) -> String {
+        guard !data.isEmpty else { return "" }
+        let slice = data.prefix(maxBytes)
+        let hex = slice.map { String(format: "%02x", $0) }.joined(separator: " ")
+        if data.count > maxBytes {
+            return "\(hex) … (\(data.count)B)"
+        }
+        return hex
+    }
+}
+
+/// Aggregated per-tag statistics for raw packets persisted in `raw_ingestion_log`.
+public struct RawTagSummary: Sendable, Identifiable, Equatable {
+    public var id: UInt8 { tag }
+    public let tag: UInt8
+    public let tagName: String
+    public let count: Int
+    public let isRecognized: Bool
+    public let latestHexPreview: String
+    public let latestReceivedMs: Int64
+
+    public init(
+        tag: UInt8,
+        tagName: String,
+        count: Int,
+        isRecognized: Bool,
+        latestHexPreview: String,
+        latestReceivedMs: Int64
+    ) {
+        self.tag = tag
+        self.tagName = tagName
+        self.count = count
+        self.isRecognized = isRecognized
+        self.latestHexPreview = latestHexPreview
+        self.latestReceivedMs = latestReceivedMs
+    }
+
+    /// Maps an Oura history event tag to its human-readable name and whether `RingEvent` decodes it structurally.
+    public static func tagMetadata(for tag: UInt8) -> (name: String, isRecognized: Bool) {
+        switch tag {
+        // Recognized structured decoders in RingEvent.decodeEventBody
+        case 0x41: return ("ring_start", true)
+        case 0x42: return ("time_sync", true)
+        case 0x46: return ("temp_event", true)
+        case 0x69: return ("temp_period", true)
+        case 0x75: return ("sleep_temp", true)
+        case 0x4B: return ("sleep_phase_info", true)
+        case 0x4E: return ("sleep_phase_details", true)
+        case 0x5A: return ("sleep_phase_data", true)
+        case 0x47: return ("motion_event", true)
+        case 0x6B: return ("motion_period", true)
+        case 0x72: return ("sleep_acm_period", true)
+        case 0x5D: return ("hrv_event", true)
+        case 0x80: return ("green_ibi_quality", true)
+
+        // Known Oura Gen 3 tags currently captured as `.raw` (triage targets for Phase 8)
+        case 0x44: return ("ibi_event (raw)", false)
+        case 0x60: return ("ibi_and_amplitude (raw)", false)
+        case 0x6F: return ("spo2_event (raw)", false)
+        case 0x70: return ("spo2_event_alt (raw)", false)
+        case 0x49: return ("sleep_summary_1 (raw)", false)
+        case 0x4C: return ("sleep_summary_2 (raw)", false)
+        case 0x4F: return ("sleep_summary_3 (raw)", false)
+        case 0x58: return ("sleep_summary_4 (raw)", false)
+        default:
+            return ("unknown_0x\(String(format: "%02X", tag))", false)
+        }
+    }
+}
+
+/// Notification emitted by `SyncCoordinator` when a sync batch or live stream burst finishes persisting & evaluating.
+public struct SyncCompletionEvent: Sendable, Equatable {
+    public let completedAt: Date
+    public let eventsProcessed: Int
+    public let evaluationDate: String?
+
+    public init(
+        completedAt: Date = Date(),
+        eventsProcessed: Int,
+        evaluationDate: String? = nil
+    ) {
+        self.completedAt = completedAt
+        self.eventsProcessed = eventsProcessed
+        self.evaluationDate = evaluationDate
     }
 }
 
 /// 5-minute interval biometric sample stored in `biometric_samples`.
 public struct BiometricSampleRecord: Codable, Sendable, Equatable, Identifiable {
     public static let databaseTableName = "biometric_samples"
-    
+
     public var id: Int64 { timestamp }
     public let timestamp: Int64 // Unix Epoch ms
     public let heartRateBpm: Double
     public let rmssdMs: Double
     public let motionIntensity: Double
     public let ppgSignalQuality: Double
-    
+
     public init(timestamp: Int64, heartRateBpm: Double, rmssdMs: Double, motionIntensity: Double, ppgSignalQuality: Double) {
         self.timestamp = timestamp
         self.heartRateBpm = heartRateBpm
@@ -42,12 +159,12 @@ public struct BiometricSampleRecord: Codable, Sendable, Equatable, Identifiable 
 /// Nocturnal skin temperature sample stored in `temperature_telemetry`.
 public struct TemperatureTelemetryRecord: Codable, Sendable, Equatable, Identifiable {
     public static let databaseTableName = "temperature_telemetry"
-    
+
     public var id: Int64 { timestamp }
     public let timestamp: Int64 // Unix Epoch ms
     public let rawCelsius: Double
     public let baselineOffsetCelsius: Double
-    
+
     public init(timestamp: Int64, rawCelsius: Double, baselineOffsetCelsius: Double) {
         self.timestamp = timestamp
         self.rawCelsius = rawCelsius
@@ -58,7 +175,7 @@ public struct TemperatureTelemetryRecord: Codable, Sendable, Equatable, Identifi
 /// Classified sleep episode record stored in `sleep_episodes`.
 public struct SleepEpisodeRecord: Codable, Sendable, Equatable, Identifiable {
     public static let databaseTableName = "sleep_episodes"
-    
+
     public var id: String { sessionId }
     public let sessionId: String
     public let startTime: Int64
@@ -73,7 +190,9 @@ public struct SleepEpisodeRecord: Codable, Sendable, Equatable, Identifiable {
     public let averageHeartRate: Double
     public let averageRmssd: Double
     public let temperatureDeviation: Double
-    
+    /// Chronological 5-minute hardware sleep stages decoded from `0x4B`/`0x4E`/`0x5A` packets, if available.
+    public let sleepStages: [SleepStage]?
+
     public init(
         sessionId: String,
         startTime: Int64,
@@ -87,7 +206,8 @@ public struct SleepEpisodeRecord: Codable, Sendable, Equatable, Identifiable {
         lowestHeartRate: Int,
         averageHeartRate: Double,
         averageRmssd: Double,
-        temperatureDeviation: Double
+        temperatureDeviation: Double,
+        sleepStages: [SleepStage]? = nil
     ) {
         self.sessionId = sessionId
         self.startTime = startTime
@@ -102,29 +222,33 @@ public struct SleepEpisodeRecord: Codable, Sendable, Equatable, Identifiable {
         self.averageHeartRate = averageHeartRate
         self.averageRmssd = averageRmssd
         self.temperatureDeviation = temperatureDeviation
+        self.sleepStages = sleepStages
     }
 }
 
 /// Daily computed readiness and sleep score aggregate stored in `daily_evaluations`.
 public struct DailyEvaluationRecord: Codable, Sendable, Equatable, Identifiable {
     public static let databaseTableName = "daily_evaluations"
-    
+
     public var id: String { evaluationDate }
     public let evaluationDate: String // 'YYYY-MM-DD'
     public let readinessScore: Int
     public let sleepScore: Int
     public let rhrBaseline: Double
     public let hrvBaseline: Double
+    /// Rolling 14-day nocturnal skin temperature baseline in °C (persisted in `v2_testable_columns`).
+    public let temperatureBaseline: Double?
     public let aiSynthesisMarkdown: String?
     public let aiModelTag: String?
     public let generatedAt: Int64
-    
+
     public init(
         evaluationDate: String,
         readinessScore: Int,
         sleepScore: Int,
         rhrBaseline: Double,
         hrvBaseline: Double,
+        temperatureBaseline: Double? = nil,
         aiSynthesisMarkdown: String? = nil,
         aiModelTag: String? = nil,
         generatedAt: Int64
@@ -134,6 +258,7 @@ public struct DailyEvaluationRecord: Codable, Sendable, Equatable, Identifiable 
         self.sleepScore = sleepScore
         self.rhrBaseline = rhrBaseline
         self.hrvBaseline = hrvBaseline
+        self.temperatureBaseline = temperatureBaseline
         self.aiSynthesisMarkdown = aiSynthesisMarkdown
         self.aiModelTag = aiModelTag
         self.generatedAt = generatedAt

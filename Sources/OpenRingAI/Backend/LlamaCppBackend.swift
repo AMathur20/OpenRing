@@ -1,7 +1,7 @@
 import Foundation
 
-/// Metal GPU-accelerated edge inference backend wrapping `llama.cpp` for on-device GGUF execution (DEC-012).
-/// Interacts directly with Apple Metal buffers for sub-second, zero-network token generation on iOS & macOS.
+/// Stub backend placeholder for future Metal GPU-accelerated `llama.cpp` on-device GGUF execution (DEC-012).
+/// Real `llama.cpp` C-API / Metal runtime integration is deferred to Phase 6B; until then, `isSimulated` is `true`.
 public actor LlamaCppBackend: InferenceBackend {
     
     // MARK: - Properties
@@ -9,11 +9,17 @@ public actor LlamaCppBackend: InferenceBackend {
     public private(set) var isLoaded: Bool = false
     private var modelPath: String?
     public nonisolated let modelTag: String
+    public nonisolated let isSimulated: Bool = true
+    public nonisolated let backendDisplayName: String
     
     // MARK: - Initialization
     
-    public init(modelTag: String = "Llama-3.2-3B-Instruct-Q4_K_M") {
+    public init(
+        modelTag: String = "Llama-3.2-3B-Instruct-Q4_K_M",
+        backendDisplayName: String = "LlamaCppBackend Stub (llama.cpp Runtime Pending Phase 6B)"
+    ) {
         self.modelTag = modelTag
+        self.backendDisplayName = backendDisplayName
     }
     
     deinit {

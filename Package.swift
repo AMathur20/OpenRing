@@ -108,6 +108,7 @@ let package = Package(
                 "OpenRingAI"
             ],
             path: "Sources/OpenRingApp",
+            exclude: ["Info.plist"],
             swiftSettings: [
                 .swiftLanguageMode(.v6)
             ]
@@ -116,7 +117,10 @@ let package = Package(
         // macOS CLI tool to run the virtual Oura peripheral
         .executableTarget(
             name: "MockRunner",
-            dependencies: ["OpenRingMock"],
+            dependencies: [
+                "OpenRingMock",
+                "OpenRingCore"
+            ],
             path: "Sources/MockRunner",
             swiftSettings: [
                 .swiftLanguageMode(.v6)
@@ -136,7 +140,11 @@ let package = Package(
         // Unit tests for local storage & queries
         .testTarget(
             name: "OpenRingStorageTests",
-            dependencies: ["OpenRingStorage"],
+            dependencies: [
+                "OpenRingStorage",
+                "OpenRingCore",
+                "OpenRingMock"
+            ],
             path: "Tests/OpenRingStorageTests",
             swiftSettings: [
                 .swiftLanguageMode(.v6)
@@ -146,7 +154,10 @@ let package = Package(
         // Unit tests for virtual mock peripheral
         .testTarget(
             name: "OpenRingMockTests",
-            dependencies: ["OpenRingMock"],
+            dependencies: [
+                "OpenRingMock",
+                "OpenRingCore"
+            ],
             path: "Tests/OpenRingMockTests",
             swiftSettings: [
                 .swiftLanguageMode(.v6)
@@ -158,8 +169,8 @@ let package = Package(
             name: "OpenRingAITests",
             dependencies: [
                 "OpenRingAI",
-                "OpenRingCore",
-                "OpenRingStorage"
+                "OpenRingStorage",
+                "OpenRingCore"
             ],
             path: "Tests/OpenRingAITests",
             swiftSettings: [

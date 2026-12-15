@@ -1,36 +1,53 @@
 import Foundation
 import SQLite3
+import OpenRingCore
 
 private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
 /// SQLite errors with descriptive failure reasons.
-public enum SQLiteStorageError: Error, LocalizedError, Sendable {
+public enum SQLiteStorageError: Error, LocalizedError, Sendable, Equatable {
     case connectionFailed(String)
     case executionFailed(String)
     case prepareFailed(String)
     case stepFailed(String)
-    
+    case queryFailed(String)
+    case migrationFailed(String)
+
     public var errorDescription: String? {
         switch self {
         case .connectionFailed(let msg): return "SQLite connection error: \(msg)"
         case .executionFailed(let msg): return "SQLite execution error: \(msg)"
         case .prepareFailed(let msg): return "SQLite prepare statement error: \(msg)"
         case .stepFailed(let msg): return "SQLite step error: \(msg)"
+        case .queryFailed(let msg): return "SQLite query error: \(msg)"
+        case .migrationFailed(let msg): return "SQLite migration error: \(msg)"
         }
     }
 }
 
+/// Canonical error alias used across storage callers.
+public typealias DatabaseError = SQLiteStorageError
+
 /// Swift 6 isolated actor managing local persistence using native SQLite3 in Write-Ahead Logging (WAL) mode.
 /// Zero external package dependencies. Thread-safe write serialization and high-performance range queries.
 public actor DatabaseService {
-    private var db: OpaquePointer?
+    private nonisolated(unsafe) var db: OpaquePointer?
+    private var transactionDepth: Int = 0
     public let databasePath: String
-    
+    public let logger: DiagnosticLogger
+
     /// Initializes DatabaseService with an in-memory database or persistent file.
     /// - Parameters:
     ///   - inMemory: When true, opens an isolated `:memory:` database (ideal for tests).
     ///   - customPath: Optional custom path. If omitted and `inMemory` is false, stores in Application Support.
-    public init(inMemory: Bool = false, customPath: String? = nil) throws {
+    ///   - logger: Diagnostic logger for recording initialization, migration, and SQL error telemetry.
+    public init(
+        inMemory: Bool = false,
+        customPath: String? = nil,
+        logger: DiagnosticLogger = .shared
+    ) throws {
+        self.logger = logger
+
         if inMemory {
             self.databasePath = ":memory:"
         } else if let customPath = customPath {
@@ -43,358 +60,600 @@ public actor DatabaseService {
                 appropriateFor: nil,
                 create: true
             ).appendingPathComponent("openring", isDirectory: true)
-            
+
             try fileManager.createDirectory(at: appSupportURL, withIntermediateDirectories: true)
             self.databasePath = appSupportURL.appendingPathComponent("openring.sqlite").path
         }
-        
+
         var connection: OpaquePointer?
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
         if sqlite3_open_v2(self.databasePath, &connection, flags, nil) != SQLITE_OK {
             let errMsg = connection != nil ? String(cString: sqlite3_errmsg(connection)) : "Unknown"
             sqlite3_close_v2(connection)
-            throw SQLiteStorageError.connectionFailed(errMsg)
+            logger.logAsync(.database, level: .error, "Failed to open SQLite database at '\(self.databasePath)': \(errMsg)")
+            throw DatabaseError.connectionFailed(errMsg)
         }
         self.db = connection
-        
-        Self.configurePragmas(db: connection)
-        try Self.runMigrations(db: connection)
+
+        do {
+            try Self.configurePragmas(db: connection, logger: logger)
+            try Self.runMigrations(db: connection, logger: logger)
+            logger.logAsync(.database, level: .info, "Initialized SQLite database at '\(self.databasePath)'")
+        } catch {
+            sqlite3_close_v2(connection)
+            self.db = nil
+            logger.logAsync(.database, level: .error, "Database startup failed for '\(self.databasePath)': \(error.localizedDescription)")
+            throw error
+        }
     }
-    
+
     deinit {
         if let db = db {
             sqlite3_close_v2(db)
         }
     }
-    
+
     // MARK: - Configuration & Migrations
-    
-    private static func configurePragmas(db: OpaquePointer?) {
-        _ = execute(sql: "PRAGMA journal_mode = WAL;", db: db)
-        _ = execute(sql: "PRAGMA synchronous = NORMAL;", db: db)
-        _ = execute(sql: "PRAGMA foreign_keys = ON;", db: db)
+
+    private static func configurePragmas(db: OpaquePointer?, logger: DiagnosticLogger) throws {
+        try execute(sql: "PRAGMA journal_mode = WAL;", db: db, logger: logger)
+        try execute(sql: "PRAGMA synchronous = NORMAL;", db: db, logger: logger)
+        try execute(sql: "PRAGMA foreign_keys = ON;", db: db, logger: logger)
         sqlite3_busy_timeout(db, 5000)
     }
-    
-    @discardableResult
-    private static func execute(sql: String, db: OpaquePointer?) -> Bool {
-        guard let db = db else { return false }
-        var errorMsg: UnsafeMutablePointer<CChar>?
-        if sqlite3_exec(db, sql, nil, nil, &errorMsg) != SQLITE_OK {
-            sqlite3_free(errorMsg)
-            return false
+
+    private static func execute(sql: String, db: OpaquePointer?, logger: DiagnosticLogger) throws {
+        guard let db = db else {
+            let msg = "Database closed"
+            logger.logAsync(.database, level: .error, msg)
+            throw DatabaseError.connectionFailed(msg)
         }
-        return true
-    }
-    
-    private func execute(sql: String) throws {
-        guard let db = db else { throw SQLiteStorageError.connectionFailed("Database closed") }
         var errorMsg: UnsafeMutablePointer<CChar>?
-        if sqlite3_exec(db, sql, nil, nil, &errorMsg) != SQLITE_OK {
+        let rc = sqlite3_exec(db, sql, nil, nil, &errorMsg)
+        if rc != SQLITE_OK {
             let msg = errorMsg != nil ? String(cString: errorMsg!) : String(cString: sqlite3_errmsg(db))
             sqlite3_free(errorMsg)
-            throw SQLiteStorageError.executionFailed(msg)
+            logger.logAsync(.database, level: .error, "SQLite exec failed (rc=\(rc)): \(msg)")
+            throw DatabaseError.queryFailed(msg)
         }
     }
-    
-    private static func runMigrations(db: OpaquePointer?) throws {
-        guard let db = db else { throw SQLiteStorageError.connectionFailed("Database closed") }
-        
-        execute(sql: """
+
+    private func execute(sql: String) throws {
+        try Self.execute(sql: sql, db: db, logger: logger)
+    }
+
+    private static func hasMigration(_ version: String, db: OpaquePointer?, logger: DiagnosticLogger) throws -> Bool {
+        guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
+        let checkSql = "SELECT 1 FROM schema_migrations WHERE version = ? LIMIT 1;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, checkSql, -1, &stmt, nil) == SQLITE_OK else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "Migration check prepare failed for '\(version)': \(msg)")
+            throw DatabaseError.prepareFailed(msg)
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_text(stmt, 1, (version as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        let rc = sqlite3_step(stmt)
+        if rc == SQLITE_ROW {
+            return true
+        } else if rc == SQLITE_DONE {
+            return false
+        } else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "Migration check step failed for '\(version)': \(msg)")
+            throw DatabaseError.queryFailed(msg)
+        }
+    }
+
+    private static func tableHasColumn(
+        _ tableName: String,
+        column: String,
+        db: OpaquePointer?,
+        logger: DiagnosticLogger
+    ) throws -> Bool {
+        guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
+        let sql = "PRAGMA table_info(\(tableName));"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "PRAGMA table_info(\(tableName)) prepare failed: \(msg)")
+            throw DatabaseError.prepareFailed(msg)
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        var rc = sqlite3_step(stmt)
+        while rc == SQLITE_ROW {
+            if let colPtr = sqlite3_column_text(stmt, 1), String(cString: colPtr) == column {
+                return true
+            }
+            rc = sqlite3_step(stmt)
+        }
+        guard rc == SQLITE_DONE else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "PRAGMA table_info(\(tableName)) step failed: \(msg)")
+            throw DatabaseError.queryFailed(msg)
+        }
+        return false
+    }
+
+    private static func runMigrations(db: OpaquePointer?, logger: DiagnosticLogger) throws {
+        guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
+
+        try execute(sql: """
             CREATE TABLE IF NOT EXISTS schema_migrations (
                 version TEXT PRIMARY KEY,
                 applied_at INTEGER NOT NULL
             );
-        """, db: db)
-        
-        var stmt: OpaquePointer?
-        let checkSql = "SELECT 1 FROM schema_migrations WHERE version = 'v1_initial_schema' LIMIT 1;"
-        let hasV1: Bool
-        if sqlite3_prepare_v2(db, checkSql, -1, &stmt, nil) == SQLITE_OK {
-            hasV1 = (sqlite3_step(stmt) == SQLITE_ROW)
-            sqlite3_finalize(stmt)
-        } else {
-            hasV1 = false
+        """, db: db, logger: logger)
+
+        // Migration v1: Initial core schema
+        if !(try hasMigration("v1_initial_schema", db: db, logger: logger)) {
+            try execute(sql: "BEGIN TRANSACTION;", db: db, logger: logger)
+            do {
+                // 1. Raw Ingestion Log
+                try execute(sql: """
+                    CREATE TABLE IF NOT EXISTS \(RawIngestionRecord.databaseTableName) (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        receivedTimestamp INTEGER NOT NULL,
+                        packetType INTEGER NOT NULL,
+                        sequenceId INTEGER NOT NULL,
+                        framePayload BLOB NOT NULL
+                    );
+                """, db: db, logger: logger)
+                try execute(
+                    sql: "CREATE INDEX IF NOT EXISTS idx_raw_sequence ON \(RawIngestionRecord.databaseTableName) (sequenceId, receivedTimestamp);",
+                    db: db,
+                    logger: logger
+                )
+
+                // 2. Biometric Samples
+                try execute(sql: """
+                    CREATE TABLE IF NOT EXISTS \(BiometricSampleRecord.databaseTableName) (
+                        timestamp INTEGER PRIMARY KEY,
+                        heartRateBpm REAL NOT NULL,
+                        rmssdMs REAL NOT NULL,
+                        motionIntensity REAL NOT NULL,
+                        ppgSignalQuality REAL NOT NULL
+                    );
+                """, db: db, logger: logger)
+                try execute(
+                    sql: "CREATE INDEX IF NOT EXISTS idx_samples_timestamp ON \(BiometricSampleRecord.databaseTableName) (timestamp);",
+                    db: db,
+                    logger: logger
+                )
+
+                // 3. Temperature Telemetry
+                try execute(sql: """
+                    CREATE TABLE IF NOT EXISTS \(TemperatureTelemetryRecord.databaseTableName) (
+                        timestamp INTEGER PRIMARY KEY,
+                        rawCelsius REAL NOT NULL,
+                        baselineOffsetCelsius REAL NOT NULL
+                    );
+                """, db: db, logger: logger)
+                try execute(
+                    sql: "CREATE INDEX IF NOT EXISTS idx_temp_timestamp ON \(TemperatureTelemetryRecord.databaseTableName) (timestamp);",
+                    db: db,
+                    logger: logger
+                )
+
+                // 4. Sleep Episodes
+                try execute(sql: """
+                    CREATE TABLE IF NOT EXISTS \(SleepEpisodeRecord.databaseTableName) (
+                        sessionId TEXT PRIMARY KEY,
+                        startTime INTEGER NOT NULL,
+                        endTime INTEGER NOT NULL,
+                        durationSeconds INTEGER NOT NULL,
+                        efficiencyRatio REAL NOT NULL,
+                        deepSleepSeconds INTEGER NOT NULL,
+                        remSleepSeconds INTEGER NOT NULL,
+                        lightSleepSeconds INTEGER NOT NULL,
+                        awakeSeconds INTEGER NOT NULL,
+                        lowestHeartRate INTEGER NOT NULL,
+                        averageHeartRate REAL NOT NULL,
+                        averageRmssd REAL NOT NULL,
+                        temperatureDeviation REAL NOT NULL
+                    );
+                """, db: db, logger: logger)
+                try execute(
+                    sql: "CREATE INDEX IF NOT EXISTS idx_sleep_start ON \(SleepEpisodeRecord.databaseTableName) (startTime);",
+                    db: db,
+                    logger: logger
+                )
+                try execute(
+                    sql: "CREATE INDEX IF NOT EXISTS idx_sleep_end ON \(SleepEpisodeRecord.databaseTableName) (endTime);",
+                    db: db,
+                    logger: logger
+                )
+
+                // 5. Daily Evaluations
+                try execute(sql: """
+                    CREATE TABLE IF NOT EXISTS \(DailyEvaluationRecord.databaseTableName) (
+                        evaluationDate TEXT PRIMARY KEY,
+                        readinessScore INTEGER NOT NULL,
+                        sleepScore INTEGER NOT NULL,
+                        rhrBaseline REAL NOT NULL,
+                        hrvBaseline REAL NOT NULL,
+                        aiSynthesisMarkdown TEXT,
+                        aiModelTag TEXT,
+                        generatedAt INTEGER NOT NULL
+                    );
+                """, db: db, logger: logger)
+
+                let now = Int64(Date().timeIntervalSince1970 * 1000)
+                try execute(
+                    sql: "INSERT INTO schema_migrations (version, applied_at) VALUES ('v1_initial_schema', \(now));",
+                    db: db,
+                    logger: logger
+                )
+                try execute(sql: "COMMIT;", db: db, logger: logger)
+                logger.logAsync(.database, level: .info, "Applied migration v1_initial_schema")
+            } catch {
+                try? execute(sql: "ROLLBACK;", db: db, logger: logger)
+                logger.logAsync(.database, level: .error, "Migration v1_initial_schema rolled back: \(error.localizedDescription)")
+                throw DatabaseError.migrationFailed("v1_initial_schema: \(error.localizedDescription)")
+            }
         }
-        
-        if !hasV1 {
-            execute(sql: "BEGIN TRANSACTION;", db: db)
-            
-            // 1. Raw Ingestion Log
-            execute(sql: """
-                CREATE TABLE IF NOT EXISTS \(RawIngestionRecord.databaseTableName) (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    receivedTimestamp INTEGER NOT NULL,
-                    packetType INTEGER NOT NULL,
-                    sequenceId INTEGER NOT NULL,
-                    framePayload BLOB NOT NULL
-                );
-            """, db: db)
-            execute(sql: "CREATE INDEX IF NOT EXISTS idx_raw_sequence ON \(RawIngestionRecord.databaseTableName) (sequenceId, receivedTimestamp);", db: db)
-            
-            // 2. Biometric Samples
-            execute(sql: """
-                CREATE TABLE IF NOT EXISTS \(BiometricSampleRecord.databaseTableName) (
-                    timestamp INTEGER PRIMARY KEY,
-                    heartRateBpm REAL NOT NULL,
-                    rmssdMs REAL NOT NULL,
-                    motionIntensity REAL NOT NULL,
-                    ppgSignalQuality REAL NOT NULL
-                );
-            """, db: db)
-            execute(sql: "CREATE INDEX IF NOT EXISTS idx_samples_timestamp ON \(BiometricSampleRecord.databaseTableName) (timestamp);", db: db)
-            
-            // 3. Temperature Telemetry
-            execute(sql: """
-                CREATE TABLE IF NOT EXISTS \(TemperatureTelemetryRecord.databaseTableName) (
-                    timestamp INTEGER PRIMARY KEY,
-                    rawCelsius REAL NOT NULL,
-                    baselineOffsetCelsius REAL NOT NULL
-                );
-            """, db: db)
-            execute(sql: "CREATE INDEX IF NOT EXISTS idx_temp_timestamp ON \(TemperatureTelemetryRecord.databaseTableName) (timestamp);", db: db)
-            
-            // 4. Sleep Episodes
-            execute(sql: """
-                CREATE TABLE IF NOT EXISTS \(SleepEpisodeRecord.databaseTableName) (
-                    sessionId TEXT PRIMARY KEY,
-                    startTime INTEGER NOT NULL,
-                    endTime INTEGER NOT NULL,
-                    durationSeconds INTEGER NOT NULL,
-                    efficiencyRatio REAL NOT NULL,
-                    deepSleepSeconds INTEGER NOT NULL,
-                    remSleepSeconds INTEGER NOT NULL,
-                    lightSleepSeconds INTEGER NOT NULL,
-                    awakeSeconds INTEGER NOT NULL,
-                    lowestHeartRate INTEGER NOT NULL,
-                    averageHeartRate REAL NOT NULL,
-                    averageRmssd REAL NOT NULL,
-                    temperatureDeviation REAL NOT NULL
-                );
-            """, db: db)
-            execute(sql: "CREATE INDEX IF NOT EXISTS idx_sleep_start ON \(SleepEpisodeRecord.databaseTableName) (startTime);", db: db)
-            execute(sql: "CREATE INDEX IF NOT EXISTS idx_sleep_end ON \(SleepEpisodeRecord.databaseTableName) (endTime);", db: db)
-            
-            // 5. Daily Evaluations
-            execute(sql: """
-                CREATE TABLE IF NOT EXISTS \(DailyEvaluationRecord.databaseTableName) (
-                    evaluationDate TEXT PRIMARY KEY,
-                    readinessScore INTEGER NOT NULL,
-                    sleepScore INTEGER NOT NULL,
-                    rhrBaseline REAL NOT NULL,
-                    hrvBaseline REAL NOT NULL,
-                    aiSynthesisMarkdown TEXT,
-                    aiModelTag TEXT,
-                    generatedAt INTEGER NOT NULL
-                );
-            """, db: db)
-            
-            let now = Int64(Date().timeIntervalSince1970 * 1000)
-            execute(sql: "INSERT INTO schema_migrations (version, applied_at) VALUES ('v1_initial_schema', \(now));", db: db)
-            execute(sql: "COMMIT;", db: db)
+
+        // Migration v2: Persist rolling temperatureBaseline & hardware sleepStagesEncoded
+        if !(try hasMigration("v2_testable_columns", db: db, logger: logger)) {
+            try execute(sql: "BEGIN TRANSACTION;", db: db, logger: logger)
+            do {
+                if !(try tableHasColumn(DailyEvaluationRecord.databaseTableName, column: "temperatureBaseline", db: db, logger: logger)) {
+                    try execute(
+                        sql: "ALTER TABLE \(DailyEvaluationRecord.databaseTableName) ADD COLUMN temperatureBaseline REAL;",
+                        db: db,
+                        logger: logger
+                    )
+                }
+
+                if !(try tableHasColumn(SleepEpisodeRecord.databaseTableName, column: "sleepStagesEncoded", db: db, logger: logger)) {
+                    try execute(
+                        sql: "ALTER TABLE \(SleepEpisodeRecord.databaseTableName) ADD COLUMN sleepStagesEncoded TEXT;",
+                        db: db,
+                        logger: logger
+                    )
+                }
+
+                let now = Int64(Date().timeIntervalSince1970 * 1000)
+                try execute(
+                    sql: "INSERT INTO schema_migrations (version, applied_at) VALUES ('v2_testable_columns', \(now));",
+                    db: db,
+                    logger: logger
+                )
+                try execute(sql: "COMMIT;", db: db, logger: logger)
+                logger.logAsync(.database, level: .info, "Applied migration v2_testable_columns")
+            } catch {
+                try? execute(sql: "ROLLBACK;", db: db, logger: logger)
+                logger.logAsync(.database, level: .error, "Migration v2_testable_columns rolled back: \(error.localizedDescription)")
+                throw DatabaseError.migrationFailed("v2_testable_columns: \(error.localizedDescription)")
+            }
         }
     }
-    
+
     // MARK: - Transaction Management
-    
-    public func executeInTransaction(_ block: () throws -> Void) throws {
-        try execute(sql: "BEGIN TRANSACTION;")
-        do {
-            try block()
+
+    /// Begins a SQLite transaction (or nested `SAVEPOINT` if a transaction is already active).
+    public func beginTransaction() throws {
+        if transactionDepth == 0 {
+            try execute(sql: "BEGIN TRANSACTION;")
+        } else {
+            try execute(sql: "SAVEPOINT sp_\(transactionDepth);")
+        }
+        transactionDepth += 1
+    }
+
+    /// Commits the active SQLite transaction (or releases the innermost nested `SAVEPOINT`).
+    public func commitTransaction() throws {
+        guard transactionDepth > 0 else { return }
+        let targetDepth = transactionDepth - 1
+        if targetDepth == 0 {
             try execute(sql: "COMMIT;")
+        } else {
+            try execute(sql: "RELEASE SAVEPOINT sp_\(targetDepth);")
+        }
+        transactionDepth = targetDepth
+    }
+
+    /// Rolls back the active SQLite transaction (or reverts the innermost nested `SAVEPOINT`).
+    public func rollbackTransaction() throws {
+        guard transactionDepth > 0 else { return }
+        let targetDepth = transactionDepth - 1
+        transactionDepth = targetDepth
+        if targetDepth == 0 {
+            try execute(sql: "ROLLBACK;")
+        } else {
+            try execute(sql: "ROLLBACK TO SAVEPOINT sp_\(targetDepth); RELEASE SAVEPOINT sp_\(targetDepth);")
+        }
+    }
+
+    /// Executes `body` inside an atomic SQLite transaction (nested-safe via `SAVEPOINT`), rolling back on throw.
+    public func performTransaction(_ body: () throws -> Void) throws {
+        try beginTransaction()
+        do {
+            try body()
+            try commitTransaction()
         } catch {
-            try? execute(sql: "ROLLBACK;")
+            try? rollbackTransaction()
             throw error
         }
     }
-    
+
+    /// Backwards-compatible alias for `performTransaction(_:)`.
+    public func executeInTransaction(_ block: () throws -> Void) throws {
+        try performTransaction(block)
+    }
+
     // MARK: - Persistence Operations
-    
+
     /// Persists an incoming raw packet to `raw_ingestion_log`.
     public func saveRawPacket(_ record: RawIngestionRecord) throws {
-        guard let db = db else { throw SQLiteStorageError.connectionFailed("Database closed") }
-        let sql = "INSERT INTO \(RawIngestionRecord.databaseTableName) (receivedTimestamp, packetType, sequenceId, framePayload) VALUES (?, ?, ?, ?);"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw SQLiteStorageError.prepareFailed(String(cString: sqlite3_errmsg(db)))
-        }
-        defer { sqlite3_finalize(stmt) }
-        
-        sqlite3_bind_int64(stmt, 1, record.receivedTimestamp)
-        sqlite3_bind_int(stmt, 2, Int32(record.packetType))
-        sqlite3_bind_int(stmt, 3, Int32(record.sequenceId))
-        _ = record.framePayload.withUnsafeBytes { ptr in
-            sqlite3_bind_blob(stmt, 4, ptr.baseAddress, Int32(record.framePayload.count), SQLITE_TRANSIENT)
-        }
-        
-        guard sqlite3_step(stmt) == SQLITE_DONE else {
-            throw SQLiteStorageError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        try saveRawPackets([record])
+    }
+
+    /// Batches raw packets into `raw_ingestion_log` inside an atomic transaction.
+    public func saveRawPackets(_ records: [RawIngestionRecord]) throws {
+        guard !records.isEmpty else { return }
+        try performTransaction {
+            guard let db = self.db else { throw DatabaseError.connectionFailed("Database closed") }
+            let sql = "INSERT INTO \(RawIngestionRecord.databaseTableName) (receivedTimestamp, packetType, sequenceId, framePayload) VALUES (?, ?, ?, ?);"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                let msg = String(cString: sqlite3_errmsg(db))
+                logger.logAsync(.database, level: .error, "saveRawPackets prepare failed: \(msg)")
+                throw DatabaseError.prepareFailed(msg)
+            }
+            defer { sqlite3_finalize(stmt) }
+
+            for record in records {
+                sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
+                sqlite3_bind_int64(stmt, 1, record.receivedTimestampMs)
+                sqlite3_bind_int(stmt, 2, Int32(record.packetType))
+                sqlite3_bind_int(stmt, 3, Int32(record.sequenceId))
+                _ = record.framePayload.withUnsafeBytes { ptr in
+                    sqlite3_bind_blob(stmt, 4, ptr.baseAddress, Int32(record.framePayload.count), SQLITE_TRANSIENT)
+                }
+
+                guard sqlite3_step(stmt) == SQLITE_DONE else {
+                    let msg = String(cString: sqlite3_errmsg(db))
+                    logger.logAsync(.database, level: .error, "saveRawPackets step failed: \(msg)")
+                    throw DatabaseError.stepFailed(msg)
+                }
+            }
         }
     }
-    
+
     /// Batches biometric samples into `biometric_samples` within a single atomic transaction.
     public func saveBiometricSamples(_ samples: [BiometricSampleRecord]) throws {
         guard !samples.isEmpty else { return }
-        guard let db = db else { throw SQLiteStorageError.connectionFailed("Database closed") }
-        
-        let sql = """
-            INSERT OR REPLACE INTO \(BiometricSampleRecord.databaseTableName) 
-            (timestamp, heartRateBpm, rmssdMs, motionIntensity, ppgSignalQuality) 
-            VALUES (?, ?, ?, ?, ?);
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw SQLiteStorageError.prepareFailed(String(cString: sqlite3_errmsg(db)))
-        }
-        defer { sqlite3_finalize(stmt) }
-        
-        try executeInTransaction {
+        try performTransaction {
+            guard let db = self.db else { throw DatabaseError.connectionFailed("Database closed") }
+            let sql = """
+                INSERT OR REPLACE INTO \(BiometricSampleRecord.databaseTableName)
+                (timestamp, heartRateBpm, rmssdMs, motionIntensity, ppgSignalQuality)
+                VALUES (?, ?, ?, ?, ?);
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                let msg = String(cString: sqlite3_errmsg(db))
+                logger.logAsync(.database, level: .error, "saveBiometricSamples prepare failed: \(msg)")
+                throw DatabaseError.prepareFailed(msg)
+            }
+            defer { sqlite3_finalize(stmt) }
+
             for sample in samples {
                 sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
                 sqlite3_bind_int64(stmt, 1, sample.timestamp)
                 sqlite3_bind_double(stmt, 2, sample.heartRateBpm)
                 sqlite3_bind_double(stmt, 3, sample.rmssdMs)
                 sqlite3_bind_double(stmt, 4, sample.motionIntensity)
                 sqlite3_bind_double(stmt, 5, sample.ppgSignalQuality)
-                
+
                 guard sqlite3_step(stmt) == SQLITE_DONE else {
-                    throw SQLiteStorageError.stepFailed(String(cString: sqlite3_errmsg(db)))
+                    let msg = String(cString: sqlite3_errmsg(db))
+                    logger.logAsync(.database, level: .error, "saveBiometricSamples step failed: \(msg)")
+                    throw DatabaseError.stepFailed(msg)
                 }
             }
         }
     }
-    
+
     /// Persists a single nocturnal temperature telemetry record.
     public func saveTemperatureRecord(_ record: TemperatureTelemetryRecord) throws {
         try saveTemperatureRecords([record])
     }
-    
+
     /// Batches temperature telemetry records into `temperature_telemetry` within a single atomic transaction.
     public func saveTemperatureRecords(_ records: [TemperatureTelemetryRecord]) throws {
         guard !records.isEmpty else { return }
-        guard let db = db else { throw SQLiteStorageError.connectionFailed("Database closed") }
-        
-        let sql = "INSERT OR REPLACE INTO \(TemperatureTelemetryRecord.databaseTableName) (timestamp, rawCelsius, baselineOffsetCelsius) VALUES (?, ?, ?);"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw SQLiteStorageError.prepareFailed(String(cString: sqlite3_errmsg(db)))
-        }
-        defer { sqlite3_finalize(stmt) }
-        
-        try executeInTransaction {
+        try performTransaction {
+            guard let db = self.db else { throw DatabaseError.connectionFailed("Database closed") }
+            let sql = "INSERT OR REPLACE INTO \(TemperatureTelemetryRecord.databaseTableName) (timestamp, rawCelsius, baselineOffsetCelsius) VALUES (?, ?, ?);"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                let msg = String(cString: sqlite3_errmsg(db))
+                logger.logAsync(.database, level: .error, "saveTemperatureRecords prepare failed: \(msg)")
+                throw DatabaseError.prepareFailed(msg)
+            }
+            defer { sqlite3_finalize(stmt) }
+
             for record in records {
                 sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
                 sqlite3_bind_int64(stmt, 1, record.timestamp)
                 sqlite3_bind_double(stmt, 2, record.rawCelsius)
                 sqlite3_bind_double(stmt, 3, record.baselineOffsetCelsius)
-                
+
                 guard sqlite3_step(stmt) == SQLITE_DONE else {
-                    throw SQLiteStorageError.stepFailed(String(cString: sqlite3_errmsg(db)))
+                    let msg = String(cString: sqlite3_errmsg(db))
+                    logger.logAsync(.database, level: .error, "saveTemperatureRecords step failed: \(msg)")
+                    throw DatabaseError.stepFailed(msg)
                 }
             }
         }
     }
-    
-    /// Persists a classified sleep episode record.
+
+    /// Persists a classified sleep episode record (including optional hardware sleep stages).
     public func saveSleepEpisode(_ episode: SleepEpisodeRecord) throws {
-        guard let db = db else { throw SQLiteStorageError.connectionFailed("Database closed") }
-        let sql = """
-            INSERT OR REPLACE INTO \(SleepEpisodeRecord.databaseTableName) 
-            (sessionId, startTime, endTime, durationSeconds, efficiencyRatio, deepSleepSeconds, remSleepSeconds, lightSleepSeconds, awakeSeconds, lowestHeartRate, averageHeartRate, averageRmssd, temperatureDeviation)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw SQLiteStorageError.prepareFailed(String(cString: sqlite3_errmsg(db)))
-        }
-        defer { sqlite3_finalize(stmt) }
-        
-        sqlite3_bind_text(stmt, 1, (episode.sessionId as NSString).utf8String, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_int64(stmt, 2, episode.startTime)
-        sqlite3_bind_int64(stmt, 3, episode.endTime)
-        sqlite3_bind_int(stmt, 4, Int32(episode.durationSeconds))
-        sqlite3_bind_double(stmt, 5, episode.efficiencyRatio)
-        sqlite3_bind_int(stmt, 6, Int32(episode.deepSleepSeconds))
-        sqlite3_bind_int(stmt, 7, Int32(episode.remSleepSeconds))
-        sqlite3_bind_int(stmt, 8, Int32(episode.lightSleepSeconds))
-        sqlite3_bind_int(stmt, 9, Int32(episode.awakeSeconds))
-        sqlite3_bind_int(stmt, 10, Int32(episode.lowestHeartRate))
-        sqlite3_bind_double(stmt, 11, episode.averageHeartRate)
-        sqlite3_bind_double(stmt, 12, episode.averageRmssd)
-        sqlite3_bind_double(stmt, 13, episode.temperatureDeviation)
-        
-        guard sqlite3_step(stmt) == SQLITE_DONE else {
-            throw SQLiteStorageError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        try saveSleepEpisodes([episode])
+    }
+
+    /// Batches sleep episode records inside a single atomic transaction.
+    public func saveSleepEpisodes(_ episodes: [SleepEpisodeRecord]) throws {
+        guard !episodes.isEmpty else { return }
+        try performTransaction {
+            guard let db = self.db else { throw DatabaseError.connectionFailed("Database closed") }
+            let sql = """
+                INSERT OR REPLACE INTO \(SleepEpisodeRecord.databaseTableName)
+                (sessionId, startTime, endTime, durationSeconds, efficiencyRatio, deepSleepSeconds, remSleepSeconds, lightSleepSeconds, awakeSeconds, lowestHeartRate, averageHeartRate, averageRmssd, temperatureDeviation, sleepStagesEncoded)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                let msg = String(cString: sqlite3_errmsg(db))
+                logger.logAsync(.database, level: .error, "saveSleepEpisodes prepare failed: \(msg)")
+                throw DatabaseError.prepareFailed(msg)
+            }
+            defer { sqlite3_finalize(stmt) }
+
+            for episode in episodes {
+                sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
+                sqlite3_bind_text(stmt, 1, (episode.sessionId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_int64(stmt, 2, episode.startTime)
+                sqlite3_bind_int64(stmt, 3, episode.endTime)
+                sqlite3_bind_int(stmt, 4, Int32(episode.durationSeconds))
+                sqlite3_bind_double(stmt, 5, episode.efficiencyRatio)
+                sqlite3_bind_int(stmt, 6, Int32(episode.deepSleepSeconds))
+                sqlite3_bind_int(stmt, 7, Int32(episode.remSleepSeconds))
+                sqlite3_bind_int(stmt, 8, Int32(episode.lightSleepSeconds))
+                sqlite3_bind_int(stmt, 9, Int32(episode.awakeSeconds))
+                sqlite3_bind_int(stmt, 10, Int32(episode.lowestHeartRate))
+                sqlite3_bind_double(stmt, 11, episode.averageHeartRate)
+                sqlite3_bind_double(stmt, 12, episode.averageRmssd)
+                sqlite3_bind_double(stmt, 13, episode.temperatureDeviation)
+
+                if let encodedStages = Self.encodeSleepStages(episode.sleepStages) {
+                    sqlite3_bind_text(stmt, 14, (encodedStages as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                } else {
+                    sqlite3_bind_null(stmt, 14)
+                }
+
+                guard sqlite3_step(stmt) == SQLITE_DONE else {
+                    let msg = String(cString: sqlite3_errmsg(db))
+                    logger.logAsync(.database, level: .error, "saveSleepEpisodes step failed: \(msg)")
+                    throw DatabaseError.stepFailed(msg)
+                }
+            }
         }
     }
-    
-    /// Persists a daily readiness and sleep score evaluation.
+
+    /// Atomically persists an entire sync batch (raw packets, biometrics, temperatures, and sleep episodes)
+    /// inside a single SQLite WAL transaction with zero actor suspension between statements.
+    public func saveSyncBatch(
+        rawPackets: [RawIngestionRecord],
+        biometrics: [BiometricSampleRecord],
+        temperatures: [TemperatureTelemetryRecord],
+        sleepEpisodes: [SleepEpisodeRecord]
+    ) throws {
+        try performTransaction {
+            if !rawPackets.isEmpty {
+                try saveRawPackets(rawPackets)
+            }
+            if !biometrics.isEmpty {
+                try saveBiometricSamples(biometrics)
+            }
+            if !temperatures.isEmpty {
+                try saveTemperatureRecords(temperatures)
+            }
+            if !sleepEpisodes.isEmpty {
+                try saveSleepEpisodes(sleepEpisodes)
+            }
+        }
+    }
+
+    /// Persists a daily readiness and sleep score evaluation (including optional rolling `temperatureBaseline`).
     public func saveDailyEvaluation(_ evaluation: DailyEvaluationRecord) throws {
-        guard let db = db else { throw SQLiteStorageError.connectionFailed("Database closed") }
+        guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
         let sql = """
-            INSERT OR REPLACE INTO \(DailyEvaluationRecord.databaseTableName) 
-            (evaluationDate, readinessScore, sleepScore, rhrBaseline, hrvBaseline, aiSynthesisMarkdown, aiModelTag, generatedAt)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+            INSERT OR REPLACE INTO \(DailyEvaluationRecord.databaseTableName)
+            (evaluationDate, readinessScore, sleepScore, rhrBaseline, hrvBaseline, temperatureBaseline, aiSynthesisMarkdown, aiModelTag, generatedAt)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw SQLiteStorageError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "saveDailyEvaluation prepare failed: \(msg)")
+            throw DatabaseError.prepareFailed(msg)
         }
         defer { sqlite3_finalize(stmt) }
-        
+
         sqlite3_bind_text(stmt, 1, (evaluation.evaluationDate as NSString).utf8String, -1, SQLITE_TRANSIENT)
         sqlite3_bind_int(stmt, 2, Int32(evaluation.readinessScore))
         sqlite3_bind_int(stmt, 3, Int32(evaluation.sleepScore))
         sqlite3_bind_double(stmt, 4, evaluation.rhrBaseline)
         sqlite3_bind_double(stmt, 5, evaluation.hrvBaseline)
-        
-        if let markdown = evaluation.aiSynthesisMarkdown {
-            sqlite3_bind_text(stmt, 6, (markdown as NSString).utf8String, -1, SQLITE_TRANSIENT)
+
+        if let tempBaseline = evaluation.temperatureBaseline {
+            sqlite3_bind_double(stmt, 6, tempBaseline)
         } else {
             sqlite3_bind_null(stmt, 6)
         }
-        
-        if let tag = evaluation.aiModelTag {
-            sqlite3_bind_text(stmt, 7, (tag as NSString).utf8String, -1, SQLITE_TRANSIENT)
+
+        if let markdown = evaluation.aiSynthesisMarkdown {
+            sqlite3_bind_text(stmt, 7, (markdown as NSString).utf8String, -1, SQLITE_TRANSIENT)
         } else {
             sqlite3_bind_null(stmt, 7)
         }
-        
-        sqlite3_bind_int64(stmt, 8, evaluation.generatedAt)
-        
+
+        if let tag = evaluation.aiModelTag {
+            sqlite3_bind_text(stmt, 8, (tag as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        } else {
+            sqlite3_bind_null(stmt, 8)
+        }
+
+        sqlite3_bind_int64(stmt, 9, evaluation.generatedAt)
+
         guard sqlite3_step(stmt) == SQLITE_DONE else {
-            throw SQLiteStorageError.stepFailed(String(cString: sqlite3_errmsg(db)))
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "saveDailyEvaluation step failed: \(msg)")
+            throw DatabaseError.stepFailed(msg)
         }
     }
-    
+
     // MARK: - High-Performance Range Queries
-    
+
     /// Queries biometric samples within a time range, ordered chronologically.
     public func fetchBiometrics(from startMs: Int64, to endMs: Int64) throws -> [BiometricSampleRecord] {
-        guard let db = db else { throw SQLiteStorageError.connectionFailed("Database closed") }
+        guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
         let sql = """
-            SELECT timestamp, heartRateBpm, rmssdMs, motionIntensity, ppgSignalQuality 
-            FROM \(BiometricSampleRecord.databaseTableName) 
-            WHERE timestamp >= ? AND timestamp <= ? 
+            SELECT timestamp, heartRateBpm, rmssdMs, motionIntensity, ppgSignalQuality
+            FROM \(BiometricSampleRecord.databaseTableName)
+            WHERE timestamp >= ? AND timestamp <= ?
             ORDER BY timestamp ASC;
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw SQLiteStorageError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchBiometrics prepare failed: \(msg)")
+            throw DatabaseError.prepareFailed(msg)
         }
         defer { sqlite3_finalize(stmt) }
-        
+
         sqlite3_bind_int64(stmt, 1, startMs)
         sqlite3_bind_int64(stmt, 2, endMs)
-        
+
         var results: [BiometricSampleRecord] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        var rc = sqlite3_step(stmt)
+        while rc == SQLITE_ROW {
             let timestamp = sqlite3_column_int64(stmt, 0)
             let hr = sqlite3_column_double(stmt, 1)
             let rmssd = sqlite3_column_double(stmt, 2)
             let motion = sqlite3_column_double(stmt, 3)
             let quality = sqlite3_column_double(stmt, 4)
-            
+
             results.append(BiometricSampleRecord(
                 timestamp: timestamp,
                 heartRateBpm: hr,
@@ -402,354 +661,418 @@ public actor DatabaseService {
                 motionIntensity: motion,
                 ppgSignalQuality: quality
             ))
+            rc = sqlite3_step(stmt)
+        }
+        guard rc == SQLITE_DONE else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchBiometrics step failed (rc=\(rc)): \(msg)")
+            throw DatabaseError.queryFailed(msg)
         }
         return results
     }
-    
+
     /// Queries temperature telemetry records within a time range.
     public func fetchTemperature(from startMs: Int64, to endMs: Int64) throws -> [TemperatureTelemetryRecord] {
-        guard let db = db else { throw SQLiteStorageError.connectionFailed("Database closed") }
+        guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
         let sql = """
-            SELECT timestamp, rawCelsius, baselineOffsetCelsius 
-            FROM \(TemperatureTelemetryRecord.databaseTableName) 
-            WHERE timestamp >= ? AND timestamp <= ? 
+            SELECT timestamp, rawCelsius, baselineOffsetCelsius
+            FROM \(TemperatureTelemetryRecord.databaseTableName)
+            WHERE timestamp >= ? AND timestamp <= ?
             ORDER BY timestamp ASC;
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw SQLiteStorageError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchTemperature prepare failed: \(msg)")
+            throw DatabaseError.prepareFailed(msg)
         }
         defer { sqlite3_finalize(stmt) }
-        
+
         sqlite3_bind_int64(stmt, 1, startMs)
         sqlite3_bind_int64(stmt, 2, endMs)
-        
+
         var results: [TemperatureTelemetryRecord] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        var rc = sqlite3_step(stmt)
+        while rc == SQLITE_ROW {
             let timestamp = sqlite3_column_int64(stmt, 0)
             let raw = sqlite3_column_double(stmt, 1)
             let offset = sqlite3_column_double(stmt, 2)
             results.append(TemperatureTelemetryRecord(timestamp: timestamp, rawCelsius: raw, baselineOffsetCelsius: offset))
+            rc = sqlite3_step(stmt)
+        }
+        guard rc == SQLITE_DONE else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchTemperature step failed (rc=\(rc)): \(msg)")
+            throw DatabaseError.queryFailed(msg)
         }
         return results
     }
-    
+
     /// Queries sleep episode records within a start time range.
     public func fetchSleepEpisodes(from startMs: Int64, to endMs: Int64) throws -> [SleepEpisodeRecord] {
-        guard let db = db else { throw SQLiteStorageError.connectionFailed("Database closed") }
+        guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
         let sql = """
-            SELECT sessionId, startTime, endTime, durationSeconds, efficiencyRatio, 
-                   deepSleepSeconds, remSleepSeconds, lightSleepSeconds, awakeSeconds, 
-                   lowestHeartRate, averageHeartRate, averageRmssd, temperatureDeviation 
-            FROM \(SleepEpisodeRecord.databaseTableName) 
-            WHERE startTime >= ? AND startTime <= ? 
+            SELECT sessionId, startTime, endTime, durationSeconds, efficiencyRatio,
+                   deepSleepSeconds, remSleepSeconds, lightSleepSeconds, awakeSeconds,
+                   lowestHeartRate, averageHeartRate, averageRmssd, temperatureDeviation,
+                   sleepStagesEncoded
+            FROM \(SleepEpisodeRecord.databaseTableName)
+            WHERE startTime >= ? AND startTime <= ?
             ORDER BY startTime DESC;
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw SQLiteStorageError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchSleepEpisodes prepare failed: \(msg)")
+            throw DatabaseError.prepareFailed(msg)
         }
         defer { sqlite3_finalize(stmt) }
-        
+
         sqlite3_bind_int64(stmt, 1, startMs)
         sqlite3_bind_int64(stmt, 2, endMs)
-        
+
         var results: [SleepEpisodeRecord] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            let sessionId = String(cString: sqlite3_column_text(stmt, 0))
-            let startTime = sqlite3_column_int64(stmt, 1)
-            let endTime = sqlite3_column_int64(stmt, 2)
-            let duration = Int(sqlite3_column_int(stmt, 3))
-            let efficiency = sqlite3_column_double(stmt, 4)
-            let deep = Int(sqlite3_column_int(stmt, 5))
-            let rem = Int(sqlite3_column_int(stmt, 6))
-            let light = Int(sqlite3_column_int(stmt, 7))
-            let awake = Int(sqlite3_column_int(stmt, 8))
-            let lowestHr = Int(sqlite3_column_int(stmt, 9))
-            let avgHr = sqlite3_column_double(stmt, 10)
-            let avgRmssd = sqlite3_column_double(stmt, 11)
-            let tempDev = sqlite3_column_double(stmt, 12)
-            
-            results.append(SleepEpisodeRecord(
-                sessionId: sessionId,
-                startTime: startTime,
-                endTime: endTime,
-                durationSeconds: duration,
-                efficiencyRatio: efficiency,
-                deepSleepSeconds: deep,
-                remSleepSeconds: rem,
-                lightSleepSeconds: light,
-                awakeSeconds: awake,
-                lowestHeartRate: lowestHr,
-                averageHeartRate: avgHr,
-                averageRmssd: avgRmssd,
-                temperatureDeviation: tempDev
-            ))
+        var rc = sqlite3_step(stmt)
+        while rc == SQLITE_ROW {
+            results.append(Self.decodeSleepEpisode(from: stmt))
+            rc = sqlite3_step(stmt)
+        }
+        guard rc == SQLITE_DONE else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchSleepEpisodes step failed (rc=\(rc)): \(msg)")
+            throw DatabaseError.queryFailed(msg)
         }
         return results
     }
-    
-    /// Queries the latest computed daily evaluation records.
-    public func fetchLatestDailyEvaluations(limit: Int = 30) throws -> [DailyEvaluationRecord] {
-        guard let db = db else { throw SQLiteStorageError.connectionFailed("Database closed") }
+
+    /// Queries the primary (longest-duration) sleep episode whose wake-up calendar date (`endTime` in `timeZone`)
+    /// equals `evaluationDate` (`"YYYY-MM-DD"`). Prefers primary night sleep over shorter daytime naps.
+    public func fetchSleepEpisode(forDate evaluationDate: String, timeZone: TimeZone = .current) throws -> SleepEpisodeRecord? {
+        guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
+        guard let (dayStartMs, nextDayStartMs) = Self.dayBoundsMs(for: evaluationDate, timeZone: timeZone) else {
+            logger.logAsync(.database, level: .warning, "fetchSleepEpisode(forDate:) received invalid date '\(evaluationDate)'")
+            return nil
+        }
+
         let sql = """
-            SELECT evaluationDate, readinessScore, sleepScore, rhrBaseline, hrvBaseline, 
-                   aiSynthesisMarkdown, aiModelTag, generatedAt 
-            FROM \(DailyEvaluationRecord.databaseTableName) 
-            ORDER BY evaluationDate DESC 
-            LIMIT ?;
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw SQLiteStorageError.prepareFailed(String(cString: sqlite3_errmsg(db)))
-        }
-        defer { sqlite3_finalize(stmt) }
-        
-        sqlite3_bind_int(stmt, 1, Int32(limit))
-        
-        var results: [DailyEvaluationRecord] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            let date = String(cString: sqlite3_column_text(stmt, 0))
-            let readiness = Int(sqlite3_column_int(stmt, 1))
-            let sleep = Int(sqlite3_column_int(stmt, 2))
-            let rhr = sqlite3_column_double(stmt, 3)
-            let hrv = sqlite3_column_double(stmt, 4)
-            
-            let markdown: String? = sqlite3_column_text(stmt, 5).map { String(cString: $0) }
-            let modelTag: String? = sqlite3_column_text(stmt, 6).map { String(cString: $0) }
-            let generatedAt = sqlite3_column_int64(stmt, 7)
-            
-            results.append(DailyEvaluationRecord(
-                evaluationDate: date,
-                readinessScore: readiness,
-                sleepScore: sleep,
-                rhrBaseline: rhr,
-                hrvBaseline: hrv,
-                aiSynthesisMarkdown: markdown,
-                aiModelTag: modelTag,
-                generatedAt: generatedAt
-            ))
-        }
-        return results
-    }
-    
-    /// Queries a daily evaluation record for a specific calendar date ('YYYY-MM-DD').
-    public func fetchDailyEvaluation(for date: String) throws -> DailyEvaluationRecord? {
-        guard let db = db else { throw SQLiteStorageError.connectionFailed("Database closed") }
-        let sql = """
-            SELECT evaluationDate, readinessScore, sleepScore, rhrBaseline, hrvBaseline, 
-                   aiSynthesisMarkdown, aiModelTag, generatedAt 
-            FROM \(DailyEvaluationRecord.databaseTableName) 
-            WHERE evaluationDate = ?;
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw SQLiteStorageError.prepareFailed(String(cString: sqlite3_errmsg(db)))
-        }
-        defer { sqlite3_finalize(stmt) }
-        
-        sqlite3_bind_text(stmt, 1, (date as NSString).utf8String, -1, SQLITE_TRANSIENT)
-        
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-        
-        let evalDate = String(cString: sqlite3_column_text(stmt, 0))
-        let readiness = Int(sqlite3_column_int(stmt, 1))
-        let sleep = Int(sqlite3_column_int(stmt, 2))
-        let rhr = sqlite3_column_double(stmt, 3)
-        let hrv = sqlite3_column_double(stmt, 4)
-        let markdown: String? = sqlite3_column_text(stmt, 5).map { String(cString: $0) }
-        let modelTag: String? = sqlite3_column_text(stmt, 6).map { String(cString: $0) }
-        let generatedAt = sqlite3_column_int64(stmt, 7)
-        
-        return DailyEvaluationRecord(
-            evaluationDate: evalDate,
-            readinessScore: readiness,
-            sleepScore: sleep,
-            rhrBaseline: rhr,
-            hrvBaseline: hrv,
-            aiSynthesisMarkdown: markdown,
-            aiModelTag: modelTag,
-            generatedAt: generatedAt
-        )
-    }
-    
-    /// Queries the most recent daily evaluation record strictly before a given date (or latest overall if date is nil).
-    public func fetchLatestDailyEvaluation(before date: String? = nil) throws -> DailyEvaluationRecord? {
-        guard let db = db else { throw SQLiteStorageError.connectionFailed("Database closed") }
-        let sql: String
-        if date != nil {
-            sql = """
-                SELECT evaluationDate, readinessScore, sleepScore, rhrBaseline, hrvBaseline, 
-                       aiSynthesisMarkdown, aiModelTag, generatedAt 
-                FROM \(DailyEvaluationRecord.databaseTableName) 
-                WHERE evaluationDate < ? 
-                ORDER BY evaluationDate DESC 
-                LIMIT 1;
-            """
-        } else {
-            sql = """
-                SELECT evaluationDate, readinessScore, sleepScore, rhrBaseline, hrvBaseline, 
-                       aiSynthesisMarkdown, aiModelTag, generatedAt 
-                FROM \(DailyEvaluationRecord.databaseTableName) 
-                ORDER BY evaluationDate DESC 
-                LIMIT 1;
-            """
-        }
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw SQLiteStorageError.prepareFailed(String(cString: sqlite3_errmsg(db)))
-        }
-        defer { sqlite3_finalize(stmt) }
-        
-        if let date = date {
-            sqlite3_bind_text(stmt, 1, (date as NSString).utf8String, -1, SQLITE_TRANSIENT)
-        }
-        
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-        
-        let evalDate = String(cString: sqlite3_column_text(stmt, 0))
-        let readiness = Int(sqlite3_column_int(stmt, 1))
-        let sleep = Int(sqlite3_column_int(stmt, 2))
-        let rhr = sqlite3_column_double(stmt, 3)
-        let hrv = sqlite3_column_double(stmt, 4)
-        let markdown: String? = sqlite3_column_text(stmt, 5).map { String(cString: $0) }
-        let modelTag: String? = sqlite3_column_text(stmt, 6).map { String(cString: $0) }
-        let generatedAt = sqlite3_column_int64(stmt, 7)
-        
-        return DailyEvaluationRecord(
-            evaluationDate: evalDate,
-            readinessScore: readiness,
-            sleepScore: sleep,
-            rhrBaseline: rhr,
-            hrvBaseline: hrv,
-            aiSynthesisMarkdown: markdown,
-            aiModelTag: modelTag,
-            generatedAt: generatedAt
-        )
-    }
-    
-    /// Queries a single sleep episode record by session ID.
-    public func fetchSleepEpisode(sessionId: String) throws -> SleepEpisodeRecord? {
-        guard let db = db else { throw SQLiteStorageError.connectionFailed("Database closed") }
-        let sql = """
-            SELECT sessionId, startTime, endTime, durationSeconds, efficiencyRatio, 
-                   deepSleepSeconds, remSleepSeconds, lightSleepSeconds, awakeSeconds, 
-                   lowestHeartRate, averageHeartRate, averageRmssd, temperatureDeviation 
-            FROM \(SleepEpisodeRecord.databaseTableName) 
-            WHERE sessionId = ?;
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw SQLiteStorageError.prepareFailed(String(cString: sqlite3_errmsg(db)))
-        }
-        defer { sqlite3_finalize(stmt) }
-        
-        sqlite3_bind_text(stmt, 1, (sessionId as NSString).utf8String, -1, SQLITE_TRANSIENT)
-        
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-        
-        return SleepEpisodeRecord(
-            sessionId: String(cString: sqlite3_column_text(stmt, 0)),
-            startTime: sqlite3_column_int64(stmt, 1),
-            endTime: sqlite3_column_int64(stmt, 2),
-            durationSeconds: Int(sqlite3_column_int(stmt, 3)),
-            efficiencyRatio: sqlite3_column_double(stmt, 4),
-            deepSleepSeconds: Int(sqlite3_column_int(stmt, 5)),
-            remSleepSeconds: Int(sqlite3_column_int(stmt, 6)),
-            lightSleepSeconds: Int(sqlite3_column_int(stmt, 7)),
-            awakeSeconds: Int(sqlite3_column_int(stmt, 8)),
-            lowestHeartRate: Int(sqlite3_column_int(stmt, 9)),
-            averageHeartRate: sqlite3_column_double(stmt, 10),
-            averageRmssd: sqlite3_column_double(stmt, 11),
-            temperatureDeviation: sqlite3_column_double(stmt, 12)
-        )
-    }
-    
-    /// Queries the most recent sleep episode record by endTime.
-    public func fetchLatestSleepEpisode() throws -> SleepEpisodeRecord? {
-        guard let db = db else { throw SQLiteStorageError.connectionFailed("Database closed") }
-        let sql = """
-            SELECT sessionId, startTime, endTime, durationSeconds, efficiencyRatio, 
-                   deepSleepSeconds, remSleepSeconds, lightSleepSeconds, awakeSeconds, 
-                   lowestHeartRate, averageHeartRate, averageRmssd, temperatureDeviation 
-            FROM \(SleepEpisodeRecord.databaseTableName) 
-            ORDER BY endTime DESC 
+            SELECT sessionId, startTime, endTime, durationSeconds, efficiencyRatio,
+                   deepSleepSeconds, remSleepSeconds, lightSleepSeconds, awakeSeconds,
+                   lowestHeartRate, averageHeartRate, averageRmssd, temperatureDeviation,
+                   sleepStagesEncoded
+            FROM \(SleepEpisodeRecord.databaseTableName)
+            WHERE endTime >= ? AND endTime < ?
+            ORDER BY durationSeconds DESC, endTime DESC
             LIMIT 1;
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw SQLiteStorageError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchSleepEpisode(forDate:) prepare failed: \(msg)")
+            throw DatabaseError.prepareFailed(msg)
         }
         defer { sqlite3_finalize(stmt) }
-        
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-        
-        return SleepEpisodeRecord(
-            sessionId: String(cString: sqlite3_column_text(stmt, 0)),
-            startTime: sqlite3_column_int64(stmt, 1),
-            endTime: sqlite3_column_int64(stmt, 2),
-            durationSeconds: Int(sqlite3_column_int(stmt, 3)),
-            efficiencyRatio: sqlite3_column_double(stmt, 4),
-            deepSleepSeconds: Int(sqlite3_column_int(stmt, 5)),
-            remSleepSeconds: Int(sqlite3_column_int(stmt, 6)),
-            lightSleepSeconds: Int(sqlite3_column_int(stmt, 7)),
-            awakeSeconds: Int(sqlite3_column_int(stmt, 8)),
-            lowestHeartRate: Int(sqlite3_column_int(stmt, 9)),
-            averageHeartRate: sqlite3_column_double(stmt, 10),
-            averageRmssd: sqlite3_column_double(stmt, 11),
-            temperatureDeviation: sqlite3_column_double(stmt, 12)
-        )
+
+        sqlite3_bind_int64(stmt, 1, dayStartMs)
+        sqlite3_bind_int64(stmt, 2, nextDayStartMs)
+
+        let rc = sqlite3_step(stmt)
+        if rc == SQLITE_DONE { return nil }
+        guard rc == SQLITE_ROW else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchSleepEpisode(forDate:) step failed (rc=\(rc)): \(msg)")
+            throw DatabaseError.queryFailed(msg)
+        }
+        return Self.decodeSleepEpisode(from: stmt)
     }
-    
-    /// Queries the latest raw ingestion packets.
-    public func fetchRawPackets(limit: Int = 100) throws -> [RawIngestionRecord] {
-        guard let db = db else { throw SQLiteStorageError.connectionFailed("Database closed") }
+
+    /// Queries the latest computed daily evaluation records.
+    public func fetchLatestDailyEvaluations(limit: Int = 30) throws -> [DailyEvaluationRecord] {
+        guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
         let sql = """
-            SELECT id, receivedTimestamp, packetType, sequenceId, framePayload 
-            FROM \(RawIngestionRecord.databaseTableName) 
-            ORDER BY id DESC 
+            SELECT evaluationDate, readinessScore, sleepScore, rhrBaseline, hrvBaseline,
+                   temperatureBaseline, aiSynthesisMarkdown, aiModelTag, generatedAt
+            FROM \(DailyEvaluationRecord.databaseTableName)
+            ORDER BY evaluationDate DESC
             LIMIT ?;
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw SQLiteStorageError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchLatestDailyEvaluations prepare failed: \(msg)")
+            throw DatabaseError.prepareFailed(msg)
         }
         defer { sqlite3_finalize(stmt) }
-        
+
         sqlite3_bind_int(stmt, 1, Int32(limit))
-        
+
+        var results: [DailyEvaluationRecord] = []
+        var rc = sqlite3_step(stmt)
+        while rc == SQLITE_ROW {
+            results.append(Self.decodeDailyEvaluation(from: stmt))
+            rc = sqlite3_step(stmt)
+        }
+        guard rc == SQLITE_DONE else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchLatestDailyEvaluations step failed (rc=\(rc)): \(msg)")
+            throw DatabaseError.queryFailed(msg)
+        }
+        return results
+    }
+
+    /// Queries a daily evaluation record for a specific calendar date ('YYYY-MM-DD').
+    public func fetchDailyEvaluation(for date: String) throws -> DailyEvaluationRecord? {
+        guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
+        let sql = """
+            SELECT evaluationDate, readinessScore, sleepScore, rhrBaseline, hrvBaseline,
+                   temperatureBaseline, aiSynthesisMarkdown, aiModelTag, generatedAt
+            FROM \(DailyEvaluationRecord.databaseTableName)
+            WHERE evaluationDate = ?;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchDailyEvaluation prepare failed: \(msg)")
+            throw DatabaseError.prepareFailed(msg)
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_text(stmt, 1, (date as NSString).utf8String, -1, SQLITE_TRANSIENT)
+
+        let rc = sqlite3_step(stmt)
+        if rc == SQLITE_DONE { return nil }
+        guard rc == SQLITE_ROW else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchDailyEvaluation step failed (rc=\(rc)): \(msg)")
+            throw DatabaseError.queryFailed(msg)
+        }
+        return Self.decodeDailyEvaluation(from: stmt)
+    }
+
+    /// Queries the most recent daily evaluation record strictly before a given date (or latest overall if date is nil).
+    public func fetchLatestDailyEvaluation(before date: String? = nil) throws -> DailyEvaluationRecord? {
+        guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
+        let sql: String
+        if date != nil {
+            sql = """
+                SELECT evaluationDate, readinessScore, sleepScore, rhrBaseline, hrvBaseline,
+                       temperatureBaseline, aiSynthesisMarkdown, aiModelTag, generatedAt
+                FROM \(DailyEvaluationRecord.databaseTableName)
+                WHERE evaluationDate < ?
+                ORDER BY evaluationDate DESC
+                LIMIT 1;
+            """
+        } else {
+            sql = """
+                SELECT evaluationDate, readinessScore, sleepScore, rhrBaseline, hrvBaseline,
+                       temperatureBaseline, aiSynthesisMarkdown, aiModelTag, generatedAt
+                FROM \(DailyEvaluationRecord.databaseTableName)
+                ORDER BY evaluationDate DESC
+                LIMIT 1;
+            """
+        }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchLatestDailyEvaluation prepare failed: \(msg)")
+            throw DatabaseError.prepareFailed(msg)
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        if let date = date {
+            sqlite3_bind_text(stmt, 1, (date as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        }
+
+        let rc = sqlite3_step(stmt)
+        if rc == SQLITE_DONE { return nil }
+        guard rc == SQLITE_ROW else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchLatestDailyEvaluation step failed (rc=\(rc)): \(msg)")
+            throw DatabaseError.queryFailed(msg)
+        }
+        return Self.decodeDailyEvaluation(from: stmt)
+    }
+
+    /// Queries a single sleep episode record by session ID.
+    public func fetchSleepEpisode(sessionId: String) throws -> SleepEpisodeRecord? {
+        guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
+        let sql = """
+            SELECT sessionId, startTime, endTime, durationSeconds, efficiencyRatio,
+                   deepSleepSeconds, remSleepSeconds, lightSleepSeconds, awakeSeconds,
+                   lowestHeartRate, averageHeartRate, averageRmssd, temperatureDeviation,
+                   sleepStagesEncoded
+            FROM \(SleepEpisodeRecord.databaseTableName)
+            WHERE sessionId = ?;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchSleepEpisode(sessionId:) prepare failed: \(msg)")
+            throw DatabaseError.prepareFailed(msg)
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_text(stmt, 1, (sessionId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+
+        let rc = sqlite3_step(stmt)
+        if rc == SQLITE_DONE { return nil }
+        guard rc == SQLITE_ROW else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchSleepEpisode(sessionId:) step failed (rc=\(rc)): \(msg)")
+            throw DatabaseError.queryFailed(msg)
+        }
+        return Self.decodeSleepEpisode(from: stmt)
+    }
+
+    /// Queries the most recent sleep episode record by endTime.
+    public func fetchLatestSleepEpisode() throws -> SleepEpisodeRecord? {
+        guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
+        let sql = """
+            SELECT sessionId, startTime, endTime, durationSeconds, efficiencyRatio,
+                   deepSleepSeconds, remSleepSeconds, lightSleepSeconds, awakeSeconds,
+                   lowestHeartRate, averageHeartRate, averageRmssd, temperatureDeviation,
+                   sleepStagesEncoded
+            FROM \(SleepEpisodeRecord.databaseTableName)
+            ORDER BY endTime DESC
+            LIMIT 1;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchLatestSleepEpisode prepare failed: \(msg)")
+            throw DatabaseError.prepareFailed(msg)
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        let rc = sqlite3_step(stmt)
+        if rc == SQLITE_DONE { return nil }
+        guard rc == SQLITE_ROW else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchLatestSleepEpisode step failed (rc=\(rc)): \(msg)")
+            throw DatabaseError.queryFailed(msg)
+        }
+        return Self.decodeSleepEpisode(from: stmt)
+    }
+
+    // MARK: - Raw Event Tag Inspector Queries
+
+    /// Aggregates `raw_ingestion_log` by `packetType`, identifying recognized vs unrecognized `.raw` tags
+    /// along with packet counts, latest received timestamps, and first-32-byte hex payload previews.
+    public func fetchRawTagSummaries() throws -> [RawTagSummary] {
+        guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
+        let sql = """
+            SELECT agg.packetType, agg.cnt, agg.latestTs, latest.framePayload
+            FROM (
+                SELECT packetType, COUNT(*) AS cnt, MAX(receivedTimestamp) AS latestTs, MAX(id) AS maxId
+                FROM \(RawIngestionRecord.databaseTableName)
+                GROUP BY packetType
+            ) AS agg
+            JOIN \(RawIngestionRecord.databaseTableName) AS latest ON latest.id = agg.maxId
+            ORDER BY agg.cnt DESC, agg.packetType ASC;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchRawTagSummaries prepare failed: \(msg)")
+            throw DatabaseError.prepareFailed(msg)
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        var results: [RawTagSummary] = []
+        var rc = sqlite3_step(stmt)
+        while rc == SQLITE_ROW {
+            let tag = UInt8(clamping: Int(sqlite3_column_int(stmt, 0)))
+            let count = Int(sqlite3_column_int(stmt, 1))
+            let latestTs = sqlite3_column_int64(stmt, 2)
+
+            var payload = Data()
+            if let blobBytes = sqlite3_column_blob(stmt, 3) {
+                let byteCount = sqlite3_column_bytes(stmt, 3)
+                payload = Data(bytes: blobBytes, count: Int(byteCount))
+            }
+
+            let meta = RawTagSummary.tagMetadata(for: tag)
+            results.append(RawTagSummary(
+                tag: tag,
+                tagName: meta.name,
+                count: count,
+                isRecognized: meta.isRecognized,
+                latestHexPreview: RawIngestionRecord.formatHexPreview(payload, maxBytes: 32),
+                latestReceivedMs: latestTs
+            ))
+            rc = sqlite3_step(stmt)
+        }
+        guard rc == SQLITE_DONE else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchRawTagSummaries step failed (rc=\(rc)): \(msg)")
+            throw DatabaseError.queryFailed(msg)
+        }
+        return results
+    }
+
+    /// Returns the newest `raw_ingestion_log` entries with hex payload previews (for the Settings Raw Event Inspector).
+    public func fetchRecentRawEvents(limit: Int = 50) throws -> [RawIngestionRecord] {
+        return try fetchRawPackets(limit: limit)
+    }
+
+    /// Queries the latest raw ingestion packets.
+    public func fetchRawPackets(limit: Int = 100) throws -> [RawIngestionRecord] {
+        guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
+        let sql = """
+            SELECT id, receivedTimestamp, packetType, sequenceId, framePayload
+            FROM \(RawIngestionRecord.databaseTableName)
+            ORDER BY id DESC
+            LIMIT ?;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchRawPackets prepare failed: \(msg)")
+            throw DatabaseError.prepareFailed(msg)
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_int(stmt, 1, Int32(limit))
+
         var results: [RawIngestionRecord] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        var rc = sqlite3_step(stmt)
+        while rc == SQLITE_ROW {
             let id = sqlite3_column_int64(stmt, 0)
             let ts = sqlite3_column_int64(stmt, 1)
-            let type = Int(sqlite3_column_int(stmt, 2))
+            let type = UInt8(clamping: Int(sqlite3_column_int(stmt, 2)))
             let seq = Int(sqlite3_column_int(stmt, 3))
-            
+
             var payload = Data()
             if let blobBytes = sqlite3_column_blob(stmt, 4) {
                 let byteCount = sqlite3_column_bytes(stmt, 4)
                 payload = Data(bytes: blobBytes, count: Int(byteCount))
             }
-            
+
             results.append(RawIngestionRecord(
                 id: id,
-                receivedTimestamp: ts,
+                receivedTimestampMs: ts,
                 packetType: type,
                 sequenceId: seq,
+                hexPayload: RawIngestionRecord.formatHexPreview(payload, maxBytes: 32),
                 framePayload: payload
             ))
+            rc = sqlite3_step(stmt)
+        }
+        guard rc == SQLITE_DONE else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchRawPackets step failed (rc=\(rc)): \(msg)")
+            throw DatabaseError.queryFailed(msg)
         }
         return results
     }
-    
+
     // MARK: - Database Diagnostics & Sovereignty Statistics
-    
+
     public struct DatabaseStats: Sendable {
         public let biometricCount: Int
         public let sleepCount: Int
         public let evalCount: Int
         public let sizeKB: Int
-        
+
         public init(biometricCount: Int, sleepCount: Int, evalCount: Int, sizeKB: Int) {
             self.biometricCount = biometricCount
             self.sleepCount = sleepCount
@@ -757,37 +1080,143 @@ public actor DatabaseService {
             self.sizeKB = sizeKB
         }
     }
-    
+
     public func fetchDatabaseStats() throws -> DatabaseStats {
-        let biometrics = try countRows(table: "biometric_samples")
-        let sleeps = try countRows(table: "sleep_episodes")
-        let evals = try countRows(table: "daily_evaluations")
-        
+        let biometrics = try countRows(table: BiometricSampleRecord.databaseTableName)
+        let sleeps = try countRows(table: SleepEpisodeRecord.databaseTableName)
+        let evals = try countRows(table: DailyEvaluationRecord.databaseTableName)
+
         var sizeKB = 0
-        if databasePath != ":memory:",
-           let attrs = try? FileManager.default.attributesOfItem(atPath: databasePath),
-           let size = attrs[.size] as? Int64 {
-            sizeKB = Int(size / 1024)
+        if databasePath != ":memory:" {
+            let paths = [databasePath, "\(databasePath)-wal", "\(databasePath)-shm"]
+            var totalBytes: Int64 = 0
+            for path in paths {
+                if let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+                   let size = attrs[.size] as? Int64 {
+                    totalBytes += size
+                }
+            }
+            sizeKB = Int(totalBytes / 1024)
         }
         return DatabaseStats(biometricCount: biometrics, sleepCount: sleeps, evalCount: evals, sizeKB: sizeKB)
     }
-    
+
     public func fetchAllDailyEvaluations() throws -> [DailyEvaluationRecord] {
         return try fetchLatestDailyEvaluations(limit: 1000)
     }
-    
+
     private func countRows(table: String) throws -> Int {
-        guard let db = db else { throw SQLiteStorageError.connectionFailed("Database closed") }
+        guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
         let sql = "SELECT COUNT(*) FROM \(table);"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            return 0
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "countRows(\(table)) prepare failed: \(msg)")
+            throw DatabaseError.prepareFailed(msg)
         }
         defer { sqlite3_finalize(stmt) }
-        if sqlite3_step(stmt) == SQLITE_ROW {
-            return Int(sqlite3_column_int(stmt, 0))
+
+        let rc = sqlite3_step(stmt)
+        guard rc == SQLITE_ROW else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "countRows(\(table)) step failed (rc=\(rc)): \(msg)")
+            throw DatabaseError.queryFailed(msg)
         }
-        return 0
+        return Int(sqlite3_column_int(stmt, 0))
+    }
+
+    // MARK: - Decoding & Encoding Helpers
+
+    private static func decodeSleepEpisode(from stmt: OpaquePointer?) -> SleepEpisodeRecord {
+        let sessionId = sqlite3_column_text(stmt, 0).map { String(cString: $0) } ?? ""
+        let startTime = sqlite3_column_int64(stmt, 1)
+        let endTime = sqlite3_column_int64(stmt, 2)
+        let duration = Int(sqlite3_column_int(stmt, 3))
+        let efficiency = sqlite3_column_double(stmt, 4)
+        let deep = Int(sqlite3_column_int(stmt, 5))
+        let rem = Int(sqlite3_column_int(stmt, 6))
+        let light = Int(sqlite3_column_int(stmt, 7))
+        let awake = Int(sqlite3_column_int(stmt, 8))
+        let lowestHr = Int(sqlite3_column_int(stmt, 9))
+        let avgHr = sqlite3_column_double(stmt, 10)
+        let avgRmssd = sqlite3_column_double(stmt, 11)
+        let tempDev = sqlite3_column_double(stmt, 12)
+        let stagesEncoded: String? = sqlite3_column_text(stmt, 13).map { String(cString: $0) }
+
+        return SleepEpisodeRecord(
+            sessionId: sessionId,
+            startTime: startTime,
+            endTime: endTime,
+            durationSeconds: duration,
+            efficiencyRatio: efficiency,
+            deepSleepSeconds: deep,
+            remSleepSeconds: rem,
+            lightSleepSeconds: light,
+            awakeSeconds: awake,
+            lowestHeartRate: lowestHr,
+            averageHeartRate: avgHr,
+            averageRmssd: avgRmssd,
+            temperatureDeviation: tempDev,
+            sleepStages: decodeSleepStages(stagesEncoded)
+        )
+    }
+
+    private static func decodeDailyEvaluation(from stmt: OpaquePointer?) -> DailyEvaluationRecord {
+        let evalDate = sqlite3_column_text(stmt, 0).map { String(cString: $0) } ?? ""
+        let readiness = Int(sqlite3_column_int(stmt, 1))
+        let sleep = Int(sqlite3_column_int(stmt, 2))
+        let rhr = sqlite3_column_double(stmt, 3)
+        let hrv = sqlite3_column_double(stmt, 4)
+        let tempBaseline: Double? = (sqlite3_column_type(stmt, 5) == SQLITE_NULL) ? nil : sqlite3_column_double(stmt, 5)
+        let markdown: String? = sqlite3_column_text(stmt, 6).map { String(cString: $0) }
+        let modelTag: String? = sqlite3_column_text(stmt, 7).map { String(cString: $0) }
+        let generatedAt = sqlite3_column_int64(stmt, 8)
+
+        return DailyEvaluationRecord(
+            evaluationDate: evalDate,
+            readinessScore: readiness,
+            sleepScore: sleep,
+            rhrBaseline: rhr,
+            hrvBaseline: hrv,
+            temperatureBaseline: tempBaseline,
+            aiSynthesisMarkdown: markdown,
+            aiModelTag: modelTag,
+            generatedAt: generatedAt
+        )
+    }
+
+    private static func encodeSleepStages(_ stages: [SleepStage]?) -> String? {
+        guard let stages = stages else { return nil }
+        return stages.map { String($0.rawValue) }.joined(separator: ",")
+    }
+
+    private static func decodeSleepStages(_ encoded: String?) -> [SleepStage]? {
+        guard let encoded = encoded else { return nil }
+        let trimmed = encoded.trimmingCharacters(in: CharacterSet(charactersIn: "[] \t\n\r"))
+        if trimmed.isEmpty { return [] }
+        return trimmed.split(separator: ",").map { token in
+            let cleaned = token.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let raw = UInt8(cleaned), let stage = SleepStage(rawValue: raw) {
+                return stage
+            }
+            return .unknown
+        }
+    }
+
+    private static func dayBoundsMs(for evaluationDate: String, timeZone: TimeZone) -> (startMs: Int64, nextDayStartMs: Int64)? {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+        guard let dayStart = formatter.date(from: evaluationDate) else { return nil }
+
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        guard let nextDayStart = calendar.date(byAdding: .day, value: 1, to: dayStart) else { return nil }
+
+        let startMs = Int64(dayStart.timeIntervalSince1970 * 1000.0)
+        let nextDayStartMs = Int64(nextDayStart.timeIntervalSince1970 * 1000.0)
+        return (startMs, nextDayStartMs)
     }
 }
-

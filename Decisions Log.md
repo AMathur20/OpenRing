@@ -9,7 +9,7 @@ This document records all key architectural, technical, product, and regulatory 
 | ID | Title | Status | Date | Area |
 | :--- | :--- | :--- | :--- | :--- |
 | **DEC-001** | Native iOS Platform (Swift 6 & SwiftUI) | **Accepted** | 2026-09-16 | Platform & Architecture |
-| **DEC-002** | Local Persistence via SQLite (GRDB.swift in WAL Mode) | **Accepted** | 2026-09-16 | Storage & Data Architecture |
+| **DEC-002** | Local Persistence via SQLite (GRDB.swift in WAL Mode) | **Superseded by DEC-015** | 2026-09-16 | Storage & Data Architecture |
 | **DEC-003** | Isolated Swift Actor Concurrency Model | **Accepted** | 2026-09-16 | Concurrency & Safety |
 | **DEC-004** | On-Device 4-Bit Llama-3.2-3B-Instruct for Recovery Coaching | **Accepted** | 2026-09-16 | Edge AI & Inference |
 | **DEC-005** | Strict Functional Wellness Framing (Rejection of Clinical Models) | **Accepted** | 2026-09-16 | Regulatory & Compliance |
@@ -26,6 +26,7 @@ This document records all key architectural, technical, product, and regulatory 
 | **DEC-016** | Deterministic Sleep Score Math & Morning Wake-Up Attribution | **Accepted** | 2026-09-17 | Biometric DSP & Scoring |
 | **DEC-017** | Dual-Backend Edge AI Engine & Foreground Jetsam Defense | **Accepted** | 2026-09-18 | Edge AI & Testing |
 | **DEC-018** | Native SwiftUI Modular Architecture, 4-Tab Navigation & Semantic Theming | **Accepted** | 2026-09-18 | UI & App Architecture |
+| **DEC-019** | Testable-First Milestone (`v0.1-testable`), Keychain Auth Persistence & Diagnostic Observability | **Accepted** | 2026-12-15 | Scoping, Security & Observability |
 
 ---
 
@@ -42,7 +43,7 @@ This document records all key architectural, technical, product, and regulatory 
 ---
 
 ### DEC-002: Local Persistence via SQLite (GRDB.swift in WAL Mode)
-* **Status:** Accepted
+* **Status:** **Superseded by DEC-015**
 * **Date:** 2026-09-16
 * **Context:** OpenRing ingests high-frequency telemetry frames, continuous 5-minute biometric intervals, nocturnal temperature series, and daily computed aggregates. We need fast concurrent reads while ingesting in the background, with zero cloud dependency.
 * **Decision:** Use SQLite 3.39+ managed through GRDB.swift running in Write-Ahead Logging (WAL) mode.
@@ -75,10 +76,11 @@ This document records all key architectural, technical, product, and regulatory 
 * **Context:** OpenRing synthesizes dense biometric summaries (RHR, rMSSD, sleep stages, thermal deviations) into natural language daily coaching. The model must run completely offline without server calls.
 * **Decision:** Standardize on 4-bit quantized `Llama-3.2-3B-Instruct` as the primary LLM, with `Gemma-2-2B-Instruct` as a fallback.
 * **Rationale:**
-  * Quantized disk size is $\approx 1.45\text{ GB}$ and active RAM is $\approx 1.85\text{ GB}$, fitting well within the $4.0–4.5\text{ GB}$ foreground memory headroom of the iPhone 16 (8 GB RAM).
+  * Quantized disk size for `Llama-3.2-3B-Instruct-Q4_K_M.gguf` is $\approx 2.02\text{ GB}$ (per [`scripts/download_model.sh`](scripts/download_model.sh), updated from an earlier `~1.45 GB` estimate) and peak active foreground RAM is $\approx 1.85–2.2\text{ GB}$, fitting within the $2.50–2.80\text{ GB}$ ceiling of 6 GB base iPhones and well within the $4.00–4.50\text{ GB}$ headroom of 8 GB devices (iPhone 15 Pro / iPhone 16).
   * Achieves 25–32 tokens/sec on Apple Silicon (A18 / A17 Pro).
   * Outperforms smaller models (e.g., SmolLM2-1.7B) at synthesizing multi-variable physiological trends into structured 3-paragraph markdown output (<140 words).
-* **Consequences:** Requires downloading or bundling $\approx 1.45\text{ GB}$ of quantized model weights. Must be strictly locked to foreground execution.
+* **Consequences:** Requires downloading or bundling $\approx 2.02\text{ GB}$ of quantized model weights. Must be strictly locked to foreground execution.
+* **Implementation Status (`v0.1-testable`):** Target model architecture is accepted, but real `llama.cpp` + Metal execution and `.gguf` bundling are **deferred to Phase 6B** (see [DEC-012](#dec-012-edge-llm-runtime-llamacpp-with-bundled-gguf-model) and [DEC-019](#dec-019-testable-first-milestone-v01-testable-keychain-auth-persistence--diagnostic-observability)). In `v0.1-testable`, `LlamaCppBackend` is a scaffold stub (`isSimulated = true`), while `MockInferenceBackend` ([DEC-017](#dec-017-dual-backend-edge-ai-engine--foreground-jetsam-defense)) is active and explicitly labeled as simulated in the UI.
 
 ---
 
@@ -102,6 +104,7 @@ This document records all key architectural, technical, product, and regulatory 
 * **Decision:** Strip all incoming and outgoing network entitlements from the app bundle. The sandbox contains zero network socket capabilities.
 * **Rationale:** Guarantees by design that biological telemetry cannot leave the physical iPhone, eliminating cloud breach risks and building total trust.
 * **Consequences:** No cloud backups, no remote diagnostics/crash reporting, no remote analytics. All updates and asset loading must occur locally or via official App Store binaries.
+* **Implementation Status (`v0.1-testable`):** Static source audit confirms zero network APIs, sockets, or third-party telemetry imports (`URLSession`, `Network`, analytics SDKs) across all `Sources/` modules. Runtime network sandbox verification, entitlements hardening, and App Store binary inspection are **deferred to Phase 8**; `SettingsView` honestly reflects this posture (`zeroNetworkVerified = false`, `"Offline-First Architecture (No Network APIs in Code; Sandbox Audit Pending Phase 8)"`).
 
 ---
 
@@ -140,6 +143,7 @@ This document records all key architectural, technical, product, and regulatory 
   6. **Key Provisioning:** For a factory-reset ring, OpenRing generates a random 16-byte key and writes it using Opcode `0x24` (`Packet(0x24, key)`). For pre-paired rings, OpenRing accepts an imported 16-byte hex key.
 * **Rationale:** Validated live on physical Ring 3 and Ring 5 hardware. AES-128-ECB PKCS#7 is natively supported via Apple's `CryptoKit` and `CommonCrypto`.
 * **Consequences:** Avoids guesswork; establishes guaranteed compatibility with Oura Gen 3 firmware.
+* **Implementation Status (`v0.1-testable`):** Implemented in `BLEEngine` and `OuraAuthCrypto` (AES-128-ECB PKCS#7 via `CommonCrypto`, `0x2F/0x2B/0x2C/0x2D/0x2E` handshake, `0x24` factory key provisioning, `0x12` timezone-aware clock sync, `0x10` paginated history draining, `0x0C`/`0x08` + GATT `0x180F`/`0x180A` telemetry) with Keychain persistence via `KeychainAuthKeyStore` ([DEC-019](#dec-019-testable-first-milestone-v01-testable-keychain-auth-persistence--diagnostic-observability)). Verified against `OuraRingMock` and ready for physical Oura Gen 3 triage (T5).
 
 ---
 
@@ -155,6 +159,7 @@ This document records all key architectural, technical, product, and regulatory 
   * **Lossless Storage Rule:** Every event body is persisted raw into SQLite (`raw_ingestion_log`) before typed decoding so that un-decoded/future tags are never lost.
 * **Rationale:** Exact mapping directly from firmware decompilation eliminates protocol uncertainty.
 * **Consequences:** Direct translation to Swift data structs with lossless fallback.
+* **Implementation Status (`v0.1-testable`):** `[Tag (1B), Length (1B), Payload]` reassembly (`PacketReassemblyEngine`) and structured decoders (`RingEvent`) are implemented for `0x41`, `0x42`, `0x46`/`0x69`/`0x75`, `0x5D`, `0x4B`/`0x4E`/`0x5A`, `0x80`, and `0x47`/`0x6B`/`0x72`. All frames persist losslessly to `raw_ingestion_log` before typed decoding. Known tags currently captured as `.raw` (`0x44`, `0x60`, `0x6F`, `0x70`, `0x49`, `0x4C`, `0x4F`, `0x58`) and any unrecognized firmware tags are surfaced in the in-app **Raw Event Tag Inspector** (`RawTagSummary`) for **Phase 8** decoder expansion following T5 physical ring captures.
 
 ---
 
@@ -167,6 +172,7 @@ This document records all key architectural, technical, product, and regulatory 
   2. Implement an open deterministic heuristic fallback (combining nocturnal 5-minute rMSSD dips, motionlessness from tag `0x47`, and temperature drops) for intervals where firmware hypnogram tags are incomplete.
 * **Rationale:** Bypasses the need for proprietary encrypted `SleepNet` PyTorch model weights while delivering authentic Oura hardware sleep classifications directly from the ring.
 * **Consequences:** Eliminates external model dependencies for sleep staging; yields instantaneous, zero-overhead hypnogram rendering.
+* **Implementation Status (`v0.1-testable`):** 4-stage-per-byte decoding (`0x4B`/`0x4E`/`0x5A`), epoch-indexed `SleepSessionAccumulator` consolidation, SQLite persistence (`sleep_episodes.sleepStagesEncoded`), and direct hypnogram rendering in `SleepArchitectureView` are complete, with `SignalProcessor.classifySleepStageHeuristic` fallback when hardware stages are unavailable. Summary tags (`0x49`/`0x4C`/`0x4F`/`0x58`) remain `.raw` triage targets pending T5 physical captures.
 
 ---
 
@@ -176,13 +182,14 @@ This document records all key architectural, technical, product, and regulatory 
 * **Context:** We need to execute `Llama-3.2-3B-Instruct` (INT4) offline on iOS to generate 3-paragraph recovery coaching summaries without cloud dependence.
 * **Decision:**
   1. Standardize on **`llama.cpp`** with Metal GPU acceleration via Swift Package Manager integration, replacing Apple CoreML.
-  2. **Bundle the 4-bit quantized model (`Llama-3.2-3B-Instruct-Q4_K_M.gguf`, ~1.45 GB) directly in the application bundle for v1.0.** This guarantees immediate, 100% offline out-of-the-box readiness without network downloads.
+  2. **Bundle the 4-bit quantized model (`Llama-3.2-3B-Instruct-Q4_K_M.gguf`, ~2.02 GB per [`scripts/download_model.sh`](scripts/download_model.sh)) directly in the application bundle for v1.0.** This guarantees immediate, 100% offline out-of-the-box readiness without network downloads.
   3. **Future Extension (v2.0):** Add support for user model swapping (allowing users to import alternative GGUF models such as Gemma-2-2B or newer edge models via the iOS Files app).
 * **Rationale:**
   * `llama.cpp` provides direct support for standard GGUF binaries, eliminating complex `coremltools` conversion steps.
   * Metal GPU backend delivers fast inference (25–35 tokens/sec on iPhone 16 A18).
   * Bundling in v1.0 preserves the zero-network air-gapped security model.
-* **Consequences:** App bundle size will be ~1.5 GB. Inference occurs strictly in the foreground. User-facing model management is deferred to v2.0.
+* **Consequences:** Full v1.0 app bundle size will be ~2.05 GB (model weights ~2.02 GB, updated from an earlier ~1.45–1.5 GB estimate). Inference occurs strictly in the foreground. User-facing model management is deferred to v2.0.
+* **Implementation Status (`v0.1-testable`):** **Deferred to Phase 6B.** To keep `OpenRing.xcodeproj` immediately buildable and deployable for physical hardware validation without requiring a ~2.02 GB download ([DEC-019](#dec-019-testable-first-milestone-v01-testable-keychain-auth-persistence--diagnostic-observability)), the mandatory `.gguf` Copy Bundle Resources entry was removed for `v0.1-testable`, `LlamaCppBackend` remains a Phase 6A scaffold stub (`isSimulated = true`), and `OpenRingApp` wires `MockInferenceBackend` ([DEC-017](#dec-017-dual-backend-edge-ai-engine--foreground-jetsam-defense)) with explicit simulated-AI banners.
 
 ---
 
@@ -225,6 +232,7 @@ This document records all key architectural, technical, product, and regulatory 
   * **Zero Overhead / Extreme Performance:** Direct C API prepared statements achieve query latencies under $2\text{ ms}$ for 30 days of data ($8,640$ 5-minute samples), significantly outperforming ORM layers.
   * **Swift 6 Strict Concurrency:** Wrapping SQLite connection pointers in a Swift 6 `actor` serializes database writes safely while WAL mode permits concurrent background reader tasks.
 * **Consequences:** Eliminates external SPM dependency on GRDB. Storage models are clean, pure Swift 6 `Sendable` structs. Requires explicit SQL string management for migrations and queries.
+* **Implementation Status (`v0.1-testable`):** Fully implemented in `DatabaseService` with two transactional migrations: `v1_initial_schema` and **`v2_testable_columns`** (adding `temperatureBaseline REAL` on `daily_evaluations` and `sleepStagesEncoded TEXT` on `sleep_episodes`, guarded by `PRAGMA table_info` for safe v1-to-v2 disk upgrades). Includes savepoint-safe transactional batching (`beginTransaction`/`commitTransaction`/`rollbackTransaction`/`performTransaction`, atomic `saveSyncBatch`, `saveRawPackets`, `saveSleepEpisodes`), date-matched sleep lookup (`fetchSleepEpisode(forDate:)` preferring primary nocturnal episodes over daytime naps), and Raw Event Tag Inspector queries (`fetchRawTagSummaries()`, `fetchRecentRawEvents(limit:)`). Verified 30-day range query (8,640 samples) at ~0.72 ms (`< 10 ms` target). Encryption at rest hardening is deferred to Phase 8.
 
 ---
 
@@ -250,16 +258,17 @@ This document records all key architectural, technical, product, and regulatory 
 * **Status:** Accepted
 * **Date:** 2026-09-18
 * **Context:** Running `Llama-3.2-3B-Instruct` on iOS requires balancing two critical engineering constraints:
-  1. **iOS Background Memory Ceiling (Jetsam):** Background BLE syncing operates under strict 30–60 MB memory limits. Allocating ~1.5–1.85 GB RAM for a model during background sync triggers an immediate `SIGKILL` by the iOS kernel.
-  2. **Hermetic, Sub-Second CI Testing:** The test harness must run instantaneously in resource-constrained CI or offline developer environments without requiring a 1.45 GB GGUF weight download or high-end GPU hardware.
+  1. **iOS Background Memory Ceiling (Jetsam):** Background BLE syncing operates under strict 30–60 MB memory limits. Allocating ~1.85–2.2 GB RAM for a model during background sync triggers an immediate `SIGKILL` by the iOS kernel.
+  2. **Hermetic, Sub-Second CI Testing:** The test harness must run instantaneously in resource-constrained CI or offline developer environments without requiring a ~2.02 GB GGUF weight download or high-end GPU hardware.
 * **Decision:** Implement a dual-backend edge AI architecture in `OpenRingAI`:
-  1. **`InferenceBackend` Protocol:** Abstract backend interface (`isLoaded`, `modelTag`, `loadModel(at:)`, `unloadModel()`, `generate(prompt:maxTokens:) -> AsyncStream<String>`).
-  2. **`MockInferenceBackend` (Swift 6 Actor):** Hermetic backend simulating deterministic token streams formatted strictly as 3 paragraphs (<140 words) adhering to non-diagnostic sports science boundaries. Enables sub-second unit and integration testing without downloading model weights.
-  3. **`LlamaCppBackend` (Swift 6 Actor):** Metal GPU-accelerated edge inference backend wrapping `llama.cpp` for physical hardware execution with GGUF weight validation and memory safety checks.
-  4. **Foreground Jetsam Defense Gate:** `LLMInferenceService` strictly checks application lifecycle state (`isForeground`). If invoked when `isForeground == false`, it immediately throws `InferenceError.backgroundExecutionBlocked` before any memory allocation or model loading can occur.
-  5. **Automated SQLite WAL Persistence:** Generated recovery syntheses are streamed live via `AsyncStream<String>` and automatically committed to `DailyEvaluationRecord.aiSynthesisMarkdown` in `DatabaseService` upon completion.
+  1. **`InferenceBackend` Protocol:** Abstract backend interface (`isLoaded`, `modelTag`, `isSimulated`, `backendDisplayName`, `loadModel(at:)`, `unloadModel()`, `generate(prompt:maxTokens:) -> AsyncStream<String>`).
+  2. **`MockInferenceBackend` (Swift 6 Actor):** Hermetic backend (`modelTag = "simulated-mock-v0.1"`, `isSimulated = true`) simulating deterministic token streams formatted strictly as 3 paragraphs (<140 words) adhering to non-diagnostic sports science boundaries. Enables sub-second unit and integration testing without downloading model weights.
+  3. **`LlamaCppBackend` (Swift 6 Actor):** Target Metal GPU-accelerated edge inference backend wrapping `llama.cpp` for physical hardware execution with GGUF weight validation and memory safety checks (currently a Phase 6A scaffold stub with `isSimulated = true` pending Phase 6B).
+  4. **Foreground Jetsam Defense Gate:** `LLMInferenceService` strictly checks application lifecycle state (`isForeground`) on both `loadModel(at:)` and synthesis/streaming APIs. If invoked when `isForeground == false`, it immediately throws `InferenceError.backgroundExecutionBlocked` before any memory allocation or model loading can occur.
+  5. **Automated SQLite WAL Persistence:** Generated recovery syntheses are streamed live via `AsyncStream<String>` and automatically committed to `DailyEvaluationRecord.aiSynthesisMarkdown` in `DatabaseService` (with fresh `generatedAt` and preserved `temperatureBaseline`) before the stream finishes and `isBusy` clears.
 * **Rationale:** Completely eliminates background Jetsam termination risks, guarantees fast offline CI test execution, and maintains strict separation between runtime inference and local data persistence.
-* **Consequences:** Tests execute in <1s without network or large binaries. Physical deployment uses `scripts/download_model.sh` to acquire weights for on-device Metal acceleration.
+* **Consequences:** Tests execute in <1s without network or large binaries. Physical deployment will use [`scripts/download_model.sh`](scripts/download_model.sh) (~2.02 GB) once real `llama.cpp` + Metal integration lands in Phase 6B.
+* **Implementation Status (`v0.1-testable`):** `MockInferenceBackend`, `LLMInferenceService` foreground gating (wired to `@Environment(\.scenePhase)` and `UIApplication.didReceiveMemoryWarningNotification` -> `unloadModel()` in `OpenRingApp`), `backendStatus()`, generation-scoped `isBusy` throw recovery, and pre-`finish()` SQLite persistence are complete and tested. Real `LlamaCppBackend` Metal execution is **deferred to Phase 6B**.
 
 ---
 
@@ -286,4 +295,21 @@ This document records all key architectural, technical, product, and regulatory 
   4. **Direct Hardware Data Binding:** No synthetic demo toggle in the production UI; views bind directly to live `BLEEngine` streams and `DatabaseService` records with clean empty states when no ring has been paired yet.
 * **Rationale:** Modular separation ensures `@MainActor` UI components remain decoupled from low-level C libraries and actors, while enabling code reuse for future iOS Widgets or watchOS companions. Combining Sovereignty with Settings maintains a focused 4-tab user experience for v1.0.
 * **Consequences:** Clean architecture, rapid preview and test execution, zero external UI framework dependencies.
+* **Implementation Status (`v0.1-testable`):** All 4 tabs, ViewModels, and `MainTabView` single-consumer BLE/sync fan-out (`SyncCoordinator.syncCompletions` + `BLEEngine.states`/`telemetry`/`discoveredRings`) are implemented and verified (`Tests/OpenRingUITests/OpenRingUITests.swift`):
+  * **Settings (`SettingsView`):** Interactive Scan/Stop Scan (15s timeout), discovered ring picker with live RSSI + Connect, Sync History (`0x10`), Read Battery (`0x0C`) + Firmware (`0x08`), Disconnect, dual AES-128 key flows (16-byte hex import + `0x24` factory provisioning) backed by `KeychainAuthKeyStore`, **Local Diagnostic Logs & Raw Event Tag Inspector** sheet (subsystem filtering, clear/copy/share, `RawTagSummary` recognized vs `.raw` badges, recent raw hex payloads), CSV/JSON export, honest simulated-AI status, and honest offline posture badge (`"Offline-First Architecture (No Network APIs in Code; Sandbox Audit Pending Phase 8)"`).
+  * **Readiness / Sleep / Recovery:** Populated from date-matched `SleepEpisodeRecord` vitals + `RingTelemetry`, persisted 4-stage hardware sleep hypnogram (with hardware vs heuristic indicator), and an explicit `"Simulated AI (Mock Backend — On-Device llama.cpp Deferred)"` banner whenever `isSimulated == true`.
+
+---
+
+### DEC-019: Testable-First Milestone (`v0.1-testable`), Keychain Auth Persistence & Diagnostic Observability
+* **Status:** Accepted
+* **Date:** 2026-12-15
+* **Context:** A comprehensive pre-hardware engineering audit revealed several blockers preventing reliable physical iPhone + Oura Ring Gen 3 testing: `OpenRing.xcodeproj` referenced a missing ~2.02 GB `.gguf` resource and compiled under Swift 5.0; `GATTConstants` failed Swift 6 strict concurrency checks; `BLEEngine` was never started at launch and had no interactive discovery/provisioning UI; AES-128 keys were ephemeral in memory; ring decisecond timestamps were unanchored (producing 1970/1975 dates); 4-stage sleep packets dropped 3 of 4 stages; `DailyEvaluationEngine` used a hardcoded `33.0°C` baseline and copied yesterday's AI summary; and the UI displayed misleading `"Llama-3.2-3B INT4"` / verified-sandbox badges while running `MockInferenceBackend`.
+* **Decision:**
+  1. **Testable-First Milestone Scoping (`v0.1-testable`):** Complete end-to-end build, BLE handshake/sync, SQLite WAL persistence, and UI observability fixes (Tracks T1–T4) to unlock live hardware triage (T5) first. Explicitly defer real `llama.cpp` + Metal GPU runtime integration and `.gguf` bundling to **Phase 6B**, and defer production hardening (CoreBluetooth background state restoration validation, pointer-safe flash ACK, SQLite encryption at rest, runtime network sandbox audit, and remaining binary decoders discovered during T5) to **Phase 8**.
+  2. **Dual Auth Key Workflow & Keychain Persistence (`KeychainAuthKeyStore`):** Persist the active 16-byte AES-128 key in Apple Keychain (`SecItem*`, `kSecClassGenericPassword`, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, service `"org.openring.auth"`, account `"ring_aes128_key"`). Support both **pre-paired 16-byte hex key import** and **factory-reset Packet `0x24` provisioning** so authentication survives force-quit and relaunch.
+  3. **Offline Diagnostic Observability (`DiagnosticLogger` & Raw Event Tag Inspector):** Add an offline, bounded ring-buffered Swift 6 actor logger (`DiagnosticLogger`, capacity 500 across `BLEEngine`, `SyncCoordinator`, `DatabaseService`, `LLMInferenceService`, and `OpenRingApp`) alongside `DatabaseService.fetchRawTagSummaries()` and `fetchRecentRawEvents(limit:)`. Expose both in `SettingsView` so physical hardware testing and unknown-tag triage require zero cloud telemetry.
+  4. **Unblocked Xcode Packaging & Honest Capability Labeling:** Remove the mandatory `.gguf` bundle resource from `OpenRing.xcodeproj` for `v0.1-testable`, align Xcode to `SWIFT_VERSION = 6.0` with `SWIFT_STRICT_CONCURRENCY = complete` and all 5 SwiftPM test targets in `OpenRing.xcscheme`, and display explicit simulated-AI and pending-audit labels in the UI so testers and users see accurate runtime capabilities.
+* **Rationale:** Unblocks immediate physical iPhone + Oura Gen 3 testing without waiting for native C++ `llama.cpp` packaging, prevents data loss or key loss across launches, provides lossless visibility into real Gen 3 binary packet tags before writing Phase 8 decoders, and maintains strict honesty in the UI.
+* **Consequences:** `OpenRing.xcodeproj` builds and deploys cleanly to iOS devices with zero external downloads (`66` Swift Testing tests across 9 suites + `58` `TestRunner` tests passing under Swift 6). Real on-device LLM inference remains visibly flagged as deferred until Phase 6B, and runtime hardening/unknown-tag decoders follow T5 hardware validation in Phase 8.
 

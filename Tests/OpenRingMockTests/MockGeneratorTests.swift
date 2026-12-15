@@ -13,40 +13,264 @@ struct MockGeneratorTests {
         #expect(nonce.count == 15)
     }
     
-    @Test("Synthetic full night stream parses through reassembly engine")
-    func testMockFullNightStreamParsing() async {
+    @Test("0x42 time-sync packet decodes with non-zero unixSeconds matching input")
+    func testTimeSyncPacketDecode() {
         let generator = MockDataGenerator()
+        let ringDeciseconds: UInt32 = 1_234_560
+        let expectedUnix: UInt32 = 1_760_000_000
+        
+        let packet = generator.generateTimeSyncPacket(
+            timestampDeciseconds: ringDeciseconds,
+            unixSeconds: expectedUnix
+        )
+        #expect(packet.tag == 0x42)
+        #expect(packet.payload.count == 8)
+        
+        let event = RingEvent.from(packet: packet)
+        #expect(event.tag == 0x42)
+        #expect(event.timestampDeciseconds == ringDeciseconds)
+        #expect(event.payload == .timeSync(unixSeconds: expectedUnix))
+        
+        if case .timeSync(let decodedUnix) = event.payload {
+            #expect(decodedUnix != 0)
+            #expect(decodedUnix == expectedUnix)
+        } else {
+            Issue.record("Expected .timeSync payload, got \(event.payload)")
+        }
+    }
+    
+    @Test("4-stage-per-byte sleep stage packing decodes exact stages with zero spurious .deep padding")
+    func testFourStagePerBytePacking() {
+        let generator = MockDataGenerator()
+        
+        // Choose 4 non-.deep stages so any spurious zero-padding would immediately show up as .deep
+        let fourNonDeepStages: [SleepStage] = [.light, .rem, .awake, .light]
+        let singleBytePacket = generator.generateSleepPhasePacket(
+            timestampDeciseconds: 1_000_000,
+            stages: fourNonDeepStages
+        )
+        #expect(singleBytePacket.tag == 0x4B)
+        #expect(singleBytePacket.payload.count == 5) // 4-byte timestamp + 1 packed stage byte
+        
+        let decodedSingle = RingEvent.from(packet: singleBytePacket)
+        #expect(decodedSingle.payload == .sleepPhases(stages: fourNonDeepStages))
+        if case .sleepPhases(let stages) = decodedSingle.payload {
+            #expect(stages.count == 4)
+            #expect(!stages.contains(.deep))
+        } else {
+            Issue.record("Expected .sleepPhases payload")
+        }
+        
+        // Verify multi-byte packing (8 stages -> 2 bytes -> exact 8 decoded stages)
+        let eightStages: [SleepStage] = [.awake, .light, .deep, .rem, .rem, .light, .awake, .deep]
+        let twoBytePacket = generator.generateSleepPhasePacket(
+            timestampDeciseconds: 1_012_000,
+            stages: eightStages
+        )
+        #expect(twoBytePacket.payload.count == 6) // 4-byte timestamp + 2 packed stage bytes
+        let decodedMulti = RingEvent.from(packet: twoBytePacket)
+        #expect(decodedMulti.payload == .sleepPhases(stages: eightStages))
+    }
+    
+    @Test("Full night stream has realistic 7-hour stages and today's morning wake window anchor")
+    func testFullNightStreamStagesAndTodayAnchor() async {
+        let generator = MockDataGenerator()
+        let expectedStages = generator.generateRealisticNightSleepStages()
+        #expect(expectedStages.count == 84)
+        
         let stream = generator.generateFullNightStream()
         #expect(!stream.isEmpty)
         
         let engine = PacketReassemblyEngine()
         let events = await engine.ingestAndExtractEvents(stream)
         
-        // 84 intervals of (HRV + Temp + Sleep) = 252 events (plus any time sync)
-        #expect(events.count >= 200)
-        
+        // 1 timeSync (0x42) + 84 HRV (0x5D) + 84 Temp (0x46) + 21 Sleep (0x4B, 4 stages each) = 190 events
+        let timeSyncEvents = events.filter { $0.tag == 0x42 }
         let hrvEvents = events.filter { $0.tag == 0x5D }
         let tempEvents = events.filter { $0.tag == 0x46 }
         let sleepEvents = events.filter { $0.tag == 0x4B }
         
+        #expect(timeSyncEvents.count == 1)
         #expect(hrvEvents.count == 84)
         #expect(tempEvents.count == 84)
-        #expect(sleepEvents.count == 84)
+        #expect(sleepEvents.count == 21)
+        #expect(events.count == 190)
+        
+        // Verify 0x42 anchor resolves to today's morning wake window (not 1975)
+        let timeSync = timeSyncEvents[0]
+        guard case .timeSync(let anchorUnix) = timeSync.payload else {
+            Issue.record("Missing .timeSync payload on 0x42 packet")
+            return
+        }
+        #expect(anchorUnix > 1_700_000_000)
+        #expect(timeSync.timestampDeciseconds == MockDataGenerator.defaultBaseDeciseconds)
+        
+        let sessionEndUnix = Double(anchorUnix) + (7.0 * 3600.0)
+        let wakeDate = Date(timeIntervalSince1970: sessionEndUnix)
+        let calendar = Calendar.current
+        #expect(calendar.isDateInToday(wakeDate))
+        let wakeHour = calendar.component(.hour, from: wakeDate)
+        #expect(wakeHour >= 4 && wakeHour <= 14)
+        
+        // Verify all 21 sleep packets unpack cleanly to the exact 84-epoch hypnogram with all 4 stages represented
+        var decodedStages: [SleepStage] = []
+        for event in sleepEvents {
+            if case .sleepPhases(let chunkStages) = event.payload {
+                #expect(chunkStages.count == 4)
+                decodedStages.append(contentsOf: chunkStages)
+            }
+        }
+        #expect(decodedStages == expectedStages)
+        #expect(decodedStages.filter { $0 == .awake }.count > 0)
+        #expect(decodedStages.filter { $0 == .light }.count > 0)
+        #expect(decodedStages.filter { $0 == .deep }.count > 0)
+        #expect(decodedStages.filter { $0 == .rem }.count > 0)
     }
     
-    @Test("Challenge-response simulation round-trip")
+    @Test("Full night stream parses cleanly through PacketReassemblyEngine across arbitrary MTU chunks")
+    func testChunkedFullNightStreamReassembly() async {
+        let generator = MockDataGenerator()
+        let stream = generator.generateFullNightStream()
+        
+        for mtu in [20, 23, 64, 185, 512] {
+            let chunks = OuraRingMock.chunkData(stream, mtu: mtu)
+            #expect(!chunks.isEmpty)
+            #expect(chunks.allSatisfy { $0.count <= max(20, mtu) })
+            
+            // Concatenating chunks must exactly reproduce the original stream
+            let rejoined = chunks.reduce(into: Data()) { $0.append($1) }
+            #expect(rejoined == stream)
+            
+            let engine = PacketReassemblyEngine()
+            var extractedEvents: [RingEvent] = []
+            for chunk in chunks {
+                let chunkEvents = await engine.ingestAndExtractEvents(chunk)
+                extractedEvents.append(contentsOf: chunkEvents)
+            }
+            
+            let metrics = await engine.metrics()
+            #expect(metrics.bufferCount == 0)
+            #expect(metrics.bytesIngested == stream.count)
+            #expect(extractedEvents.count == 190)
+            #expect(extractedEvents.filter { $0.tag == 0x42 }.count == 1)
+            #expect(extractedEvents.filter { $0.tag == 0x5D }.count == 84)
+            #expect(extractedEvents.filter { $0.tag == 0x46 }.count == 84)
+            #expect(extractedEvents.filter { $0.tag == 0x4B }.count == 21)
+        }
+    }
+    
+    @Test("OuraRingMock.chunkData handles empty data, small MTU clamp, and non-zero Data slices")
+    func testChunkDataEdgeCases() {
+        #expect(OuraRingMock.chunkData(Data(), mtu: 20).isEmpty)
+        
+        // MTU below BLE ATT minimum (20) clamps to 20 bytes
+        let payload = Data(repeating: 0xAB, count: 45)
+        let clampedChunks = OuraRingMock.chunkData(payload, mtu: 5)
+        #expect(clampedChunks.map(\.count) == [20, 20, 5])
+        
+        // Non-zero startIndex Data slice
+        let slice = payload[5..<45] // 40 bytes starting at index 5
+        let sliceChunks = OuraRingMock.chunkData(slice, mtu: 20)
+        #expect(sliceChunks.map(\.count) == [20, 20])
+        #expect(sliceChunks.reduce(into: Data(), { $0.append($1) }) == Data(slice))
+    }
+    
+    @Test("Challenge-response encryption round-trip against default mock key")
     func testMockAuthChallengeResponse() throws {
-        let key = Data((1...16).map { UInt8($0) })
+        let mock = OuraRingMock()
+        #expect(mock.activeAuthKeyHex == "0102030405060708090a0b0c0d0e0f10")
+        #expect(mock.activeAuthKey == OuraRingMock.defaultAuthKey)
+        
         let generator = MockDataGenerator()
         let challengeNonce = generator.generateAuthChallengeNonce()
         
-        // Client encrypts
-        let ciphertext = try OuraAuthCrypto.encryptNonce(challengeNonce, key: key)
+        // Client encrypts using default mock key
+        let ciphertext = try OuraAuthCrypto.encryptNonce(challengeNonce, key: mock.activeAuthKey)
         #expect(ciphertext.count == 16)
         
         // Mock ring peripheral decrypts & checks
-        let decrypted = try OuraAuthCrypto.decryptCiphertext(ciphertext, key: key)
+        let decrypted = try OuraAuthCrypto.decryptCiphertext(ciphertext, key: mock.activeAuthKey)
         #expect(decrypted == challengeNonce)
     }
+    
+    @Test("OuraRingMock gates 0x10 on auth and handles 0x12, 0x0C, 0x08, and 0x24 opcodes")
+    func testMockCommandHandlingAndProvisioning() async throws {
+        let mock = OuraRingMock()
+        #expect(mock.isAuthenticated == false)
+        
+        // 1. 0x10 GetEvents must be rejected while unauthenticated
+        let rejectedEvents = mock.processCommand(OuraProtocolRequests.getEvents())
+        #expect(rejectedEvents == nil)
+        
+        // 2. 0x0C Battery query returns 87%
+        let batteryBytes = try #require(mock.processCommand(OuraProtocolRequests.battery()))
+        let batteryPacket = try #require(Packet.parse(from: batteryBytes))
+        #expect(batteryPacket.tag == 0x0C)
+        #expect(batteryPacket.payload == Data([OuraRingMock.defaultBatteryPercent]))
+        
+        // 3. 0x08 Firmware query returns [3, 0, 1]
+        let fwBytes = try #require(mock.processCommand(OuraProtocolRequests.firmware()))
+        let fwPacket = try #require(Packet.parse(from: fwBytes))
+        #expect(fwPacket.tag == 0x08)
+        #expect(fwPacket.payload == Data(OuraRingMock.defaultFirmwareVersion))
+        
+        // 4. 0x12 Time Sync returns ACK [0x00]
+        let timeSyncBytes = try #require(mock.processCommand(OuraProtocolRequests.syncTime(date: Date(), timezoneHalfHours: -14)))
+        let timeSyncPacket = try #require(Packet.parse(from: timeSyncBytes))
+        #expect(timeSyncPacket.tag == 0x12)
+        #expect(timeSyncPacket.payload == Data([0x00]))
+        
+        // 5. Full AES-128-ECB auth handshake using default key
+        let challengeBytes = try #require(mock.processCommand(OuraProtocolRequests.authNonce()))
+        let challengePacket = try #require(Packet.parse(from: challengeBytes))
+        #expect(challengePacket.tag == 0x2f)
+        #expect(challengePacket.extendedTag == 0x2c)
+        let nonce = challengePacket.payload.subdata(in: 1..<challengePacket.payload.count)
+        #expect(nonce.count == 15)
+        
+        let ciphertext = try OuraAuthCrypto.encryptNonce(nonce, key: mock.activeAuthKey)
+        let authResultBytes = try #require(mock.processCommand(OuraProtocolRequests.authenticate(ciphertext: ciphertext)))
+        let authResultPacket = try #require(Packet.parse(from: authResultBytes))
+        #expect(authResultPacket.tag == 0x2f)
+        #expect(authResultPacket.payload == Data([0x2e, 0x00]))
+        #expect(mock.isAuthenticated == true)
+        
+        // 6. 0x10 GetEvents now succeeds and yields valid telemetry
+        let streamBytes = try #require(mock.processCommand(OuraProtocolRequests.getEvents(startTimestamp: 0)))
+        let reassembler = PacketReassemblyEngine()
+        let events = await reassembler.ingestAndExtractEvents(streamBytes)
+        #expect(events.count == 190)
+        
+        // Paginated request past end of synthetic night terminates cleanly with 0x10 completion (0 history events)
+        let nextPageBytes = try #require(mock.processCommand(OuraProtocolRequests.getEvents(startTimestamp: MockDataGenerator.defaultBaseDeciseconds + 83 * 3000)))
+        let nextPagePacket = try #require(Packet.parse(from: nextPageBytes))
+        #expect(nextPagePacket.tag == 0x10)
+        #expect(nextPagePacket.payload == Data([0x00]))
+        let nextPageEvents = await reassembler.ingestAndExtractEvents(nextPageBytes)
+        #expect(nextPageEvents.isEmpty)
+        
+        // 7. Resetting session (unsubscribe) clears auth and blocks 0x10 again
+        mock.resetSession()
+        #expect(mock.isAuthenticated == false)
+        #expect(mock.processCommand(OuraProtocolRequests.getEvents()) == nil)
+        
+        // 8. 0x24 Set Auth Key provisioning updates active key and accepts new key on re-auth
+        let newKey = Data((0xA0...0xAF).map { UInt8($0) })
+        let provisionBytes = try #require(mock.processCommand(OuraProtocolRequests.setAuthKey(newKey)))
+        let provisionPacket = try #require(Packet.parse(from: provisionBytes))
+        #expect(provisionPacket.tag == 0x24)
+        #expect(provisionPacket.payload == Data([0x00]))
+        #expect(mock.activeAuthKey == newKey)
+        #expect(mock.activeAuthKeyHex == "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf")
+        
+        // Re-authenticate with newly provisioned key
+        let challenge2Bytes = try #require(mock.processCommand(OuraProtocolRequests.authNonce()))
+        let challenge2Packet = try #require(Packet.parse(from: challenge2Bytes))
+        let nonce2 = challenge2Packet.payload.subdata(in: 1..<challenge2Packet.payload.count)
+        let newCiphertext = try OuraAuthCrypto.encryptNonce(nonce2, key: newKey)
+        let auth2Bytes = try #require(mock.processCommand(OuraProtocolRequests.authenticate(ciphertext: newCiphertext)))
+        let auth2Packet = try #require(Packet.parse(from: auth2Bytes))
+        #expect(auth2Packet.payload == Data([0x2e, 0x00]))
+        #expect(mock.isAuthenticated == true)
+    }
 }
-
