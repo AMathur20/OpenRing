@@ -1,5 +1,8 @@
 # OpenRing `v0.1-testable` Release Notes
 
+> [!NOTE]
+> Tag `v0.1-testable` (`c3b9226`) is preserved here as a historical snapshot and has been superseded by **`v0.2-testable`** — see [**`RELEASE_v0.2.md`**](RELEASE_v0.2.md).
+
 **Release Version:** `v0.1-testable` (Hardware & Mock Triage Milestone)  
 **Target Platforms:** iOS 17.0+ (iPhone & iPad), macOS 14.0+  
 **Toolchain:** Swift 6 (`-swift-version 6`, strict concurrency complete)  

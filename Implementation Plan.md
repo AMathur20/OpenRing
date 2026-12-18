@@ -2,17 +2,17 @@
 
 OpenRing is an offline, zero-telemetry, local-first mobile client for Oura Ring hardware (primarily Gen 3) built natively in Swift 6 and SwiftUI. It is designed to communicate directly with the ring over Bluetooth Low Energy (BLE), persist telemetry to a local SQLite database via native `libsqlite3` in WAL mode (zero external dependencies, per `DEC-015`), process biometric time series with deterministic DSP pipelines (rMSSD, RHR, nocturnal temperature, sleep stages), and generate offline athletic/wellness recovery summaries on-device.
 
-> **Current Codebase Reality (`v0.1-testable` — T1–T4 Complete, T5 Ready):** The repository now compiles cleanly under Swift 6 (`Swift 6.4.2`, `-swift-version 6`, **0 errors / 0 warnings**) across all 5 library modules, executables, and test targets, with end-to-end BLE controls, Keychain-persisted dual auth key flows, `0x42`-anchored timestamp mapping, 4-stage-per-byte hardware hypnogram persistence, rolling 14-day thermal EMA baselines, local diagnostic logging + Raw Event Tag Inspector, and honestly labeled simulated Edge AI (`MockInferenceBackend`). Verified test gates pass with **66 Swift Testing tests across 5 SwiftPM test targets (9 suites)** plus **58 standalone `TestRunner` tests** (`0.72 ms` 30-day range query; `plutil` & `xmllint` OK). Real `llama.cpp` + Metal GPU inference (`Phase 6B`) and production background restoration / encryption / sandbox audit / extra firmware decoders (`Phase 8`) remain explicitly deferred until hardware triage (`T5`) completes.
+> **Current Codebase Reality (`v0.2-testable` — T1–T4 Complete, T5 In Progress):** Building on tag `v0.1-testable` (`c3b9226`), OpenRing now incorporates live physical **Oura Ring Gen 3** daytime hardware triage fixes validated on `oura_A038F8A7331B` (fw `2.10.4` / api `1.18.0` / boot `1.0.1` / bt `5.0.12`, see [`RELEASE_v0.2.md`](RELEASE_v0.2.md) and `DEC-020`): odd Gen 3 response tags (`0x0D`/`0x09`/`0x11`/`0x13`/`0x25`), `bytesLeft`-driven `64`-event × `512`-page incremental pagination with persistent `UserDefaults` cursor and `0x13` reboot reset, clean idle disconnect + automatic foreground `reconnectLastRing()`, 64-event micro-batched SQLite WAL streaming, live `0x80` daytime IBI ingestion, `DatabaseStats.temperatureCount` (`Temperature Samples Stored`), and labeled `.raw` tags (`0x43`, `0x45`, `0x5B`, `0x61`). The repository compiles cleanly under Swift 6 (**Swift `6.4.4`** per `.swift-version` / Xcode 27.3, `-swift-version 6`, **0 errors / 0 warnings**; note older Apple CommandLineTools Swift `6.1.2` fails strict concurrency on `OpenRingUI`) and passes **88 Swift Testing tests across 5 SwiftPM test targets (9 suites: `41/10/18/10/9`)** plus **58 standalone `TestRunner` tests** (`0.72 ms` 30-day range query; `plutil` & `xmllint` OK). Overnight sleep verification on physical Gen 3 completes T5; real `llama.cpp` + Metal GPU inference (`Phase 6B`) and production hardening (`Phase 8`) remain explicitly deferred until T5 finishes.
 
 ---
 
 ## Current Milestone Status & Immediate Objective
 
 > [!IMPORTANT]
-> **Active Milestone: `v0.1-testable` — T1–T4 Completed, T5 Ready for Execution**
-> T1 through T4 have been implemented and verified. The immediate next step is **T5**: executing the structured validation suite in [`TEST_VALIDATION_GUIDE.md`](TEST_VALIDATION_GUIDE.md) and the physical ring runbook in [`TESTING_WITH_RING.md`](TESTING_WITH_RING.md) against **both the macOS `OuraRingMock` / SwiftPM test suite and a physical Oura Ring Gen 3 on iPhone** to capture live firmware behavior before beginning Phase 6B and Phase 8.
+> **Active Milestone: `v0.2-testable` — T1–T4 Completed, T5 In Progress (Physical Gen 3 Daytime Triage Complete — Overnight Sleep Verification Pending)**
+> T1 through T4 (`v0.1-testable` @ `c3b9226`) and daytime physical Oura Ring Gen 3 hardware triage (`v0.2-testable`, `DEC-020`) are complete and verified. The immediate next step to finish **T5** is executing overnight sleep capture on physical Oura Ring Gen 3 using [`TEST_VALIDATION_GUIDE.md`](TEST_VALIDATION_GUIDE.md) and [`TESTING_WITH_RING.md`](TESTING_WITH_RING.md) to verify nocturnal `0x5D` HRV, `0x4B`/`0x4E`/`0x5A` hardware hypnograms, and sleep summary tags before beginning Phase 6B and Phase 8.
 
-Key scoping decisions governing this testable milestone (recorded in [`Decisions Log.md`](Decisions%20Log.md), including `DEC-019`):
+Key scoping decisions governing this testable milestone (recorded in [`Decisions Log.md`](Decisions%20Log.md), including `DEC-019` and `DEC-020`):
 
 1. **Primary Testing Targets:** Physical Oura Ring Gen 3 paired with an iPhone (Xcode build + real BLE scan/connect/sync/diagnostic logging) **and** macOS Swift 6 test suite + `MockRunner` virtual peripheral testing.
 2. **Edge AI Scope (Deferred Real Runtime):** Use the deterministic simulated AI backend (`MockInferenceBackend`, model tag `simulated-mock-v0.1`) **explicitly labeled as `"Simulated AI (Mock Backend — On-Device llama.cpp Deferred)"` in the UI**, and unblock Xcode builds by removing the mandatory `.gguf` bundle resource. Real `llama.cpp` + Metal GPU integration (`~2.02 GB` `Llama-3.2-3B-Instruct-Q4_K_M.gguf`) is explicitly deferred to **Post-Testable Phase 6B**.
@@ -21,9 +21,9 @@ Key scoping decisions governing this testable milestone (recorded in [`Decisions
 
 ---
 
-## Immediate Track: Path to Testable State (`v0.1-testable`)
+## Immediate Track: Path to Testable State (`v0.1-testable` → `v0.2-testable`)
 
-T1 through T4 are **COMPLETED** and verified; **T5** is **READY FOR EXECUTION / NEXT UP**.
+T1 through T4 (`v0.1-testable`, tag `c3b9226`) are **COMPLETED**; **T5** is **IN PROGRESS** (daytime physical Gen 3 triage complete in **`v0.2-testable`**; overnight sleep verification pending).
 
 ```
 [T1: Green Builds & Honest Tests]                         ──► [COMPLETED]
@@ -35,10 +35,10 @@ T1 through T4 are **COMPLETED** and verified; **T5** is **READY FOR EXECUTION / 
 [T3: Fix Data-Corrupting Sync, Eval & UI Bindings]        ──► [COMPLETED]
                │
                ▼
-[T4: Honest Simulated AI & Safe Service Lifecycle]        ──► [COMPLETED]
+[T4: Honest Simulated AI & Safe Service Lifecycle]        ──► [COMPLETED (v0.1-testable)]
                │
                ▼
-[T5: Hardware & Mock Triage ("See What's Not Working")]   ──► [READY FOR EXECUTION / NEXT UP]
+[T5: Hardware & Mock Triage ("See What's Not Working")]   ──► [IN PROGRESS (v0.2-testable: Daytime Gen 3 Done; Overnight Sleep Pending)]
                │
                ▼
    ┌───────────┴───────────┐
@@ -64,7 +64,7 @@ T1 through T4 are **COMPLETED** and verified; **T5** is **READY FOR EXECUTION / 
 - **Reconciled Automated Test Suites & Build Docs:**
   - Wired `Tests/OpenRingCoreTests/BLEEngineTests.swift` to Swift Testing (`@Suite`, 14 `@Test` functions) and expanded `OpenRingMockTests` (8 `@Test`), `OpenRingStorageTests` (12 `@Test`), `OpenRingAITests` (10 `@Test`), and `OpenRingUITests` (7 `@Test`).
   - Aligned standalone `Tests/TestRunner/main.swift` (58 tests) and `README.md` manual `swiftc` commands with `-swift-version 6` and `-emit-module`.
-- **Verified Metrics:** Swift `6.4.2` (`-swift-version 6`) **0 errors / 0 warnings** across all 5 libraries, executables, and test targets; **66 Swift Testing tests in 9 suites** (0 failed, 0.162s) + **58 standalone `TestRunner` tests** (0 failed, `0.72 ms` 30-day query); `plutil -lint OpenRing.xcodeproj/project.pbxproj` **OK**; `xmllint --noout OpenRing.xcodeproj/xcshareddata/xcschemes/OpenRing.xcscheme` **OK**; `Package.swift` typecheck **OK**.
+- **Verified Metrics (`v0.1-testable` baseline → `v0.2-testable` current):** Swift `6.4.4` (`.swift-version` / Xcode 27.3, `-swift-version 6`; note Swift `6.1.2` CommandLineTools fails strict concurrency on `OpenRingUI`) **0 errors / 0 warnings** across all 5 libraries, executables, and test targets; **88 Swift Testing tests in 9 suites** (`41/10/18/10/9`, expanded from `66` at `v0.1-testable`, 0 failed) + **58 standalone `TestRunner` tests** (0 failed, `0.72 ms` 30-day query); `plutil -lint OpenRing.xcodeproj/project.pbxproj` **OK**; `xmllint --noout OpenRing.xcodeproj/xcshareddata/xcschemes/OpenRing.xcscheme` **OK**; `Package.swift` typecheck **OK**.
 
 ### T2: End-to-End BLE Wiring, Dual Key Flows & Diagnostic Observability (COMPLETED)
 **Objective:** Make real BLE discovery, pairing/provisioning, syncing, battery reads, and raw-packet diagnostics actually work on both a physical Oura Ring and `OuraRingMock`.
@@ -79,7 +79,7 @@ T1 through T4 are **COMPLETED** and verified; **T5** is **READY FOR EXECUTION / 
 - **Wired Full BLE Actions & Response Parsing in UI:**
   - `MainTabView` fans out single-consumer `BLEEngine` `states`, `telemetry`, and `discoveredRings` streams to `DashboardViewModel` and `SettingsViewModel`.
   - `SettingsView` exposes interactive controls for **Scan for Oura Ring / Stop Scanning**, **Discovered Ring Picker (Name + RSSI + Connect)**, **Sync History (0x10)**, **Read Battery (0x0C) & Firmware (0x08)**, and **Disconnect Ring**.
-  - `BLEEngine` parses `0x0C` battery, `0x08` firmware, `0x24` provisioning ACK, and standard GATT Battery (`0x180F`/`0x2A19`) & Device Info (`0x180A`/`0x2A26`) fallbacks into `RingTelemetry`, and implements paginated `requestHistorySync()` draining (`maxEventsPerPage: 16`, `maxPages: 32`).
+  - `BLEEngine` parses `0x0C`→`0x0D` battery, `0x08`→`0x09` firmware (18-byte Gen 3 payload), `0x24`→`0x25` provisioning ACK (auto-retriggering `0x2F/0x2B` auth), `0x12`→`0x13` time-sync uptime ACK, and standard GATT Battery (`0x180F`/`0x2A19`) & Device Info (`0x180A`/`0x2A26`) fallbacks into `RingTelemetry`, and implements `0x10`→`0x11` `bytesLeft`-driven incremental `requestHistorySync()` draining (`maxEventsPerPage: 64`, `maxPages: 512`, upgraded from `16`/`32` in `v0.2-testable`).
 - **In-App Local Diagnostic Log & Raw-Event Inspector:**
   - Created `Sources/OpenRingCore/Diagnostics/DiagnosticLogger.swift` (bounded ring-buffered Swift 6 actor logger covering `BLEEngine`, `SyncCoordinator`, `DatabaseService`, `LLMInferenceService`, and `OpenRingApp`).
   - Wired **"View Local Diagnostic Logs & Raw Packets"** in `SettingsView` with subsystem filtering, Copy/Share/Clear, and a **Raw Event Tag Inspector** (`fetchRawTagSummaries()`, `fetchRecentRawEvents()`) highlighting `"Recognized"` vs `"Unrecognized (.raw)"` tags and hex previews.
@@ -119,37 +119,44 @@ T1 through T4 are **COMPLETED** and verified; **T5** is **READY FOR EXECUTION / 
   - Wired `@Environment(\.scenePhase)` in `OpenRingApp` to `inferenceService.setForeground(_:)` and observed `UIApplication.didReceiveMemoryWarningNotification` to call `inferenceService.unloadModel()`.
   - Updated `PromptBuilder` to render `"N/A (No sleep episode synced)"` / `"Unavailable"` when `episode == nil` and added the `Sleep Efficiency` row to the prompt table.
 
-### T5: Hardware & Mock Triage Checklist ("See What's Not Working") [READY FOR EXECUTION / NEXT UP]
+### T5: Hardware & Mock Triage Checklist ("See What's Not Working") [IN PROGRESS — Physical Gen 3 Daytime Triage Complete; Overnight Sleep Verification Pending]
 **Objective:** Execute the repeatable validation and hardware triage runbook to verify every link in the chain and capture real Oura Ring Gen 3 firmware telemetry to scope Phase 8 decoders.
 
 > [!TIP]
 > **Full Execution Suite:** Follow the structured step-by-step test cases (`macOS` automated/mock + `iPhone` physical ring triage + diagnostic capture templates) in [**`TEST_VALIDATION_GUIDE.md`**](TEST_VALIDATION_GUIDE.md) alongside the physical ring setup walkthrough in [**`TESTING_WITH_RING.md`**](TESTING_WITH_RING.md).
 
+#### Completed in `v0.2-testable` (Physical Gen 3 Daytime Triage — `oura_A038F8A7331B`, fw `2.10.4` / api `1.18.0` / boot `1.0.1` / bt `5.0.12`, `DEC-020`)
+- [x] **Odd Gen 3 Response Tags & Write Spacing:** Decoded `0x0C→0x0D` (battery + charging), `0x08→0x09` (18B `[api(3), fw(3), boot(3), bt(3), mac(6)]`), `0x10→0x11` (`bytesLeft`), `0x12→0x13` (ring uptime + reboot cursor reset), and `0x24→0x25` (auto-reauth `0x2F/0x2B`); added `< 0x41` catch-all logging, `didWriteValueFor:error:`, and 150ms write spacing (`2a53061`).
+- [x] **Fast Incremental Pagination & Micro-Batched Streaming:** Upgraded `0x10`/`0x11` sync to `64` events/page × `512` pages driven by `bytesLeft`, duplicate in-flight guard, persistent per-page `UserDefaults` cursor + **`Full Re-Sync from Start (0x10)`**, live `HistorySyncStatus` progress UI, and 64-event micro-batched SQLite WAL streaming (`05e121d`, `33c7477`).
+- [x] **Clean Idle Disconnect & Foreground Auto-Reconnect:** Mapped expected idle disconnects (`CBError.connectionTimeout`/`.peripheralDisconnected`) cleanly to `.disconnected` and added persisted ring UUID + foreground `reconnectLastRing()` via `retrievePeripherals(withIdentifiers:)` (`33c7477`).
+- [x] **Daytime `0x80` IBI Ingestion, Temperature Stats & `.raw` Labels:** Wired `0x80` (`green_ibi_quality`) into `biometric_samples` (`300...2000 ms`, adjacent-pair rMSSD), exposed `DatabaseStats.temperatureCount` (**`Temperature Samples Stored`**), and labeled observed Gen 3 `.raw` tags `0x43`, `0x45`, `0x5B`, `0x61` (`05e121d`).
+- [x] **Automated Gate & Repo Hygiene:** Expanded SwiftPM suite to **88 Swift Testing tests (9 suites: `41/10/18/10/9`)** + **58 `TestRunner` tests** (0 errors/0 warnings on Swift `6.4.4` / Xcode 27.3); tagged `v0.1-testable` (`c3b9226`) and cleaned `.gitignore` (`90d5376`).
+
 #### (a) macOS Automated & Virtual Ring (`Swift Testing` + `TestRunner` + `MockRunner`)
-1. Verify all 5 SwiftPM test targets (**66 Swift Testing tests in 9 suites**) and standalone `Tests/TestRunner/main.swift` (**58 tests**) compile and pass under `-swift-version 6` with 0 errors and 0 warnings.
+1. Verify all 5 SwiftPM test targets (**88 Swift Testing tests in 9 suites**: `41/10/18/10/9`) and standalone `Tests/TestRunner/main.swift` (**58 tests**) compile and pass under `-swift-version 6` (Swift `6.4.4` / Xcode 27.3) with 0 errors and 0 warnings.
 2. Start `openring-mock` (`Sources/MockRunner/main.swift`) on macOS, note the logged mock AES-128 key (`0102030405060708090a0b0c0d0e0f10`), and confirm BLE GATT `98ed0001` advertising.
 3. Connect from OpenRing on iPhone:
-   - Verify **Pre-Paired Hex Key Import** → Auth `0x00` → Clock Sync `0x12` → MTU-chunked `0x10` History Sync (190 events) → Battery `0x0C` & Firmware `0x08` → Disconnect.
-   - Verify **Factory-Reset `0x24` Provisioning** → Force-quit & relaunch app → Verify Keychain persistence and automatic re-auth.
-4. Verify Readiness tab shows non-zero RHR, HRV, sleep efficiency, and temperature delta with today's date (never 1970/1975); Sleep tab renders `"Hardware Hypnogram (Ring Firmware 0x4B/0x4E/0x5A)"`; Recovery tab displays `"Simulated AI (Mock Backend — On-Device llama.cpp Deferred)"` and persists cleanly per date; Settings CSV/JSON export succeeds.
+   - Verify **Pre-Paired Hex Key Import** → Auth `0x00` → Clock Sync `0x12`→`0x13` → MTU-chunked `0x10`→`0x11` History Sync (190 events) → Battery `0x0C`→`0x0D` & Firmware `0x08`→`0x09` → Disconnect.
+   - Verify **Factory-Reset `0x24`→`0x25` Provisioning** (with automatic re-auth) → Force-quit & relaunch app → Verify Keychain persistence and automatic foreground reconnect (`reconnectLastRing()`).
+4. Verify Readiness tab shows non-zero RHR, HRV, sleep efficiency, and temperature delta with today's date (never 1970/1975); Sleep tab renders `"Hardware Hypnogram (Ring Firmware 0x4B/0x4E/0x5A)"`; Recovery tab displays `"Simulated AI (Mock Backend — On-Device llama.cpp Deferred)"` and persists cleanly per date; Settings displays **`Temperature Samples Stored`** and CSV/JSON export succeeds.
 
-#### (b) iPhone + Physical Oura Ring Gen 3 Triage
-1. Build and install via `OpenRing.xcodeproj` onto physical iPhone (no `.gguf` download required).
-2. **BLE Discovery & Pairing:** Tap **"Scan for Oura Ring"** → confirm physical ring appears with name and RSSI → connect → verify pre-paired 16-byte hex key import or factory-reset `0x24` provisioning → confirm Keychain survival across relaunch.
-3. **Sync & Pagination Audit:** Tap **"Sync History (0x10)"** → verify multi-page `0x10` pagination, total events received, and check `[BLEEngine]` / `[SyncCoordinator]` logs for any MTU truncation or stalled frames.
-4. **Raw Packet Tag Inventory (Critical Discovery):** Open **Settings → "View Local Diagnostic Logs & Raw Packets" → Raw Event Tag Inspector** and record:
-   - All observed event tags and counts in `raw_ingestion_log`.
+#### (b) iPhone + Physical Oura Ring Gen 3 Overnight Triage (Remaining T5)
+1. Build and install `v0.2-testable` via `OpenRing.xcodeproj` onto physical iPhone (no `.gguf` download required).
+2. **BLE Discovery, Pairing & Auto-Reconnect (Daytime Verified; Re-verify Overnight):** Confirm automatic foreground `reconnectLastRing()` after overnight idle disconnect and Keychain survival across relaunch.
+3. **Incremental Overnight Sync & Pagination Audit:** Wear physical Gen 3 overnight, then tap **"Sync History (0x10)"** → verify incremental cursor resume from `lastSyncedRingTimestamp + 1`, `0x11` `bytesLeft` draining across pages, and check `[BLEEngine]` / `[SyncCoordinator]` logs for any MTU truncation or stalled frames.
+4. **Raw Packet Tag Inventory (Overnight Discovery):** Open **Settings → "View Local Diagnostic Logs & Raw Packets" → Raw Event Tag Inspector** and record:
+   - All observed overnight event tags and counts in `raw_ingestion_log` (including already-labeled `.raw` tags `0x43`, `0x45`, `0x5B`, `0x61`).
    - Every tag flagged `"Unrecognized (.raw)"` — specifically checking for IBI (`0x44`, `0x60`), SpO2 (`0x6F`, `0x70`), sleep summaries (`0x49`, `0x4C`, `0x4F`, `0x58`), and any unknown Gen 3 firmware tags.
-   - Actual byte layout of motion tags (`0x47`, `0x6B`, `0x72`) and multi-tag temperature/sleep packets (`0x46/0x69/0x75`, `0x4B/0x4E/0x5A`).
-5. **Timestamp & Vitals Sanity Check:** Compare anchored `0x42` timestamps against actual bedtime/wake time; confirm Readiness vitals, Sleep hypnogram stages, and Battery (`0x0C` / GATT `0x180F`) match physical ring reality.
-6. **Triage Output:** Log all firmware discrepancies, unparsed `.raw` tags, and BLE/sync edge cases using the capture template in [`TEST_VALIDATION_GUIDE.md`](TEST_VALIDATION_GUIDE.md) to scope Phase 8 decoder work.
+   - Actual byte layout of motion tags (`0x47`, `0x6B`, `0x72`) and multi-tag temperature/sleep packets (`0x46/0x69/0x75`, `0x4B/0x4E/0x5A`, `0x5D`).
+5. **Timestamp & Overnight Vitals Sanity Check:** Compare anchored `0x42` timestamps against actual bedtime/wake time; confirm Readiness vitals, Sleep hypnogram stages, and Battery (`0x0C`→`0x0D` / GATT `0x180F`) match physical ring reality.
+6. **Triage Output:** Log all overnight firmware discrepancies, unparsed `.raw` tags, and BLE/sync edge cases using the capture template in [`TEST_VALIDATION_GUIDE.md`](TEST_VALIDATION_GUIDE.md) to finalize Phase 8 decoder work.
 
 ---
 
 ## Phase 1: Specifications & Protocol Clarifications (COMPLETED)
 
 > [!NOTE]
-> Protocol and architectural decisions are recorded in [`Decisions Log.md`](Decisions%20Log.md) (`DEC-001`–`DEC-019`) and reconciled in [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md).
+> Protocol and architectural decisions are recorded in [`Decisions Log.md`](Decisions%20Log.md) (`DEC-001`–`DEC-020`) and reconciled in [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md).
 
 Based on reverse-engineering analysis of physical Oura Ring (Gen 3 Horizon & Heritage) communications in `Th0rgal/open_oura`:
 
@@ -191,7 +198,7 @@ Based on reverse-engineering analysis of physical Oura Ring (Gen 3 Horizon & Her
 
 ---
 
-## Phased Implementation Roadmap (Post T1–T4 Status)
+## Phased Implementation Roadmap (Post `v0.2-testable` Status)
 
 ```
 +------------------------------------------------------------------------------------+
@@ -200,9 +207,9 @@ Based on reverse-engineering analysis of physical Oura Ring (Gen 3 Horizon & Her
                                          │
                                          ▼
 +------------------------------------------------------------------------------------+
-| Immediate Track (T1–T5): Path to Testable State (v0.1-testable)                    |
+| Immediate Track (T1–T5): Path to Testable State (v0.1-testable -> v0.2-testable)   |
 |   T1–T4: Builds, BLE/Keychain/Diagnostics, Sync/UI, Honest Mock AI  [COMPLETED]    |
-|   T5:    Hardware & Mock Triage Validation Runbook                  [NEXT UP]      |
+|   T5:    Hardware & Mock Triage (Daytime Gen 3 Done; Sleep Next)    [IN PROGRESS]  |
 +------------------------------------------------------------------------------------+
                                          │
                                          ▼
@@ -213,19 +220,19 @@ Based on reverse-engineering analysis of physical Oura Ring (Gen 3 Horizon & Her
                                          ▼
 +------------------------------------------------------------------------------------+
 | Phase 3: CoreBluetooth Central Engine & Frame Reassembly Actor      [COMPLETED     |
-|          (v0.1-testable Foreground BLE; Bg Restoration in Phase 8)   FOR v0.1]     |
+|          (v0.2-testable Gen 3 Odd Tags, Incremental Sync & Recon.)   FOR v0.2]     |
 +------------------------------------------------------------------------------------+
                                          │
                                          ▼
 +------------------------------------------------------------------------------------+
 | Phase 4: Local Storage Engine (Native SQLite3 WAL) & SyncPipeline   [COMPLETED     |
-|          (v0.1-testable WAL + v2 Schema; Encryption/ACK in Phase 8)  FOR v0.1]     |
+|          (v0.2-testable Micro-Batching, 0x80 IBI & Temp Stats)       FOR v0.2]     |
 +------------------------------------------------------------------------------------+
                                          │
                                          ▼
 +------------------------------------------------------------------------------------+
 | Phase 5: Deterministic DSP & Biometric Evaluation Pipelines         [COMPLETED     |
-|          (v0.1-testable Scoring & EMA; IBI/Motion Pipes in Phase 8)  FOR v0.1]     |
+|          (v0.2-testable Scoring, EMA & 0x80 IBI; 0x44/0x60 in Ph.8)  FOR v0.2]     |
 +------------------------------------------------------------------------------------+
                                          │
                                          ▼
@@ -238,7 +245,7 @@ Based on reverse-engineering analysis of physical Oura Ring (Gen 3 Horizon & Her
                                          ▼
 +------------------------------------------------------------------------------------+
 | Phase 7: Native SwiftUI Views, Diagnostics & 60 FPS Charts          [COMPLETED     |
-|          (v0.1-testable 4-Tab App, BLE Controls & Raw Inspector)     FOR v0.1]     |
+|          (v0.2-testable 4-Tab App, Sync Progress & Temp Stats)       FOR v0.2]     |
 +------------------------------------------------------------------------------------+
                                          │
                                          ▼
@@ -249,37 +256,38 @@ Based on reverse-engineering analysis of physical Oura Ring (Gen 3 Horizon & Her
 ```
 
 ### Phase 2: Project Scaffolding, Core Architecture & BLE Mock Environment (COMPLETED)
-- **Implemented & Resolved in T1–T2:**
+- **Implemented & Resolved in T1–T2 & `v0.2-testable`:**
   - Modular Swift 6 SwiftPM workspace (`OpenRingCore`, `OpenRingStorage`, `OpenRingMock`, `OpenRingAI`, `OpenRingUI`, `OpenRingApp`, `MockRunner`) with zero external dependencies and `-swift-version 6` clean builds (0 errors, 0 warnings).
-  - `GATTConstants.swift` fixed for Swift 6 strict concurrency; `Package.swift` target dependencies, `exclude: ["Info.plist"]`, and `Tests/OpenRingUITests` aligned.
+  - `GATTConstants.swift` fixed for Swift 6 strict concurrency; `Package.swift` target dependencies, `exclude: ["Info.plist"]`, and `Tests/OpenRingUITests` aligned; `.gitignore` hardened for local Swift/Xcode/installer artifacts (`90d5376`).
   - `OpenRing.xcodeproj` updated to `SWIFT_VERSION = 6.0`, authoritative `Info.plist`, populated 5-target `<TestAction>`, and unblocked from missing `.gguf` bundling (`plutil` & `xmllint` OK).
-  - `OuraRingMock` upgraded with MTU-safe FIFO notification chunking + `peripheralManagerIsReady(toUpdateSubscribers:)`, authenticated `0x10` gating, `0x12`/`0x0C`/`0x08`/`0x24` command handling, and Swift 6 concurrency safety; `MockDataGenerator` emits today-anchored 8-byte `0x42` time-sync packets and 4-stage-per-byte `0x4B` sleep packets (190 events total).
-  - Automated suites expanded to **66 Swift Testing `@Test` cases across 5 SwiftPM test targets (9 suites)** plus **58 standalone `TestRunner` tests**.
+  - `OuraRingMock` upgraded with MTU-safe FIFO notification chunking + `peripheralManagerIsReady(toUpdateSubscribers:)`, authenticated `0x10` gating, real Gen 3 odd response opcodes (`0x0D`/`0x09` 18B/`0x11` `bytesLeft`/`0x13`/`0x25`), and Swift 6 concurrency safety; `MockDataGenerator` emits today-anchored 8-byte `0x42` time-sync packets and 4-stage-per-byte `0x4B` sleep packets (190 events total).
+  - Automated suites expanded to **88 Swift Testing `@Test` cases across 5 SwiftPM test targets (9 suites: `41/10/18/10/9`)** plus **58 standalone `TestRunner` tests**.
 
-### Phase 3: CoreBluetooth Engine & Frame Reassembly Actor (COMPLETED FOR `v0.1-testable`)
-- **Implemented & Resolved in T1–T2:**
-  - `BLEEngine` actor initialized on app startup (`await bleEngine.start()`), `NSLock`-guarded `discoveredPeripherals`, `weak var engine` bridge safety, `.unsupported` state handling, characteristic discovery race fix, 15-second scan timeout, local-timezone `synchronizeClock()`, and `[BLEEngine]` diagnostic logging.
-  - `KeychainAuthKeyStore` (`SecItem*`) persisting 16-byte AES-128 keys across relaunches, mutable `BLEEngine` key updates (`updateAuthKey`), and `Packet 0x24` factory provisioning (`provisionAuthKey`).
-  - `0x0C` battery / `0x08` firmware response parsing plus standard GATT `0x180F`/`0x2A19` and `0x180A`/`0x2A26` fallbacks exposed via `RingTelemetry`; paginated `0x10` `requestHistorySync()` draining.
-  - `Tests/OpenRingCoreTests/BLEEngineTests.swift` wired to Swift Testing (14 `@Test` cases).
+### Phase 3: CoreBluetooth Engine & Frame Reassembly Actor (COMPLETED FOR `v0.2-testable`)
+- **Implemented & Resolved in T1–T2 & `v0.2-testable` (`DEC-020`):**
+  - `BLEEngine` actor initialized on app startup (`await bleEngine.start()`), `NSLock`-guarded `discoveredPeripherals`, `weak var engine` bridge safety, `.unsupported` state handling, characteristic discovery race fix, 15-second scan timeout, local-timezone `synchronizeClock()`, `< 0x41` catch-all + `didWriteValueFor:error:` logging, and `[BLEEngine]` diagnostic logging.
+  - `KeychainAuthKeyStore` (`SecItem*`) persisting 16-byte AES-128 keys across relaunches, mutable `BLEEngine` key updates (`updateAuthKey`), and `Packet 0x24`→`0x25` factory provisioning (`provisionAuthKey`) with automatic `0x2F/0x2B` re-authentication on `status=0x00`.
+  - Real Gen 3 odd response tag parsing (`0x0C`→`0x0D` battery + charging byte, `0x08`→`0x09` 18-byte `[api, fw, boot, bt, mac]` firmware offset, `0x12`→`0x13` uptime ACK with ring-reboot cursor reset, `0x10`→`0x11` `bytesLeft` summary) plus standard GATT `0x180F`/`0x2A19` and `0x180A`/`0x2A26` fallbacks exposed via `RingTelemetry`, with 150ms spacing between back-to-back GATT writes.
+  - Fast incremental `0x10`/`0x11` `requestHistorySync()` draining (`maxEventsPerPage: 64`, `maxPages: 512`, duplicate in-flight guard, persistent per-page `UserDefaults` cursor, `HistorySyncStatus` / `syncStatuses` stream), plus clean idle disconnect handling (`CBError.connectionTimeout`/`.peripheralDisconnected` → `.disconnected`) and persisted ring UUID + foreground `reconnectLastRing()`.
+  - `Tests/OpenRingCoreTests/BLEEngineTests.swift` and `OpenRingCoreTests` expanded to 41 Swift Testing `@Test` cases across 5 suites.
 - **Deferred to Phase 8:**
   - Full `CBCentralManager` `willRestoreState` background reconnection/re-auth/sync within iOS's 30-second background execution window.
-  - Pointer-safe ACK advancement, bond-eviction recovery, and `Packet.encode`/`parse` edge hardening beyond `v0.1-testable`.
+  - Pointer-safe ACK advancement, bond-eviction recovery, and `Packet.encode`/`parse` edge hardening beyond `v0.2-testable`.
 
-### Phase 4: Local Storage Engine (Native SQLite3 WAL Mode) & SyncCoordinator (COMPLETED FOR `v0.1-testable`)
-- **Implemented & Resolved in T2–T3:**
-  - Native `libsqlite3` Swift 6 `DatabaseService` actor in WAL mode (`v1_initial_schema` + `v2_testable_columns` adding `temperatureBaseline` and `sleepStagesEncoded`) with full SQLite error propagation/logging, savepoint-safe transactions (`saveSyncBatch`), date-matched `fetchSleepEpisode(forDate:timeZone:)`, and Raw Event Tag Inspector queries (`fetchRawTagSummaries()`, `fetchRecentRawEvents()`).
+### Phase 4: Local Storage Engine (Native SQLite3 WAL Mode) & SyncCoordinator (COMPLETED FOR `v0.2-testable`)
+- **Implemented & Resolved in T2–T3 & `v0.2-testable` (`DEC-020`):**
+  - Native `libsqlite3` Swift 6 `DatabaseService` actor in WAL mode (`v1_initial_schema` + `v2_testable_columns` adding `temperatureBaseline` and `sleepStagesEncoded`) with full SQLite error propagation/logging, savepoint-safe transactions (`saveSyncBatch`), date-matched `fetchSleepEpisode(forDate:timeZone:)`, `DatabaseStats.temperatureCount`, and Raw Event Tag Inspector queries (`fetchRawTagSummaries()`, `fetchRecentRawEvents()`, including labeled Gen 3 `.raw` tags `0x43`, `0x45`, `0x5B`, `0x61`).
   - Measured 30-day range query benchmark (8,640 samples): **`0.72 ms`** (target `< 10 ms`).
-  - `SyncCoordinator` anchors `0x42` decisecond timestamps (with host wall-clock fallback), unpacks all 4 stages/byte via `SleepSessionAccumulator`, persists `sleepStages` atomically, evaluates sessions once per batch/debounced flush, and publishes `syncCompletions` to auto-refresh UI tabs.
+  - `SyncCoordinator` anchors `0x42` decisecond timestamps (with host wall-clock fallback), ingests live daytime `0x80` (`green_ibi_quality`) packets into `biometric_samples` (`300...2000 ms` filter, outlier-safe adjacent-pair rMSSD), unpacks all 4 stages/byte via `SleepSessionAccumulator`, buffers live streams into 64-event atomic `saveSyncBatch` micro-batches (`streamBatchSize = 64`, flushed on threshold, 500ms idle debounce, stream close, or `async stopSync()`), and publishes `syncCompletions` to auto-refresh UI tabs.
 - **Deferred to Phase 8:**
   - Encryption at rest (`NSFileProtectionComplete` / SQLCipher), raw BLOB compaction/downsampling, pointer-safe ACK, and dedicated reader pool optimization.
 
-### Phase 5: Deterministic DSP & Biometric Evaluation Pipelines (COMPLETED FOR `v0.1-testable`)
-- **Implemented & Resolved in T3:**
-  - `SignalProcessor` (14-day EMA `alpha = 2/15`, Readiness Score, `DEC-016` Sleep Score, `vDSP` rMSSD, heuristic sleep stage fallback).
+### Phase 5: Deterministic DSP & Biometric Evaluation Pipelines (COMPLETED FOR `v0.2-testable`)
+- **Implemented & Resolved in T3 & `v0.2-testable`:**
+  - `SignalProcessor` (14-day EMA `alpha = 2/15`, Readiness Score, `DEC-016` Sleep Score, `vDSP` rMSSD, heuristic sleep stage fallback) plus live daytime `0x80` IBI mean HR + outlier-safe adjacent-pair rMSSD ingestion in `SyncCoordinator`.
   - `DailyEvaluationEngine` isolates today's AI synthesis from prior days (never copying yesterday's coaching text), tracks rolling 14-day `temperatureBaseline` EMA persisted in SQLite, and guards against daytime naps (`minimumPrimarySleepSeconds = 10_800`) overwriting primary nocturnal records.
 - **Deferred to Phase 8:**
-  - Wiring `SignalProcessor.computeRmssd` (including fixing step-1/step-2 non-adjacent outlier differencing) into live IBI (`0x44`, `0x60`) ingestion once T5 captures real ring IBI packets.
+  - Wiring `SignalProcessor.computeRmssd` (including fixing step-1/step-2 non-adjacent outlier differencing) into live nocturnal IBI (`0x44`, `0x60`) ingestion once T5 overnight captures real ring IBI packets.
   - Refining 3-axis/MAD motion decoding (`0x47`, `0x6B`, `0x72`) and integrating nocturnal rMSSD/temperature cues into the heuristic fallback (`DEC-011`).
 
 ### Phase 6: Edge AI Engine Integration (6A COMPLETED / 6B DEFERRED)
@@ -292,12 +300,12 @@ Based on reverse-engineering analysis of physical Oura Ring (Gen 3 Horizon & Her
   - [`scripts/download_model.sh`](scripts/download_model.sh) downloads `Llama-3.2-3B-Instruct-Q4_K_M.gguf` (`~2.02 GB`) for future Phase 6B work (not required to build/run `v0.1-testable`; add `curl -f` and SHA-256 verification during Phase 6B).
   - Real `llama.cpp` XCFramework/SPM integration, Metal GPU inference, optional fallback model (`Gemma-2-2B-Instruct`), and physical-device peak RAM profiling (`~1.85–2.2 GB` envelope) resume after T5 hardware triage completes.
 
-### Phase 7: Native SwiftUI Views & Interactive 60 FPS Charts (COMPLETED FOR `v0.1-testable`)
-- **Implemented & Resolved in T2–T4:**
+### Phase 7: Native SwiftUI Views & Interactive 60 FPS Charts (COMPLETED FOR `v0.2-testable`)
+- **Implemented & Resolved in T2–T4 & `v0.2-testable`:**
   - Modular `OpenRingUI` + `OpenRingApp` 4-tab shell (`ReadinessDashboardView`, `SleepArchitectureView`, `RecoveryCoachView`, `SettingsView`) with adaptive Light/Dark `Theme`, `ScoreGaugeView`, `MetricDeltaCard`, `HypnogramChartView` (SwiftUI `Charts` with stage scrubbing), and `TypewriterTextCard`.
-  - Live BLE stream fan-out in `MainTabView`, real `SleepEpisodeRecord` vitals binding in `DashboardViewModel`, auto-refresh on `syncCompletions`, and persisted hardware hypnogram rendering (`0x4B`/`0x4E`/`0x5A`) with fallback badge in `SleepArchitectureView`.
-  - Full interactive BLE management, dual Keychain-backed auth key flows, **"View Local Diagnostic Logs & Raw Packets"** inspector sheet, CSV/JSON `ShareLink` export, honest simulated AI labels, and honest offline posture copy in `SettingsView` and `RecoveryCoachView`.
-  - `Tests/OpenRingUITests/OpenRingUITests.swift` (7 Swift Testing `@Test` cases).
+  - Live BLE stream fan-out in `MainTabView` (including `BLEEngine.syncStatuses` for live `isSyncing` / `syncProgressText`), real `SleepEpisodeRecord` vitals binding in `DashboardViewModel`, auto-refresh on `syncCompletions`, and persisted hardware hypnogram rendering (`0x4B`/`0x4E`/`0x5A`) with fallback badge in `SleepArchitectureView`.
+  - Full interactive BLE management (including **`Full Re-Sync from Start (0x10)`** and 150ms write-spaced battery/firmware reads), dual Keychain-backed auth key flows, **`Temperature Samples Stored`** counter (`DatabaseStats.temperatureCount`), **"View Local Diagnostic Logs & Raw Packets"** inspector sheet, CSV/JSON `ShareLink` export, honest simulated AI labels, and honest offline posture copy in `SettingsView` and `RecoveryCoachView`.
+  - `Tests/OpenRingUITests/OpenRingUITests.swift` expanded to 9 Swift Testing `@Test` cases.
 - **Optional Future Enhancements (Post-`v0.1-testable`):**
   - Hypnogram pinch-to-zoom/pan gestures and expanding export bundles to include `temperature_telemetry`, `sleep_episodes`, and `raw_ingestion_log`.
 
@@ -320,15 +328,15 @@ Deferred until after `v0.1-testable` (T5) hardware triage completes:
 
 ## Verification Plan
 
-### Immediate Testable Milestone Checks (`v0.1-testable` / T1–T5)
-- **Swift 6 Build & Automated Test Gate (T1 — VERIFIED):** All 5 libraries, executables, and test targets compile with **0 errors / 0 warnings** under Swift `6.4.2` (`-swift-version 6`); **66 Swift Testing tests (9 suites)** and **58 `TestRunner` tests** pass (`0.72 ms` 30-day query); `OpenRing.xcodeproj` (`plutil`) and `OpenRing.xcscheme` (`xmllint`) validate cleanly without requiring `.gguf`.
-- **Virtual Ring End-to-End Flow (T5a — READY):** `MockRunner` ↔ app completes Scan → Select Ring (RSSI) → Connect → AES-128-ECB Auth (both hex key import and `0x24` provisioning) → MTU-chunked `0x10` Sync (190 events) → Battery (`0x0C`) & Firmware (`0x08`) → Disconnect, with Keychain persistence across app relaunch.
-- **Data Integrity & UI Binding Checks (T3–T4 — VERIFIED IN TESTS; T5 DEVICE CHECK READY):**
-  - Anchored `0x42` timestamps map to current dates (no 1970/1975 dates).
+### Immediate Testable Milestone Checks (`v0.2-testable` / T1–T5)
+- **Swift 6 Build & Automated Test Gate (T1 & `v0.2-testable` — VERIFIED):** All 5 libraries, executables, and test targets compile with **0 errors / 0 warnings** under Swift `6.4.4` (`.swift-version` / Xcode 27.3, `-swift-version 6`; note Swift `6.1.2` CommandLineTools fails strict concurrency on `OpenRingUI`); **88 Swift Testing tests (9 suites: `41/10/18/10/9`)** and **58 `TestRunner` tests** pass (`0.72 ms` 30-day query); `OpenRing.xcodeproj` (`plutil`) and `OpenRing.xcscheme` (`xmllint`) validate cleanly without requiring `.gguf`.
+- **Virtual Ring End-to-End Flow (T5a — VERIFIED IN TESTS / READY ON DEVICE):** `MockRunner` ↔ app completes Scan → Select Ring (RSSI) → Connect → AES-128-ECB Auth (both hex key import and `0x24`→`0x25` provisioning with auto-reauth) → MTU-chunked `0x10`→`0x11` incremental Sync (190 events) → Battery (`0x0C`→`0x0D`) & Firmware (`0x08`→`0x09` 18B) → Disconnect, with Keychain & sync-cursor persistence across app relaunch.
+- **Data Integrity & UI Binding Checks (T3–T4 & `v0.2-testable` — VERIFIED IN TESTS):**
+  - Anchored `0x42` timestamps map to current dates (no 1970/1975 dates); daytime `0x80` IBI samples populate `biometric_samples`; 64-event micro-batched streaming commits atomically without event loss.
   - 4-stage-per-byte hardware sleep packets decode and render on `HypnogramChartView` without dropping `.deep` epochs.
-  - `DailyEvaluationEngine` never copies yesterday's AI synthesis onto today; `DashboardViewModel` renders non-zero RHR, HRV, sleep efficiency, and temperature delta after sync auto-refresh.
+  - `DailyEvaluationEngine` never copies yesterday's AI synthesis onto today; `DashboardViewModel` renders non-zero RHR, HRV, sleep efficiency, and temperature delta after sync auto-refresh; `SettingsView` displays live sync progress, `Full Re-Sync from Start (0x10)`, and `Temperature Samples Stored`.
   - `LLMInferenceService` labels the simulated backend honestly, blocks background `loadModel` and `generate`, commits DB rows before stream completion, and resets `isBusy` on error.
-- **Physical Oura Ring Gen 3 Triage (T5b — READY):** Execute [`TEST_VALIDATION_GUIDE.md`](TEST_VALIDATION_GUIDE.md) and [`TESTING_WITH_RING.md`](TESTING_WITH_RING.md) on iPhone with a physical ring to capture live `[BLEEngine]` / `[SyncCoordinator]` logs and `raw_ingestion_log` tag inventory for Phase 8.
+- **Physical Oura Ring Gen 3 Triage (T5b — DAYTIME VALIDATED; OVERNIGHT SLEEP PENDING):** Daytime hardware validation completed on `oura_A038F8A7331B` (fw `2.10.4` / api `1.18.0` / boot `1.0.1` / bt `5.0.12`). Next: execute overnight sleep capture via [`TEST_VALIDATION_GUIDE.md`](TEST_VALIDATION_GUIDE.md) and [`TESTING_WITH_RING.md`](TESTING_WITH_RING.md) to verify `0x5D` / `0x4B` / sleep summary tags for Phase 8.
 
 ### Deferred Full-Implementation Benchmarks (Phase 6B & Phase 8)
 - **Database Scale Benchmark (Disk WAL):** Ingest 100,000 synthetic biometric samples into on-disk SQLite WAL (verifying `PRAGMA journal_mode == "wal"`) and assert 30-day range query latency $< 10\text{ ms}$.
