@@ -962,7 +962,9 @@ func runAllTests() async {
         try await db.saveTemperatureRecords(temps)
         
         // Evaluate
-        let (evaluation, updatedEpisode) = try await engine.evaluateSleepSession(initialEpisode)
+        let (maybeEvaluation, updatedEpisode) = try await engine.evaluateSleepSession(initialEpisode)
+        assert(maybeEvaluation != nil, "8-hour primary sleep episode must produce a DailyEvaluationRecord")
+        let evaluation = maybeEvaluation!
         
         // Verify biometric correlation
         assert(updatedEpisode.lowestHeartRate == 48, "Lowest HR should be 48 bpm")
@@ -1008,7 +1010,9 @@ func runAllTests() async {
         try await db.saveTemperatureRecords([
             TemperatureTelemetryRecord(timestamp: day1Start + 1000, rawCelsius: 33.4, baselineOffsetCelsius: 0.4)
         ])
-        let (eval1, _) = try await engine.evaluateSleepSession(day1Episode, timeZone: utc)
+        let (maybeEval1, _) = try await engine.evaluateSleepSession(day1Episode, timeZone: utc)
+        assert(maybeEval1 != nil, "Day 1 primary sleep must produce a DailyEvaluationRecord")
+        let eval1 = maybeEval1!
         assert(eval1.evaluationDate == "2024-05-08")
         assert(eval1.rhrBaseline == 50.0)
         assert(eval1.hrvBaseline == 70.0)
@@ -1029,7 +1033,9 @@ func runAllTests() async {
         try await db.saveDailyEvaluation(day1WithAI)
         
         // Re-evaluating Day 1 must preserve Day 1's own AI text
-        let (day1Reevaluated, _) = try await engine.evaluateSleepSession(day1Episode, timeZone: utc)
+        let (maybeDay1Reevaluated, _) = try await engine.evaluateSleepSession(day1Episode, timeZone: utc)
+        assert(maybeDay1Reevaluated != nil, "Day 1 re-evaluation must return a DailyEvaluationRecord")
+        let day1Reevaluated = maybeDay1Reevaluated!
         assert(day1Reevaluated.aiSynthesisMarkdown == "Day 1 unique AI synthesis.", "Same-day re-evaluation must preserve today's AI synthesis")
         assert(day1Reevaluated.aiModelTag == "simulated-mock-v0.1")
         
@@ -1058,7 +1064,9 @@ func runAllTests() async {
         try await db.saveTemperatureRecords([
             TemperatureTelemetryRecord(timestamp: day2Start + 1000, rawCelsius: 34.0, baselineOffsetCelsius: 1.0)
         ])
-        let (eval2, updatedDay2Ep) = try await engine.evaluateSleepSession(day2Episode, timeZone: utc)
+        let (maybeEval2, updatedDay2Ep) = try await engine.evaluateSleepSession(day2Episode, timeZone: utc)
+        assert(maybeEval2 != nil, "Day 2 primary sleep must produce a DailyEvaluationRecord")
+        let eval2 = maybeEval2!
         assert(eval2.evaluationDate == "2024-05-09")
         assert(eval2.aiSynthesisMarkdown == nil, "Day 2 evaluation must NOT copy yesterday's AI synthesis")
         assert(eval2.aiModelTag == nil, "Day 2 evaluation must NOT copy yesterday's AI model tag")

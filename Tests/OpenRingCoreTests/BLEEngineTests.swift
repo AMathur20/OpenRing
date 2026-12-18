@@ -808,6 +808,81 @@ struct BLEEngineTests {
         #expect(await engine2.currentSyncStatus().lastSyncedRingTimestamp == 123_456)
         #expect(await engine2.lastConnectedRingUUID() == ringUUID)
     }
+
+    @Test("GATT discovery and notify errors exit discoveringServices/authenticating into .error")
+    func testGATTErrorExitsDiscoveringServices() async {
+        let logger = DiagnosticLogger(capacity: 50)
+        let engine = BLEEngine(authKey: defaultKey, logger: logger)
+
+        // While discoveringServices, a GATT error must exit to .error instead of stalling
+        await engine.enterDiscoveringServicesForTesting()
+        #expect(await engine.state == .discoveringServices)
+        await engine.handleGATTError(context: "didDiscoverServices", error: CBError(.unknown))
+        if case .error(let msg) = await engine.state {
+            #expect(msg.contains("didDiscoverServices"))
+        } else {
+            Issue.record("Expected .error state after didDiscoverServices failure")
+        }
+
+        // While disconnected, GATT error logs without clobbering .disconnected
+        await engine.disconnect()
+        #expect(await engine.state == .disconnected)
+        await engine.handleGATTError(context: "didUpdateNotificationState(98ed0003)", error: CBError(.unknown))
+        #expect(await engine.state == .disconnected)
+
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let bleLogs = await logger.entries(subsystem: .ble)
+        #expect(bleLogs.contains { $0.level == .error && $0.message.contains("didDiscoverServices") })
+        #expect(bleLogs.contains { $0.level == .error && $0.message.contains("didUpdateNotificationState(98ed0003)") })
+    }
+
+    @Test("Ordered FIFO RX pump serializes fragmented MTU chunks and resets in exact arrival order")
+    func testFIFOOrderedNotificationQueueAndReset() async throws {
+        let engine = BLEEngine(authKey: defaultKey, logger: DiagnosticLogger(capacity: 50))
+
+        let eventsTask = Task<[RingEvent], Never> {
+            var collected: [RingEvent] = []
+            for await event in engine.events {
+                collected.append(event)
+                if collected.count == 2 {
+                    break
+                }
+            }
+            return collected
+        }
+
+        // Packet 1 (HRV, ts=1000, HR=54, rMSSD=62) split across 3 tiny chunks
+        let pkt1 = Packet(tag: 0x5D, payload: Data([0xE8, 0x03, 0x00, 0x00, 54, 62])).encode()
+        let partialOrphan = Data([0x5D, 0x10, 0x01, 0x02]) // truncated 16B frame that must be cleared by reset
+        // Packet 2 (HRV, ts=2000, HR=51, rMSSD=70) arriving after reset
+        let pkt2 = Packet(tag: 0x5D, payload: Data([0xD0, 0x07, 0x00, 0x00, 51, 70])).encode()
+
+        // Enqueue all actions synchronously (mirroring CoreBluetooth's serial centralQueue)
+        engine.enqueueIncomingNotification(Data(pkt1[0..<2]))
+        engine.enqueueIncomingNotification(Data(pkt1[2..<5]))
+        engine.enqueueIncomingNotification(Data(pkt1[5..<pkt1.count]))
+        engine.enqueueIncomingNotification(partialOrphan)
+        engine.enqueueReassemblyReset()
+        engine.enqueueIncomingNotification(Data(pkt2[0..<3]))
+        engine.enqueueIncomingNotification(Data(pkt2[3..<pkt2.count]))
+
+        await engine.flushIncomingQueueForTesting()
+
+        let received = await eventsTask.value
+        #expect(received.count == 2)
+        #expect(received[0].timestampDeciseconds == 1000)
+        #expect(received[1].timestampDeciseconds == 2000)
+        if case .hrv(let samples1) = received[0].payload {
+            #expect(samples1 == [HRVSample(averageHeartRateBpm: 54, averageRmssdMs: 62)])
+        } else {
+            Issue.record("Expected first .hrv event")
+        }
+        if case .hrv(let samples2) = received[1].payload {
+            #expect(samples2 == [HRVSample(averageHeartRateBpm: 51, averageRmssdMs: 70)])
+        } else {
+            Issue.record("Expected second .hrv event after reset")
+        }
+    }
 }
 
 private extension BLEEngine {

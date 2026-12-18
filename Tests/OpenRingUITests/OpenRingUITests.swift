@@ -405,4 +405,28 @@ struct OpenRingUITests {
         #expect(vm.totalBiometricSamples == 1)
         #expect(vm.totalTemperatureSamples == 3)
     }
+
+    // MARK: - TypewriterTextCard Markdown Tests
+
+    @Test("TypewriterTextCard.formattedAttributedText renders inline Markdown and preserves paragraph newlines")
+    func testTypewriterMarkdownRenderingAndNewlines() {
+        let raw = "Your **resting HR** is *optimal* today.\n\nProtocol: focus on `Zone 2` aerobic work."
+        let formatted = TypewriterTextCard.formattedAttributedText(for: raw)
+        let rendered = String(formatted.characters)
+
+        #expect(!rendered.contains("**"))
+        #expect(!rendered.contains("*"))
+        #expect(!rendered.contains("`"))
+        #expect(rendered == "Your resting HR is optimal today.\n\nProtocol: focus on Zone 2 aerobic work.")
+    }
+
+    @Test("TypewriterTextCard.formattedAttributedText handles partial unclosed mid-stream Markdown safely")
+    func testTypewriterPartialMidStreamMarkdownFallback() {
+        let partial = "Your **HRV is"
+        let formatted = TypewriterTextCard.formattedAttributedText(for: partial)
+        let rendered = String(formatted.characters)
+
+        #expect(!rendered.isEmpty)
+        #expect(rendered.contains("HRV is"))
+    }
 }

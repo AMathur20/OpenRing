@@ -44,7 +44,7 @@ public final class DashboardViewModel: ObservableObject {
 
     private let database: DatabaseService
     private let bleEngine: BLEEngine?
-    private var bleObservationTask: Task<Void, Never>?
+    private var bleObservationTasks: [Task<Void, Never>] = []
 
     // MARK: - Initialization
 
@@ -54,46 +54,43 @@ public final class DashboardViewModel: ObservableObject {
     }
 
     deinit {
-        bleObservationTask?.cancel()
+        for task in bleObservationTasks {
+            task.cancel()
+        }
     }
 
     // MARK: - BLE Observation
 
-    /// Subscribes to `bleEngine.states` and `bleEngine.telemetry` in a single cancellable task.
+    /// Subscribes to `bleEngine.states` and `bleEngine.telemetry` in cancellable MainActor tasks.
     /// Safe to call multiple times; subsequent calls are no-ops while already observing.
     public func startObservingBLE() {
-        guard bleObservationTask == nil, let engine = bleEngine else { return }
+        guard bleObservationTasks.isEmpty, let engine = bleEngine else { return }
 
-        bleObservationTask = Task { [weak self] in
+        let stateTask = Task { [weak self] in
             let initialState = await engine.state
-            let initialTelemetry = await engine.currentTelemetry()
-            self?.updateBLEState(initialState, battery: initialTelemetry.batteryPercent)
-
-            await withTaskGroup(of: Void.self) { group in
-                group.addTask { [weak self] in
-                    for await state in engine.states {
-                        guard !Task.isCancelled else { break }
-                        await MainActor.run {
-                            self?.updateBLEState(state)
-                        }
-                    }
-                }
-                group.addTask { [weak self] in
-                    for await telemetry in engine.telemetry {
-                        guard !Task.isCancelled else { break }
-                        await MainActor.run {
-                            self?.updateTelemetry(telemetry)
-                        }
-                    }
-                }
+            self?.updateBLEState(initialState)
+            for await state in engine.states {
+                guard !Task.isCancelled else { break }
+                self?.updateBLEState(state)
             }
         }
+        let telemetryTask = Task { [weak self] in
+            let initialTelemetry = await engine.currentTelemetry()
+            self?.updateTelemetry(initialTelemetry)
+            for await telemetry in engine.telemetry {
+                guard !Task.isCancelled else { break }
+                self?.updateTelemetry(telemetry)
+            }
+        }
+        bleObservationTasks = [stateTask, telemetryTask]
     }
 
     /// Cancels active BLE stream subscriptions.
     public func stopObservingBLE() {
-        bleObservationTask?.cancel()
-        bleObservationTask = nil
+        for task in bleObservationTasks {
+            task.cancel()
+        }
+        bleObservationTasks.removeAll()
     }
 
     // MARK: - Actions & Refresh

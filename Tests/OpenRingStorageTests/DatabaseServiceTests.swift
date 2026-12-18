@@ -458,22 +458,27 @@ struct DatabaseServiceTests {
         let generator = MockDataGenerator()
         let anchorUnix = MockDataGenerator.defaultNightStartUnixSeconds()
         let tsEvent = RingEvent.from(packet: generator.generateTimeSyncPacket(timestampDeciseconds: 1_000_000, unixSeconds: anchorUnix))
-        let sleepPacket1 = RingEvent.from(packet: generator.generateSleepPhasePacket(timestampDeciseconds: 1_000_000, stages: [.awake, .light, .deep, .deep]))
-        let sleepPacket2 = RingEvent.from(packet: generator.generateSleepPhasePacket(timestampDeciseconds: 1_012_000, stages: [.light, .rem, .rem, .awake]))
-
+        // Emit 10x 4-stage packets = 40 stages (3h 20m >= 3h minimum primary sleep) to verify debounced evaluation
+        var expectedStages: [SleepStage] = []
+        let chunkPattern: [SleepStage] = [.light, .deep, .rem, .light]
         eventContinuation.yield(tsEvent)
-        eventContinuation.yield(sleepPacket1)
-        eventContinuation.yield(sleepPacket2)
+        for chunkIdx in 0..<10 {
+            let chunkTs: UInt32 = 1_000_000 + UInt32(chunkIdx) * 12_000 // 4 epochs * 300s * 10 ds/s
+            let stages = (chunkIdx == 0) ? [.awake, .light, .deep, .deep] : chunkPattern
+            expectedStages.append(contentsOf: stages)
+            let packet = generator.generateSleepPhasePacket(timestampDeciseconds: chunkTs, stages: stages)
+            eventContinuation.yield(RingEvent.from(packet: packet))
+        }
         // Do NOT finish the stream yet — verify idle debounce flushes and emits SyncCompletionEvent!
 
         let completion = await completionTask.value
         #expect(completion != nil)
-        #expect(completion?.eventsProcessed == 3)
+        #expect(completion?.eventsProcessed == 11)
         #expect(completion?.evaluationDate != nil)
 
         let episode = try await dbService.fetchLatestSleepEpisode()
-        #expect(episode?.sleepStages == [.awake, .light, .deep, .deep, .light, .rem, .rem, .awake])
-        #expect(episode?.durationSeconds == 8 * 300)
+        #expect(episode?.sleepStages == expectedStages)
+        #expect(episode?.durationSeconds == 40 * 300)
 
         eventContinuation.finish()
         await coordinator.stopSync()
@@ -513,7 +518,8 @@ struct DatabaseServiceTests {
             sleepStages: [.light, .deep, .rem]
         )
 
-        let (day1Eval, day1Updated) = try await engine.evaluateSleepSession(day1Episode, timeZone: utc)
+        let (day1EvalOpt, day1Updated) = try await engine.evaluateSleepSession(day1Episode, timeZone: utc)
+        let day1Eval = try #require(day1EvalOpt)
         #expect(day1Eval.evaluationDate == "2026-09-15")
         #expect(day1Eval.temperatureBaseline == 33.40)
         #expect(day1Updated.temperatureDeviation == 0.0) // First night establishes baseline -> 0.0 deviation!
@@ -558,7 +564,8 @@ struct DatabaseServiceTests {
             temperatureDeviation: 0
         )
 
-        let (day2Eval, day2Updated) = try await engine.evaluateSleepSession(day2Episode, timeZone: utc)
+        let (day2EvalOpt, day2Updated) = try await engine.evaluateSleepSession(day2Episode, timeZone: utc)
+        let day2Eval = try #require(day2EvalOpt)
         #expect(day2Eval.evaluationDate == "2026-09-16")
         // Yesterday's AI text MUST NOT be copied onto Day 2
         #expect(day2Eval.aiSynthesisMarkdown == nil)
@@ -584,7 +591,8 @@ struct DatabaseServiceTests {
         )
         try await dbService.saveDailyEvaluation(day2WithAI)
 
-        let (day2ReEval, _) = try await engine.evaluateSleepSession(day2Episode, timeZone: utc)
+        let (day2ReEvalOpt, _) = try await engine.evaluateSleepSession(day2Episode, timeZone: utc)
+        let day2ReEval = try #require(day2ReEvalOpt)
         #expect(day2ReEval.aiSynthesisMarkdown == "Today's Day 2 AI summary — must be preserved on re-eval!")
         #expect(day2ReEval.aiModelTag == "simulated-mock-v0.1")
     }
@@ -614,7 +622,8 @@ struct DatabaseServiceTests {
             temperatureDeviation: 0.0
         )
 
-        let (primaryEval, _) = try await engine.evaluateSleepSession(primarySleep, timeZone: utc)
+        let (primaryEvalOpt, _) = try await engine.evaluateSleepSession(primarySleep, timeZone: utc)
+        let primaryEval = try #require(primaryEvalOpt)
         #expect(primaryEval.sleepScore >= 90)
 
         // 45-minute afternoon nap waking at 15:00 UTC on the same date
@@ -636,7 +645,8 @@ struct DatabaseServiceTests {
             temperatureDeviation: 0.2
         )
 
-        let (afterNapEval, _) = try await engine.evaluateSleepSession(nap, timeZone: utc)
+        let (afterNapEvalOpt, _) = try await engine.evaluateSleepSession(nap, timeZone: utc)
+        let afterNapEval = try #require(afterNapEvalOpt)
 
         // Primary evaluation must NOT be overwritten by the short nap's low sleep score!
         #expect(afterNapEval.sleepScore == primaryEval.sleepScore)
@@ -955,5 +965,200 @@ struct DatabaseServiceTests {
         #expect(stats.biometricCount == 1)
         let processedCount = await coordinator.eventsProcessedCount
         #expect(processedCount == 2)
+    }
+
+    // MARK: - Phase A Hardening: Minimum Primary Sleep Guard & Missing-Vitals EMA Protection
+
+    @Test("DailyEvaluationEngine skips DailyEvaluationRecord and EMA updates for <3h daytime nap synced before primary sleep")
+    func testDailyEvaluationNapBeforePrimarySleepSkipped() async throws {
+        let dbService = try DatabaseService(inMemory: true)
+        let engine = DailyEvaluationEngine(database: dbService)
+        let utc = TimeZone(secondsFromGMT: 0)!
+
+        // Day 1 (2026-09-21): Establish clean primary sleep baselines (RHR=50, HRV=70, Temp=33.50 C)
+        let day1Start = Self.utcTimestampMs(year: 2026, month: 9, day: 21, hour: 0)
+        let day1End = Self.utcTimestampMs(year: 2026, month: 9, day: 21, hour: 7)
+        try await dbService.saveBiometricSamples([
+            BiometricSampleRecord(timestamp: day1Start + 300_000, heartRateBpm: 50.0, rmssdMs: 70.0, motionIntensity: 0.0, ppgSignalQuality: 1.0)
+        ])
+        try await dbService.saveTemperatureRecords([
+            TemperatureTelemetryRecord(timestamp: day1Start + 300_000, rawCelsius: 33.50, baselineOffsetCelsius: 0.50)
+        ])
+        let day1Episode = SleepEpisodeRecord(
+            sessionId: "sleep_day1_21",
+            startTime: day1Start,
+            endTime: day1End,
+            durationSeconds: 25_200,
+            efficiencyRatio: 0.92,
+            deepSleepSeconds: 5400,
+            remSleepSeconds: 5400,
+            lightSleepSeconds: 12_600,
+            awakeSeconds: 1800,
+            lowestHeartRate: 0,
+            averageHeartRate: 0,
+            averageRmssd: 0,
+            temperatureDeviation: 0
+        )
+        let (day1EvalOpt, _) = try await engine.evaluateSleepSession(day1Episode, timeZone: utc)
+        let day1Eval = try #require(day1EvalOpt)
+        #expect(day1Eval.rhrBaseline == 50.0)
+        #expect(day1Eval.hrvBaseline == 70.0)
+        #expect(day1Eval.temperatureBaseline == 33.50)
+
+        // Day 2 (2026-09-22): 45-minute nap (2,700s < 3h) synced BEFORE any primary sleep, with noisy daytime vitals
+        let napStart = Self.utcTimestampMs(year: 2026, month: 9, day: 22, hour: 13, minute: 0)
+        let napEnd = Self.utcTimestampMs(year: 2026, month: 9, day: 22, hour: 13, minute: 45)
+        try await dbService.saveBiometricSamples([
+            BiometricSampleRecord(timestamp: napStart + 300_000, heartRateBpm: 72.0, rmssdMs: 28.0, motionIntensity: 0.0, ppgSignalQuality: 1.0)
+        ])
+        try await dbService.saveTemperatureRecords([
+            TemperatureTelemetryRecord(timestamp: napStart + 300_000, rawCelsius: 35.00, baselineOffsetCelsius: 2.00)
+        ])
+        let napEpisode = SleepEpisodeRecord(
+            sessionId: "sleep_nap_22",
+            startTime: napStart,
+            endTime: napEnd,
+            durationSeconds: 2_700,
+            efficiencyRatio: 0.80,
+            deepSleepSeconds: 0,
+            remSleepSeconds: 0,
+            lightSleepSeconds: 2_160,
+            awakeSeconds: 540,
+            lowestHeartRate: 0,
+            averageHeartRate: 0,
+            averageRmssd: 0,
+            temperatureDeviation: 0
+        )
+
+        let (napEval, updatedNap) = try await engine.evaluateSleepSession(napEpisode, timeZone: utc)
+        // Nap must NOT create a DailyEvaluationRecord
+        #expect(napEval == nil)
+        #expect(try await dbService.fetchDailyEvaluation(for: "2026-09-22") == nil)
+        // Nap's own correlated vitals ARE persisted on sleep_episodes
+        #expect(updatedNap.lowestHeartRate == 72)
+        #expect(updatedNap.averageRmssd == 28.0)
+        #expect(abs(updatedNap.temperatureDeviation - 1.50) < 0.01)
+        let persistedNap = try await dbService.fetchSleepEpisode(sessionId: "sleep_nap_22")
+        #expect(persistedNap?.lowestHeartRate == 72)
+
+        // Now sync Day 2's actual 7-hour primary sleep (25,200s >= 3h) -> must create DailyEvaluationRecord using Day 1's untainted baselines
+        let night2Start = Self.utcTimestampMs(year: 2026, month: 9, day: 22, hour: 0)
+        let night2End = Self.utcTimestampMs(year: 2026, month: 9, day: 22, hour: 7)
+        try await dbService.saveBiometricSamples([
+            BiometricSampleRecord(timestamp: night2Start + 300_000, heartRateBpm: 52.0, rmssdMs: 68.0, motionIntensity: 0.0, ppgSignalQuality: 1.0)
+        ])
+        try await dbService.saveTemperatureRecords([
+            TemperatureTelemetryRecord(timestamp: night2Start + 300_000, rawCelsius: 33.50, baselineOffsetCelsius: 0.50)
+        ])
+        let primary2Episode = SleepEpisodeRecord(
+            sessionId: "sleep_primary_22",
+            startTime: night2Start,
+            endTime: night2End,
+            durationSeconds: 25_200,
+            efficiencyRatio: 0.92,
+            deepSleepSeconds: 5400,
+            remSleepSeconds: 5400,
+            lightSleepSeconds: 12_600,
+            awakeSeconds: 1800,
+            lowestHeartRate: 0,
+            averageHeartRate: 0,
+            averageRmssd: 0,
+            temperatureDeviation: 0
+        )
+
+        let (day2EvalOpt, _) = try await engine.evaluateSleepSession(primary2Episode, timeZone: utc)
+        let day2Eval = try #require(day2EvalOpt)
+        #expect(day2Eval.evaluationDate == "2026-09-22")
+        let expectedRhr = SignalProcessor.updateExponentialMovingAverage(currentBaseline: 50.0, newDailyValue: 52.0, windowDays: 14.0)
+        let expectedHrv = SignalProcessor.updateExponentialMovingAverage(currentBaseline: 70.0, newDailyValue: 68.0, windowDays: 14.0)
+        #expect(abs(day2Eval.rhrBaseline - expectedRhr) < 0.0001)
+        #expect(abs(day2Eval.hrvBaseline - expectedHrv) < 0.0001)
+        #expect(day2Eval.temperatureBaseline == 33.50)
+    }
+
+    @Test("DailyEvaluationEngine carries forward prior 14-day EMA baselines unchanged when nocturnal biometrics/temps are empty")
+    func testDailyEvaluationEmptyBiometricsPreservesPriorBaselines() async throws {
+        let dbService = try DatabaseService(inMemory: true)
+        let engine = DailyEvaluationEngine(database: dbService)
+        let utc = TimeZone(secondsFromGMT: 0)!
+
+        // Case A: First-ever night with zero temps must NOT synthesize fake 33.0 temperatureBaseline
+        let day0Start = Self.utcTimestampMs(year: 2026, month: 9, day: 24, hour: 0)
+        let day0End = Self.utcTimestampMs(year: 2026, month: 9, day: 24, hour: 7)
+        let day0Episode = SleepEpisodeRecord(
+            sessionId: "sleep_day0_no_vitals",
+            startTime: day0Start,
+            endTime: day0End,
+            durationSeconds: 25_200,
+            efficiencyRatio: 0.90,
+            deepSleepSeconds: 5400,
+            remSleepSeconds: 5400,
+            lightSleepSeconds: 12_600,
+            awakeSeconds: 1800,
+            lowestHeartRate: 0,
+            averageHeartRate: 0,
+            averageRmssd: 0,
+            temperatureDeviation: 0
+        )
+        let (day0EvalOpt, _) = try await engine.evaluateSleepSession(day0Episode, timeZone: utc)
+        let day0Eval = try #require(day0EvalOpt)
+        #expect(day0Eval.temperatureBaseline == nil)
+
+        // Case B: Day 1 establishes real baselines (RHR=49, HRV=74, Temp=33.62 C)
+        let day1Start = Self.utcTimestampMs(year: 2026, month: 9, day: 25, hour: 0)
+        let day1End = Self.utcTimestampMs(year: 2026, month: 9, day: 25, hour: 7)
+        try await dbService.saveBiometricSamples([
+            BiometricSampleRecord(timestamp: day1Start + 300_000, heartRateBpm: 49.0, rmssdMs: 74.0, motionIntensity: 0.0, ppgSignalQuality: 1.0)
+        ])
+        try await dbService.saveTemperatureRecords([
+            TemperatureTelemetryRecord(timestamp: day1Start + 300_000, rawCelsius: 33.62, baselineOffsetCelsius: 0.62)
+        ])
+        let day1Episode = SleepEpisodeRecord(
+            sessionId: "sleep_day1_real",
+            startTime: day1Start,
+            endTime: day1End,
+            durationSeconds: 25_200,
+            efficiencyRatio: 0.92,
+            deepSleepSeconds: 5400,
+            remSleepSeconds: 5400,
+            lightSleepSeconds: 12_600,
+            awakeSeconds: 1800,
+            lowestHeartRate: 0,
+            averageHeartRate: 0,
+            averageRmssd: 0,
+            temperatureDeviation: 0
+        )
+        let (day1EvalOpt, _) = try await engine.evaluateSleepSession(day1Episode, timeZone: utc)
+        let day1Eval = try #require(day1EvalOpt)
+        let day1RhrBase = day1Eval.rhrBaseline
+        let day1HrvBase = day1Eval.hrvBaseline
+        let day1TempBase = try #require(day1Eval.temperatureBaseline)
+        #expect(abs(day1TempBase - 33.62) < 0.0001)
+
+        // Day 2: Primary sleep episode arrives with ZERO nocturnal biometrics and ZERO temperatures in DB
+        let day2Start = Self.utcTimestampMs(year: 2026, month: 9, day: 26, hour: 0)
+        let day2End = Self.utcTimestampMs(year: 2026, month: 9, day: 26, hour: 7)
+        let day2Episode = SleepEpisodeRecord(
+            sessionId: "sleep_day2_empty_vitals",
+            startTime: day2Start,
+            endTime: day2End,
+            durationSeconds: 25_200,
+            efficiencyRatio: 0.91,
+            deepSleepSeconds: 5400,
+            remSleepSeconds: 5400,
+            lightSleepSeconds: 12_600,
+            awakeSeconds: 1800,
+            lowestHeartRate: 0,
+            averageHeartRate: 0,
+            averageRmssd: 0,
+            temperatureDeviation: 0
+        )
+        let (day2EvalOpt, _) = try await engine.evaluateSleepSession(day2Episode, timeZone: utc)
+        let day2Eval = try #require(day2EvalOpt)
+
+        // All three 14-day baselines MUST carry forward unchanged (never pulled toward 60.0 / 45.0 / 33.0!)
+        #expect(day2Eval.rhrBaseline == day1RhrBase)
+        #expect(day2Eval.hrvBaseline == day1HrvBase)
+        #expect(day2Eval.temperatureBaseline == day1TempBase)
     }
 }

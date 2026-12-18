@@ -8,32 +8,34 @@ public enum SignalProcessor {
     
     /// Computes Root Mean Square of Successive Differences (rMSSD) in milliseconds from an IBI series.
     /// Applies physiological artifact filtering: rejecting beats < 350ms or > 1800ms, and inter-beat jumps > 300ms.
+    /// Successive differences are computed strictly across originally adjacent valid beats so dropped outliers
+    /// never create artificial beat-to-beat differences.
     public static func computeRmssd(ibiSeries: [Double]) -> Double? {
-        // Step 1: Physiological sanity filter (350ms to 1800ms corresponds to ~33 bpm to ~171 bpm)
-        var validIBIs: [Double] = []
-        for ibi in ibiSeries {
-            if ibi >= 350.0 && ibi <= 1800.0 {
-                validIBIs.append(ibi)
-            }
-        }
-        
-        guard validIBIs.count >= 3 else { return nil }
-        
-        // Step 2: Compute successive differences with artifact rejection (|diff| <= 300ms)
+        guard ibiSeries.count >= 2 else { return nil }
+
+        let validRange: ClosedRange<Double> = 350.0...1800.0
+
+        // Step 1: Compute successive differences strictly across originally adjacent valid beats
         var diffSquared: [Double] = []
-        for i in 0..<(validIBIs.count - 1) {
-            let diff = validIBIs[i + 1] - validIBIs[i]
+        diffSquared.reserveCapacity(ibiSeries.count - 1)
+        for i in 0..<(ibiSeries.count - 1) {
+            let current = ibiSeries[i]
+            let next = ibiSeries[i + 1]
+            guard validRange.contains(current), validRange.contains(next) else {
+                continue
+            }
+            let diff = next - current
             if abs(diff) <= 300.0 {
                 diffSquared.append(diff * diff)
             }
         }
-        
+
         guard !diffSquared.isEmpty else { return nil }
-        
-        // Step 3: Mean of squared differences
+
+        // Step 2: Mean of squared differences via Accelerate vDSP
         var meanSquare: Double = 0.0
         vDSP_meanvD(diffSquared, 1, &meanSquare, vDSP_Length(diffSquared.count))
-        
+
         return sqrt(meanSquare)
     }
     

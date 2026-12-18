@@ -413,7 +413,9 @@ public actor SyncCoordinator {
         if !episodesToPersist.isEmpty {
             for episode in episodesToPersist {
                 let (eval, _) = try await evaluationEngine.evaluateSleepSession(episode)
-                latestEvaluation = eval
+                if let eval = eval {
+                    latestEvaluation = eval
+                }
             }
         } else if !biometrics.isEmpty || !temperatures.isEmpty {
             latestEvaluation = try await evaluationEngine.evaluateLatestSession()

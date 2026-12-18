@@ -96,6 +96,12 @@ public actor BLEEngine {
         var lastBytesRemaining: UInt32? = nil
     }
 
+    private enum IncomingBLEAction: Sendable {
+        case notification(Data)
+        case reset
+        case barrier(CheckedContinuation<Void, Never>)
+    }
+
     // MARK: - State & Dependencies
 
     public private(set) var state: BLEConnectionState = .disconnected
@@ -125,10 +131,12 @@ public actor BLEEngine {
     private var isNotifyEnabled: Bool = false
     private var didStartAuthForConnection: Bool = false
 
-    // Background Tasks & Pagination
+    // Background Tasks, Ordered RX Pump & Pagination
     private var scanTimeoutTask: Task<Void, Never>?
     private var paginationIdleTask: Task<Void, Never>?
     private var paginationState = HistoryPaginationState()
+    private let incomingActionContinuation: AsyncStream<IncomingBLEAction>.Continuation
+    private var incomingActionPumpTask: Task<Void, Never>?
 
     // Test hooks (internal for @testable unit tests)
     internal var testWriteHandler: (@Sendable (Data) -> Void)?
@@ -216,11 +224,20 @@ public actor BLEEngine {
         var syncCont: AsyncStream<HistorySyncStatus>.Continuation?
         self.syncStatuses = AsyncStream { syncCont = $0 }
         self.syncStatusContinuation = syncCont
+
+        let (incomingStream, incomingCont) = AsyncStream.makeStream(of: IncomingBLEAction.self)
+        self.incomingActionContinuation = incomingCont
+        self.incomingActionPumpTask = nil
+        Task { [weak self] in
+            await self?.startIncomingActionPump(stream: incomingStream)
+        }
     }
 
     deinit {
         scanTimeoutTask?.cancel()
         paginationIdleTask?.cancel()
+        incomingActionContinuation.finish()
+        incomingActionPumpTask?.cancel()
         stateContinuation?.finish()
         eventContinuation?.finish()
         discoveryContinuation?.finish()
@@ -372,9 +389,7 @@ public actor BLEEngine {
         cancelPagination(reason: "disconnect")
         bridge?.disconnect()
         clearPeripheralState()
-        Task {
-            await reassemblyEngine.reset()
-        }
+        enqueueReassemblyReset()
         log(.info, "Disconnected from ring")
         updateState(.disconnected)
     }
@@ -559,9 +574,7 @@ public actor BLEEngine {
         scanTimeoutTask = nil
         cancelPagination(reason: "peripheral_disconnected")
         clearPeripheralState()
-        Task {
-            await reassemblyEngine.reset()
-        }
+        enqueueReassemblyReset()
         if let error = error {
             let cbCode: CBError.Code?
             if let cbError = error as? CBError {
@@ -639,6 +652,51 @@ public actor BLEEngine {
         }
     }
 
+    internal func handleGATTError(context: String, error: any Error) {
+        log(.error, "GATT error (\(context)): \(error.localizedDescription)")
+        if state == .discoveringServices || state == .authenticating {
+            updateState(.error("GATT error (\(context)): \(error.localizedDescription)"))
+        }
+    }
+
+    /// Enqueues an incoming BLE notification chunk synchronously onto the strict-FIFO ordered RX stream.
+    internal nonisolated func enqueueIncomingNotification(_ data: Data) {
+        incomingActionContinuation.yield(.notification(data))
+    }
+
+    /// Enqueues a reassembly buffer reset onto the strict-FIFO ordered RX stream.
+    internal nonisolated func enqueueReassemblyReset() {
+        incomingActionContinuation.yield(.reset)
+    }
+
+    /// Awaits completion of all previously enqueued FIFO RX actions (for deterministic unit testing).
+    internal func flushIncomingQueueForTesting() async {
+        await withCheckedContinuation { continuation in
+            incomingActionContinuation.yield(.barrier(continuation))
+        }
+    }
+
+    private func startIncomingActionPump(stream: AsyncStream<IncomingBLEAction>) {
+        guard incomingActionPumpTask == nil else { return }
+        incomingActionPumpTask = Task { [weak self] in
+            for await action in stream {
+                guard let self else { break }
+                await self.drainIncomingAction(action)
+            }
+        }
+    }
+
+    private func drainIncomingAction(_ action: IncomingBLEAction) async {
+        switch action {
+        case .notification(let data):
+            await handleIncomingNotification(data: data)
+        case .reset:
+            await reassemblyEngine.reset()
+        case .barrier(let continuation):
+            continuation.resume()
+        }
+    }
+
     public func handleIncomingNotification(data: Data) async {
         let packets = await reassemblyEngine.ingestChunk(data)
         for packet in packets {
@@ -660,6 +718,10 @@ public actor BLEEngine {
         scanTimeoutTask = nil
         updateState(.scanning)
         scheduleScanTimeout(timeoutSeconds: timeoutSeconds)
+    }
+
+    internal func enterDiscoveringServicesForTesting() {
+        updateState(.discoveringServices)
     }
 
     // MARK: - Packet Processing & Pagination
@@ -1276,6 +1338,12 @@ private final class BLECentralBridge: NSObject, CBCentralManagerDelegate, CBPeri
     // MARK: - CBPeripheralDelegate
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: (any Error)?) {
+        if let error {
+            Task { [weak engine] in
+                await engine?.handleGATTError(context: "didDiscoverServices", error: error)
+            }
+            return
+        }
         guard let services = peripheral.services else { return }
         for service in services {
             if service.uuid == GATTConstants.serviceUUID {
@@ -1289,12 +1357,26 @@ private final class BLECentralBridge: NSObject, CBCentralManagerDelegate, CBPeri
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: (any Error)?) {
+        if let error {
+            let uuid = service.uuid.uuidString
+            Task { [weak engine] in
+                await engine?.handleGATTError(context: "didDiscoverCharacteristics(\(uuid))", error: error)
+            }
+            return
+        }
         Task { [weak engine] in
             await engine?.handleDiscoveredCharacteristics(service: service)
         }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: (any Error)?) {
+        if let error {
+            let uuid = characteristic.uuid.uuidString
+            Task { [weak engine] in
+                await engine?.handleGATTError(context: "didUpdateNotificationState(\(uuid))", error: error)
+            }
+            return
+        }
         Task { [weak engine] in
             await engine?.handleNotificationStateUpdated(characteristic: characteristic)
         }
@@ -1308,16 +1390,26 @@ private final class BLECentralBridge: NSObject, CBCentralManagerDelegate, CBPeri
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: (any Error)?) {
+        if let error {
+            let uuid = characteristic.uuid.uuidString
+            Task { [weak engine] in
+                await engine?.handleDidWriteValue(characteristicUUID: "read/notify:\(uuid)", error: error)
+            }
+            return
+        }
         guard let data = characteristic.value, !data.isEmpty else { return }
         let uuid = characteristic.uuid
-        Task { [weak engine] in
-            if uuid == GATTConstants.batteryLevelUUID {
+        if uuid == GATTConstants.batteryLevelUUID {
+            Task { [weak engine] in
                 await engine?.handleGATTBatteryLevel(data: data)
-            } else if uuid == GATTConstants.firmwareRevisionUUID {
-                await engine?.handleGATTFirmwareRevision(data: data)
-            } else {
-                await engine?.handleIncomingNotification(data: data)
             }
+        } else if uuid == GATTConstants.firmwareRevisionUUID {
+            Task { [weak engine] in
+                await engine?.handleGATTFirmwareRevision(data: data)
+            }
+        } else {
+            // Enqueue synchronously on CoreBluetooth's serial centralQueue for strict FIFO MTU chunk ordering
+            engine?.enqueueIncomingNotification(data)
         }
     }
 }

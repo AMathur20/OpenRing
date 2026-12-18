@@ -19,15 +19,29 @@ struct DspMathTests {
         }
     }
     
-    @Test("Artifact filtering in rMSSD computation")
-    func testRmssdArtifactRejection() {
-        // Series with an extreme motion jump (e.g. 2500ms and 150ms impossible intervals)
+    @Test("Artifact filtering in rMSSD computation excludes non-adjacent beats across outliers")
+    func testRmssdArtifactRejection() throws {
+        // Only (1000, 1020) [+20] and (1010, 990) [-20] are originally adjacent valid beats -> exact rMSSD = 20.0
+        // (Compacting out 150/2500 first would falsely include (1020, 1010) [-10] and yield sqrt(300) ≈ 17.32.)
         let dirtySeries: [Double] = [
             1000.0, 1020.0, 150.0, 2500.0, 1010.0, 990.0
         ]
-        
-        let rmssd = SignalProcessor.computeRmssd(ibiSeries: dirtySeries)
-        #expect(rmssd != nil)
+        let rmssd = try #require(SignalProcessor.computeRmssd(ibiSeries: dirtySeries))
+        #expect(abs(rmssd - 20.0) < 0.0001)
+
+        // Two valid clusters separated by an outlier with a 140ms inter-cluster gap (<= 300ms threshold):
+        // intra-cluster diffs are both +10ms -> exact rMSSD must be 10.0 (NOT ~81.24 from differencing 810 & 950).
+        let clusteredSeries: [Double] = [
+            800.0, 810.0, 2500.0, 950.0, 960.0
+        ]
+        let clusteredRmssd = try #require(SignalProcessor.computeRmssd(ibiSeries: clusteredSeries))
+        #expect(abs(clusteredRmssd - 10.0) < 0.0001)
+
+        // No two valid beats are originally adjacent -> must return nil
+        let isolatedValidBeats: [Double] = [
+            800.0, 2500.0, 810.0, 150.0, 820.0
+        ]
+        #expect(SignalProcessor.computeRmssd(ibiSeries: isolatedValidBeats) == nil)
     }
     
     @Test("Exponential Moving Average 14-day update")

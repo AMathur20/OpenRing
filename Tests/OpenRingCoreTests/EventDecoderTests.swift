@@ -69,5 +69,55 @@ struct EventDecoderTests {
             Issue.record("Expected .sleepPhases payload")
         }
     }
+
+    @Test("Decode Ring Start (Tag 0x41) safely handles non-zero startIndex Data slice")
+    func testDecodeRingStartWithNonZeroStartIndexSlice() {
+        // 2-byte prefix followed by [u32 LE reason=1][u8 unknown=0][fw 2.10.4]
+        let raw = Data([0xFF, 0xEE, 0x01, 0x00, 0x00, 0x00, 0x00, 2, 10, 4])
+        let slice = raw[2...]
+        #expect(slice.startIndex == 2)
+
+        let (name, payload) = RingEvent.decodeEventBody(tag: 0x41, body: slice)
+        #expect(name == "ring_start")
+        #expect(payload == .ringStart(reason: 1, firmware: "2.10.4"))
+    }
+
+    @Test("Decode Green IBI + Quality (Tag 0x80) from real Gen 3 captured payload")
+    func testDecodeGreenIBI0x80() {
+        // Real captured Gen 3 0x80 body: 7 pairs -> IBIs [854, 829, 871, 879, 916, 877, 890], quality [1...]
+        let body = Data([0x6A, 0x0E, 0x67, 0x0D, 0x6C, 0x0F, 0x6D, 0x0F, 0x72, 0x0C, 0x6D, 0x0D, 0x6F, 0x0A])
+        let (name, payload) = RingEvent.decodeEventBody(tag: 0x80, body: body)
+        #expect(name == "green_ibi_quality")
+        #expect(payload == .interBeatIntervals(
+            ibiMs: [854, 829, 871, 879, 916, 877, 890],
+            quality: [1, 1, 1, 1, 1, 1, 1]
+        ))
+    }
+
+    @Test("Odd-length payloads for 0x46, 0x5D, and 0x80 decode all complete pairs instead of dropping packet")
+    func testOddLengthPayloadsDecodeCompletePairs() {
+        // 0x46 Temperature: 2 valid Int16 LE pairs (33.50 C, 34.12 C) + 1 trailing odd byte
+        var tempBody = Data()
+        var t1: Int16 = 3350
+        var t2: Int16 = 3412
+        withUnsafeBytes(of: &t1) { tempBody.append(contentsOf: $0) }
+        withUnsafeBytes(of: &t2) { tempBody.append(contentsOf: $0) }
+        tempBody.append(0xFF)
+        let (_, tempPayload) = RingEvent.decodeEventBody(tag: 0x46, body: tempBody)
+        #expect(tempPayload == .temperature(temperaturesCelsius: [33.5, 34.12]))
+
+        // 0x5D HRV: 2 valid pairs + 1 trailing odd byte
+        let hrvBody = Data([54, 62, 52, 68, 0x99])
+        let (_, hrvPayload) = RingEvent.decodeEventBody(tag: 0x5D, body: hrvBody)
+        #expect(hrvPayload == .hrv(samples: [
+            HRVSample(averageHeartRateBpm: 54, averageRmssdMs: 62),
+            HRVSample(averageHeartRateBpm: 52, averageRmssdMs: 68)
+        ]))
+
+        // 0x80 Green IBI: 2 valid pairs + 1 trailing odd byte
+        let ibiBody = Data([0x6A, 0x0E, 0x67, 0x0D, 0xAA])
+        let (_, ibiPayload) = RingEvent.decodeEventBody(tag: 0x80, body: ibiBody)
+        #expect(ibiPayload == .interBeatIntervals(ibiMs: [854, 829], quality: [1, 1]))
+    }
 }
 

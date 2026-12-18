@@ -76,17 +76,11 @@ public struct TypewriterTextCard: View {
                 .frame(maxWidth: .infinity, minHeight: 120)
                 .padding(.vertical, 8)
             } else {
-                Text(text)
+                renderedBodyText
                     .font(.body)
                     .lineSpacing(5)
                     .foregroundColor(.primary)
                     .textSelection(.enabled)
-
-                if isStreaming {
-                    Text("▎")
-                        .font(.body)
-                        .foregroundColor(Theme.nominal)
-                }
             }
 
             Divider()
@@ -112,5 +106,27 @@ public struct TypewriterTextCard: View {
             RoundedRectangle(cornerRadius: 16)
                 .stroke(Theme.cardBorder, lineWidth: 1)
         )
+    }
+
+    /// Parses inline Markdown (`**bold**`, `*italic*`, `` `code` ``) while preserving paragraph breaks,
+    /// falling back safely to plain text if partial mid-stream syntax cannot be parsed.
+    public nonisolated static func formattedAttributedText(for raw: String) -> AttributedString {
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace
+        )
+        if let parsed = try? AttributedString(markdown: raw, options: options) {
+            return parsed
+        }
+        return AttributedString(raw)
+    }
+
+    private var renderedBodyText: Text {
+        let formatted = Self.formattedAttributedText(for: text)
+        if isStreaming {
+            var cursor = AttributedString(" ▎")
+            cursor.foregroundColor = Theme.nominal
+            return Text(formatted + cursor)
+        }
+        return Text(formatted)
     }
 }

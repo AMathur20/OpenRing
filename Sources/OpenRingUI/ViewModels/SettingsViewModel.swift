@@ -81,7 +81,7 @@ public final class SettingsViewModel: ObservableObject {
     private let syncCoordinator: SyncCoordinator?
     private let inferenceService: LLMInferenceService?
     private let diagnosticLogger: DiagnosticLogger
-    private var bleObservationTask: Task<Void, Never>?
+    private var bleObservationTasks: [Task<Void, Never>] = []
 
     // MARK: - Initialization
 
@@ -102,7 +102,9 @@ public final class SettingsViewModel: ObservableObject {
     }
 
     deinit {
-        bleObservationTask?.cancel()
+        for task in bleObservationTasks {
+            task.cancel()
+        }
     }
 
     // MARK: - Lifecycle & Data Loading
@@ -154,57 +156,47 @@ public final class SettingsViewModel: ObservableObject {
 
     /// Subscribes to `bleEngine.states`, `bleEngine.discoveredRings`, `bleEngine.telemetry`, and `bleEngine.syncStatuses`.
     public func startObservingBLE() {
-        guard bleObservationTask == nil, let engine = bleEngine else { return }
+        guard bleObservationTasks.isEmpty, let engine = bleEngine else { return }
 
-        bleObservationTask = Task { [weak self] in
+        let stateTask = Task { [weak self] in
             let initialState = await engine.state
-            let initialTelemetry = await engine.currentTelemetry()
-            let initialSyncStatus = await engine.currentSyncStatus()
             self?.updateBLEState(initialState)
-            self?.updateTelemetry(initialTelemetry)
-            self?.updateSyncStatus(initialSyncStatus)
-
-            await withTaskGroup(of: Void.self) { group in
-                group.addTask { [weak self] in
-                    for await state in engine.states {
-                        guard !Task.isCancelled else { break }
-                        await MainActor.run {
-                            self?.updateBLEState(state)
-                        }
-                    }
-                }
-                group.addTask { [weak self] in
-                    for await ring in engine.discoveredRings {
-                        guard !Task.isCancelled else { break }
-                        await MainActor.run {
-                            self?.recordDiscoveredRing(ring)
-                        }
-                    }
-                }
-                group.addTask { [weak self] in
-                    for await telemetry in engine.telemetry {
-                        guard !Task.isCancelled else { break }
-                        await MainActor.run {
-                            self?.updateTelemetry(telemetry)
-                        }
-                    }
-                }
-                group.addTask { [weak self] in
-                    for await syncStatus in engine.syncStatuses {
-                        guard !Task.isCancelled else { break }
-                        await MainActor.run {
-                            self?.updateSyncStatus(syncStatus)
-                        }
-                    }
-                }
+            for await state in engine.states {
+                guard !Task.isCancelled else { break }
+                self?.updateBLEState(state)
             }
         }
+        let discoveryTask = Task { [weak self] in
+            for await ring in engine.discoveredRings {
+                guard !Task.isCancelled else { break }
+                self?.recordDiscoveredRing(ring)
+            }
+        }
+        let telemetryTask = Task { [weak self] in
+            let initialTelemetry = await engine.currentTelemetry()
+            self?.updateTelemetry(initialTelemetry)
+            for await telemetry in engine.telemetry {
+                guard !Task.isCancelled else { break }
+                self?.updateTelemetry(telemetry)
+            }
+        }
+        let syncStatusTask = Task { [weak self] in
+            let initialSyncStatus = await engine.currentSyncStatus()
+            self?.updateSyncStatus(initialSyncStatus)
+            for await syncStatus in engine.syncStatuses {
+                guard !Task.isCancelled else { break }
+                self?.updateSyncStatus(syncStatus)
+            }
+        }
+        bleObservationTasks = [stateTask, discoveryTask, telemetryTask, syncStatusTask]
     }
 
     /// Cancels active BLE stream subscriptions.
     public func stopObservingBLE() {
-        bleObservationTask?.cancel()
-        bleObservationTask = nil
+        for task in bleObservationTasks {
+            task.cancel()
+        }
+        bleObservationTasks.removeAll()
     }
 
     /// Deduplicates discovered rings by `id`, updating RSSI and name in place.

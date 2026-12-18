@@ -19,7 +19,10 @@ public struct RingEvent: Sendable, Equatable {
         self.payload = payload
     }
     
-    /// Returns the approximate date computed from the timestamp (if aligned with Unix epoch).
+    /// Raw uptime offset computed naively from `timestampDeciseconds` relative to Unix epoch (1970).
+    /// Oura ring timestamps are deciseconds since ring boot/epoch, not Unix epoch; prefer
+    /// `anchoredTimestampMs(anchorRingDeciseconds:anchorUnixSeconds:)` with a `0x42` time-sync anchor.
+    @available(*, deprecated, message: "Ring timestamps are deciseconds since ring epoch, not Unix epoch. Use anchoredTimestampMs(anchorRingDeciseconds:anchorUnixSeconds:) with a 0x42 time_sync anchor.")
     public var timestampDate: Date {
         // Ring deciseconds are 100ms units
         let seconds = Double(timestampDeciseconds) / 10.0
@@ -66,7 +69,8 @@ public struct RingEvent: Sendable, Equatable {
             let reason: UInt32 = body.count >= 4 ? body.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).littleEndian } : 0
             var fwString = "unknown"
             if body.count >= 8 {
-                fwString = "\(body[5]).\(body[6]).\(body[7])"
+                let base = body.startIndex
+                fwString = "\(body[base + 5]).\(body[base + 6]).\(body[base + 7])"
             }
             return ("ring_start", .ringStart(reason: reason, firmware: fwString))
             
@@ -76,9 +80,9 @@ public struct RingEvent: Sendable, Equatable {
             return ("time_sync", .timeSync(unixSeconds: unix))
             
         case 0x46, 0x69, 0x75:
-            // Temperatures: series of i16 LE centi-Celsius
+            // Temperatures: series of i16 LE centi-Celsius (decodes all complete 2-byte pairs)
             var temps: [Double] = []
-            if body.count >= 2 && body.count % 2 == 0 {
+            if body.count >= 2 {
                 body.withUnsafeBytes { ptr in
                     let count = body.count / 2
                     for i in 0..<count {
@@ -94,9 +98,9 @@ public struct RingEvent: Sendable, Equatable {
             return (name, .temperature(temperaturesCelsius: temps))
             
         case 0x5D:
-            // HRV: pairs of (u8 avg_hr, u8 avg_rmssd) per 5-minute interval
+            // HRV: pairs of (u8 avg_hr, u8 avg_rmssd) per 5-minute interval (decodes all complete 2-byte pairs)
             var samples: [HRVSample] = []
-            if body.count >= 2 && body.count % 2 == 0 {
+            if body.count >= 2 {
                 var i = body.startIndex
                 while i + 1 < body.endIndex {
                     let hr = body[i]
@@ -123,7 +127,7 @@ public struct RingEvent: Sendable, Equatable {
             // Green IBI + quality: pairs of bytes (ibi_ms = (b1 & 7) | (b0 << 3), q = (b1 >> 3) & 3)
             var ibis: [UInt16] = []
             var qualities: [UInt8] = []
-            if body.count >= 2 && body.count % 2 == 0 {
+            if body.count >= 2 {
                 var i = body.startIndex
                 while i + 1 < body.endIndex {
                     let b0 = body[i]

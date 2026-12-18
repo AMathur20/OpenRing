@@ -27,12 +27,15 @@ public actor DailyEvaluationEngine {
 
     // MARK: - Evaluation Pipeline
 
-    /// Evaluates a specific sleep episode, updating its biometrics and persisting a `DailyEvaluationRecord`.
+    /// Evaluates a specific sleep episode, updating its correlated biometrics in `sleep_episodes` and
+    /// persisting a `DailyEvaluationRecord` if the episode qualifies as primary sleep (`>= minimumPrimarySleepSeconds`).
+    /// For shorter daytime naps (`< minimumPrimarySleepSeconds`), the nap record is still updated in `sleep_episodes`,
+    /// but `daily_evaluations` and 14-day EMA baselines are left untouched (returning `existingToday` or `nil`).
     @discardableResult
     public func evaluateSleepSession(
         _ episode: SleepEpisodeRecord,
         timeZone: TimeZone = .current
-    ) async throws -> (evaluation: DailyEvaluationRecord, updatedEpisode: SleepEpisodeRecord) {
+    ) async throws -> (evaluation: DailyEvaluationRecord?, updatedEpisode: SleepEpisodeRecord) {
         // 1. Determine wake-up evaluation date (DEC-016) and load prior/same-day evaluation context
         let evalDate = Self.calculateWakeDate(forEndTimeMs: episode.endTime, timeZone: timeZone)
         let priorEvaluation = try await database.fetchLatestDailyEvaluation(before: evalDate)
@@ -59,10 +62,11 @@ public actor DailyEvaluationEngine {
             }
         }
 
-        // Compute nocturnal skin temperature deviation against rolling 14-day EMA baseline
+        // Compute nocturnal skin temperature deviation against rolling 14-day EMA baseline.
+        // When no raw temperatures are present in the sleep window, carry forward priorTempBaseline unchanged.
         let priorTempBaseline = priorEvaluation?.temperatureBaseline
         let validRawTemps = temps.map(\.rawCelsius).filter { $0 > 0 }
-        let updatedTempBaseline: Double
+        let updatedTempBaseline: Double?
         var tempDev = episode.temperatureDeviation
 
         if !validRawTemps.isEmpty {
@@ -77,9 +81,9 @@ public actor DailyEvaluationEngine {
         } else if !temps.isEmpty {
             let meanOffset = temps.map(\.baselineOffsetCelsius).reduce(0.0, +) / Double(temps.count)
             tempDev = round(meanOffset * 100.0) / 100.0
-            updatedTempBaseline = priorTempBaseline ?? 33.0
+            updatedTempBaseline = priorTempBaseline
         } else {
-            updatedTempBaseline = priorTempBaseline ?? 33.0
+            updatedTempBaseline = priorTempBaseline
         }
 
         // 4. Update the sleep episode with correlated biometrics (preserving hardware sleepStages)
@@ -101,7 +105,13 @@ public actor DailyEvaluationEngine {
         )
         try await database.saveSleepEpisode(updatedEpisode)
 
-        // 5. Guard primary daily evaluation against shorter daytime naps on the same calendar date
+        // 5a. Enforce minimum primary sleep duration (3 hours) so short daytime naps never create
+        //     a daily evaluation or pollute 14-day RHR/HRV/temperature EMA baselines.
+        if updatedEpisode.durationSeconds < Self.minimumPrimarySleepSeconds {
+            return (existingToday, updatedEpisode)
+        }
+
+        // 5b. Guard primary daily evaluation against shorter secondary episodes on the same calendar date
         if let existingToday = existingToday,
            let primaryForDate = try await database.fetchSleepEpisode(forDate: evalDate, timeZone: timeZone),
            primaryForDate.sessionId != updatedEpisode.sessionId,
@@ -117,20 +127,38 @@ public actor DailyEvaluationEngine {
             remSleepSeconds: updatedEpisode.remSleepSeconds
         )
 
-        // 7. Update 14-day EMA baselines from prior evaluation
-        let nightlyRhr = (lowestHr > 0) ? Double(lowestHr) : (avgHr > 0 ? avgHr : 60.0)
-        let nightlyHrv = (avgRmssd > 0) ? avgRmssd : 45.0
+        // 7. Update 14-day EMA baselines from prior evaluation only when actual nocturnal vitals exist.
+        //    When biometrics are absent, carry forward priorEvaluation baselines unchanged (falling back
+        //    to 60.0 bpm / 45.0 ms only when no prior baseline exists).
+        let hasHr = (lowestHr > 0 || avgHr > 0)
+        let nightlyRhr: Double
+        let updatedRhrBaseline: Double
+        if hasHr {
+            nightlyRhr = (lowestHr > 0) ? Double(lowestHr) : avgHr
+            updatedRhrBaseline = SignalProcessor.updateExponentialMovingAverage(
+                currentBaseline: priorEvaluation?.rhrBaseline,
+                newDailyValue: nightlyRhr,
+                windowDays: 14.0
+            )
+        } else {
+            nightlyRhr = priorEvaluation?.rhrBaseline ?? 60.0
+            updatedRhrBaseline = priorEvaluation?.rhrBaseline ?? 60.0
+        }
 
-        let updatedRhrBaseline = SignalProcessor.updateExponentialMovingAverage(
-            currentBaseline: priorEvaluation?.rhrBaseline,
-            newDailyValue: nightlyRhr,
-            windowDays: 14.0
-        )
-        let updatedHrvBaseline = SignalProcessor.updateExponentialMovingAverage(
-            currentBaseline: priorEvaluation?.hrvBaseline,
-            newDailyValue: nightlyHrv,
-            windowDays: 14.0
-        )
+        let hasHrv = (avgRmssd > 0)
+        let nightlyHrv: Double
+        let updatedHrvBaseline: Double
+        if hasHrv {
+            nightlyHrv = avgRmssd
+            updatedHrvBaseline = SignalProcessor.updateExponentialMovingAverage(
+                currentBaseline: priorEvaluation?.hrvBaseline,
+                newDailyValue: nightlyHrv,
+                windowDays: 14.0
+            )
+        } else {
+            nightlyHrv = priorEvaluation?.hrvBaseline ?? 45.0
+            updatedHrvBaseline = priorEvaluation?.hrvBaseline ?? 45.0
+        }
 
         // 8. Compute Readiness Score (0 - 100)
         let baselineRhr = priorEvaluation?.rhrBaseline ?? nightlyRhr
