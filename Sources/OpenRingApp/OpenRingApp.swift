@@ -55,7 +55,12 @@ struct OpenRingApp: App {
                 )
             }
 
-            let ble = BLEEngine(authKey: authKey, logger: logger)
+            let ble = BLEEngine(
+                authKey: authKey,
+                logger: logger,
+                syncCursorDefaultsKey: "org.openring.ble.lastSyncedRingTimestamp",
+                lastRingUUIDDefaultsKey: "org.openring.ble.lastRingUUID"
+            )
             self.bleEngine = ble
 
             // 3. Initialize Daily Evaluation Engine & Sync Coordinator
@@ -103,6 +108,7 @@ struct OpenRingApp: App {
             .task {
                 // Initialize CBCentralManager on startup so iOS prompts for Bluetooth permission
                 await bleEngine.start()
+                _ = await bleEngine.reconnectLastRing()
                 await inferenceService.setForeground(scenePhase == .active)
             }
             .onChange(of: scenePhase) { _, newPhase in
@@ -114,6 +120,9 @@ struct OpenRingApp: App {
                         "ScenePhase changed to \(String(describing: newPhase)) (isForeground=\(isForeground))"
                     )
                     await inferenceService.setForeground(isForeground)
+                    if isForeground {
+                        _ = await bleEngine.reconnectLastRing()
+                    }
                 }
             }
             #if canImport(UIKit)

@@ -85,7 +85,7 @@ public actor BLEEngine {
 
     private struct HistoryPaginationState {
         var isActive: Bool = false
-        var maxEventsPerPage: Int = 16
+        var maxEventsPerPage: Int = 64
         var maxPages: Int = 512
         var pagesRequested: Int = 0
         var pagesCompleted: Int = 0
@@ -104,7 +104,12 @@ public actor BLEEngine {
     private let reassemblyEngine = PacketReassemblyEngine()
     private let logger: DiagnosticLogger
     private let syncCursorDefaultsKey: String?
+    private let lastRingUUIDDefaultsKey: String?
     private var lastSyncedRingTimestamp: UInt32 = 0
+    private var lastRingUUID: UUID?
+    private var userInitiatedDisconnect: Bool = false
+    private var pendingAutoReconnect: Bool = false
+    private var isCentralPoweredOn: Bool = false
 
     // CoreBluetooth Bridge
     private var bridge: BLECentralBridge?
@@ -127,6 +132,7 @@ public actor BLEEngine {
 
     // Test hooks (internal for @testable unit tests)
     internal var testWriteHandler: (@Sendable (Data) -> Void)?
+    internal var testConnectHandler: (@Sendable (UUID) -> Bool)?
     internal var paginationIdleTimeoutNanos: UInt64 = 1_500_000_000
 
     // Telemetry & Sync Progress State
@@ -155,14 +161,16 @@ public actor BLEEngine {
     // MARK: - Initialization & Teardown
 
     public init(
-        authKey: Data,
+        authKey: Data = Data(repeating: 0x01, count: 16),
         logger: DiagnosticLogger = .shared,
-        syncCursorDefaultsKey: String? = nil
+        syncCursorDefaultsKey: String? = nil,
+        lastRingUUIDDefaultsKey: String? = nil
     ) {
         precondition(authKey.count == 16, "Auth key must be exactly 16 bytes")
         self.authKey = authKey
         self.logger = logger
         self.syncCursorDefaultsKey = syncCursorDefaultsKey
+        self.lastRingUUIDDefaultsKey = lastRingUUIDDefaultsKey
 
         let initialCursor: UInt32
         if let defaultsKey = syncCursorDefaultsKey,
@@ -172,6 +180,15 @@ public actor BLEEngine {
             initialCursor = 0
         }
         self.lastSyncedRingTimestamp = initialCursor
+
+        if let ringKey = lastRingUUIDDefaultsKey,
+           let uuidString = UserDefaults.standard.string(forKey: ringKey),
+           let parsedUUID = UUID(uuidString: uuidString) {
+            self.lastRingUUID = parsedUUID
+        } else {
+            self.lastRingUUID = nil
+        }
+
         self.latestSyncStatus = HistorySyncStatus(
             isSyncing: false,
             pagesCompleted: 0,
@@ -282,6 +299,11 @@ public actor BLEEngine {
         updateLastSyncedTimestamp(0, emitStatus: true)
     }
 
+    /// Returns the CoreBluetooth UUID of the last authenticated ring, if known.
+    public func lastConnectedRingUUID() -> UUID? {
+        lastRingUUID
+    }
+
     // MARK: - Public Control APIs
 
     /// Starts scanning for nearby Oura rings targeting the primary Nordic service 0x98ED.
@@ -291,6 +313,8 @@ public actor BLEEngine {
             updateState(.error("Bluetooth central manager is not powered on"))
             return
         }
+        userInitiatedDisconnect = false
+        pendingAutoReconnect = false
         scanTimeoutTask?.cancel()
         scanTimeoutTask = nil
 
@@ -311,18 +335,38 @@ public actor BLEEngine {
         }
     }
 
-    /// Connects to a specific discovered ring by its CoreBluetooth identifier.
+    /// Connects to a specific discovered or previously known ring by its CoreBluetooth identifier.
     public func connect(to identifier: UUID) {
-        scanTimeoutTask?.cancel()
-        scanTimeoutTask = nil
-        resetConnectionHandshakeState()
-        updateState(.connecting)
-        log(.info, "Connecting to peripheral \(identifier.uuidString)")
-        bridge?.connect(to: identifier)
+        _ = initiateConnect(to: identifier)
+    }
+
+    /// Attempts to reconnect to the last authenticated ring without scanning, using `retrievePeripherals(withIdentifiers:)`.
+    /// Respects explicit user disconnects. If Bluetooth is not powered on yet, queues reconnect until `.poweredOn`.
+    @discardableResult
+    public func reconnectLastRing() -> Bool {
+        guard !userInitiatedDisconnect else {
+            log(.debug, "Skipping auto-reconnect: user manually disconnected")
+            return false
+        }
+        guard let uuid = lastRingUUID else {
+            return false
+        }
+        guard state == .disconnected || state == .poweredOff else {
+            return false
+        }
+        let poweredOn = (bridge?.isPoweredOn ?? false) || isCentralPoweredOn
+        if !poweredOn {
+            pendingAutoReconnect = true
+            log(.debug, "Bluetooth central not yet powered on; queued auto-reconnect for \(uuid.uuidString)")
+            return true
+        }
+        return initiateConnect(to: uuid)
     }
 
     /// Disconnects the active peripheral and resets reassembly, pagination, and handshake state.
     public func disconnect() {
+        userInitiatedDisconnect = true
+        pendingAutoReconnect = false
         scanTimeoutTask?.cancel()
         scanTimeoutTask = nil
         cancelPagination(reason: "disconnect")
@@ -341,7 +385,7 @@ public actor BLEEngine {
     /// Drives pagination off `0x11` `bytesLeft` (or falls back to full-page heuristics on idle timeout / short `0x11`).
     public func requestHistorySync(
         startTimestamp: UInt32? = nil,
-        maxEventsPerPage: UInt8 = 16,
+        maxEventsPerPage: UInt8 = 64,
         maxPages: Int = 512
     ) {
         if paginationState.isActive {
@@ -436,17 +480,26 @@ public actor BLEEngine {
     internal func handleCentralStateChange(cbState: CBManagerState, authStatus: CBManagerAuthorization) {
         switch cbState {
         case .poweredOn:
+            isCentralPoweredOn = true
             log(.info, "Bluetooth central powered on")
             if state == .poweredOff || state == .unauthorized || state == .unsupported {
                 updateState(.disconnected)
             }
+            if pendingAutoReconnect, !userInitiatedDisconnect, state == .disconnected, let uuid = lastRingUUID {
+                pendingAutoReconnect = false
+                log(.info, "Bluetooth powered on; executing queued auto-reconnect for \(uuid.uuidString)")
+                _ = initiateConnect(to: uuid)
+            }
         case .unsupported:
+            isCentralPoweredOn = false
             log(.warning, "Bluetooth LE unsupported on this device")
             updateState(.unsupported)
         case .unauthorized:
+            isCentralPoweredOn = false
             log(.warning, "Bluetooth permission unauthorized")
             updateState(.unauthorized)
         case .poweredOff:
+            isCentralPoweredOn = false
             if authStatus == .denied || authStatus == .restricted {
                 log(.warning, "Bluetooth authorization denied/restricted")
                 updateState(.unauthorized)
@@ -455,12 +508,14 @@ public actor BLEEngine {
                 updateState(.poweredOff)
             }
         case .resetting, .unknown:
+            isCentralPoweredOn = false
             if authStatus == .denied || authStatus == .restricted {
                 updateState(.unauthorized)
             } else {
                 updateState(.poweredOff)
             }
         @unknown default:
+            isCentralPoweredOn = false
             updateState(.poweredOff)
         }
     }
@@ -485,7 +540,21 @@ public actor BLEEngine {
         ])
     }
 
-    fileprivate func handleDisconnected(error: (any Error)?) {
+    internal func handleDidFailToConnect(error: (any Error)?) {
+        scanTimeoutTask?.cancel()
+        scanTimeoutTask = nil
+        cancelPagination(reason: "connect_failed")
+        clearPeripheralState()
+        if let error = error {
+            log(.error, "Failed to connect to peripheral: \(error.localizedDescription)")
+            updateState(.error("Failed to connect: \(error.localizedDescription)"))
+        } else {
+            log(.warning, "Failed to connect to peripheral")
+            updateState(.disconnected)
+        }
+    }
+
+    internal func handleDisconnected(error: (any Error)?) {
         scanTimeoutTask?.cancel()
         scanTimeoutTask = nil
         cancelPagination(reason: "peripheral_disconnected")
@@ -494,8 +563,20 @@ public actor BLEEngine {
             await reassemblyEngine.reset()
         }
         if let error = error {
-            log(.error, "Peripheral disconnected with error: \(error.localizedDescription)")
-            updateState(.error("Disconnected: \(error.localizedDescription)"))
+            let cbCode: CBError.Code?
+            if let cbError = error as? CBError {
+                cbCode = cbError.code
+            } else {
+                let nsError = error as NSError
+                cbCode = (nsError.domain == CBErrorDomain) ? CBError.Code(rawValue: nsError.code) : nil
+            }
+            if cbCode == .connectionTimeout || cbCode == .peripheralDisconnected {
+                log(.info, "Ring disconnected (idle/timeout): \(error.localizedDescription)")
+                updateState(.disconnected)
+            } else {
+                log(.error, "Peripheral disconnected with error: \(error.localizedDescription)")
+                updateState(.error("Disconnected: \(error.localizedDescription)"))
+            }
         } else {
             log(.info, "Peripheral disconnected cleanly")
             updateState(.disconnected)
@@ -608,6 +689,9 @@ public actor BLEEngine {
             let result = AuthResult(byte: statusByte)
 
             if result.isSuccess {
+                if let peripheralId = activePeripheral?.identifier {
+                    saveLastRingUUID(peripheralId)
+                }
                 await logger.log(.ble, level: .info, "Authentication succeeded (status=0x00)")
                 updateState(.connected(authenticated: true))
                 synchronizeClock()
@@ -749,6 +833,37 @@ public actor BLEEngine {
         return activePeripheral != nil && writeCharacteristic != nil
     }
 
+    @discardableResult
+    private func initiateConnect(to identifier: UUID) -> Bool {
+        scanTimeoutTask?.cancel()
+        scanTimeoutTask = nil
+        userInitiatedDisconnect = false
+        pendingAutoReconnect = false
+        resetConnectionHandshakeState()
+        updateState(.connecting)
+        log(.info, "Connecting to peripheral \(identifier.uuidString)")
+
+        let started: Bool
+        if let testConnect = testConnectHandler {
+            started = testConnect(identifier)
+        } else {
+            started = bridge?.connect(to: identifier) ?? false
+        }
+
+        if !started {
+            log(.warning, "Peripheral \(identifier.uuidString) could not be retrieved by CoreBluetooth; returning to disconnected")
+            updateState(.disconnected)
+        }
+        return started
+    }
+
+    internal func saveLastRingUUID(_ uuid: UUID) {
+        lastRingUUID = uuid
+        if let ringKey = lastRingUUIDDefaultsKey {
+            UserDefaults.standard.set(uuid.uuidString, forKey: ringKey)
+        }
+    }
+
     private func updateState(_ newState: BLEConnectionState) {
         let previous = state
         state = newState
@@ -867,6 +982,14 @@ public actor BLEEngine {
         paginationState.pagesCompleted += 1
         paginationState.lastBytesRemaining = bytesLeft
 
+        // Checkpoint & persist incremental cursor after every completed page so mid-sync disconnects resume cleanly
+        if paginationState.eventsInCurrentPage > 0 && paginationState.lastEventTimestamp > 0 {
+            let checkpointCursor = max(lastSyncedRingTimestamp, paginationState.lastEventTimestamp)
+            if checkpointCursor > lastSyncedRingTimestamp {
+                updateLastSyncedTimestamp(checkpointCursor, emitStatus: false)
+            }
+        }
+
         let hasRemainingPageBudget = paginationState.pagesRequested < paginationState.maxPages
         let cursorAdvanced = paginationState.lastEventTimestamp > paginationState.lastPageStartTimestamp
 
@@ -915,9 +1038,11 @@ public actor BLEEngine {
             let pages = paginationState.pagesCompleted
             let total = paginationState.totalEventsReceived
             paginationState.isActive = false
-            if total > 0 {
+            if total > 0 && paginationState.lastEventTimestamp > 0 {
                 let advancedCursor = max(lastSyncedRingTimestamp, paginationState.lastEventTimestamp)
-                updateLastSyncedTimestamp(advancedCursor, emitStatus: false)
+                if advancedCursor > lastSyncedRingTimestamp {
+                    updateLastSyncedTimestamp(advancedCursor, emitStatus: false)
+                }
             }
             emitSyncStatus(
                 isSyncing: false,
@@ -940,7 +1065,13 @@ public actor BLEEngine {
         let total = paginationState.totalEventsReceived
         if paginationState.isActive {
             paginationState.isActive = false
-            log(.info, "History sync cancelled (pages=\(pages), totalEvents=\(total), reason=\(reason))")
+            if total > 0 && paginationState.lastEventTimestamp > 0 {
+                let checkpointCursor = max(lastSyncedRingTimestamp, paginationState.lastEventTimestamp)
+                if checkpointCursor > lastSyncedRingTimestamp {
+                    updateLastSyncedTimestamp(checkpointCursor, emitStatus: false)
+                }
+            }
+            log(.info, "History sync cancelled (pages=\(pages), totalEvents=\(total), lastSyncedTs=\(lastSyncedRingTimestamp), reason=\(reason))")
         }
         emitSyncStatus(
             isSyncing: false,
@@ -1061,12 +1192,23 @@ private final class BLECentralBridge: NSObject, CBCentralManagerDelegate, CBPeri
         centralManager.stopScan()
     }
 
-    func connect(to identifier: UUID) {
-        guard let peripheral = peripheral(for: identifier) else { return }
+    @discardableResult
+    func connect(to identifier: UUID) -> Bool {
+        let target: CBPeripheral
+        if let cached = peripheral(for: identifier) {
+            target = cached
+        } else if let retrieved = centralManager.retrievePeripherals(withIdentifiers: [identifier]).first {
+            storePeripheral(retrieved)
+            retrieved.delegate = self
+            target = retrieved
+        } else {
+            return false
+        }
         stopScanning()
-        centralManager.connect(peripheral, options: [
+        centralManager.connect(target, options: [
             CBConnectPeripheralOptionNotifyOnDisconnectionKey: true
         ])
+        return true
     }
 
     func disconnect() {
@@ -1121,7 +1263,7 @@ private final class BLECentralBridge: NSObject, CBCentralManagerDelegate, CBPeri
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: (any Error)?) {
         Task { [weak engine] in
-            await engine?.handleDisconnected(error: error)
+            await engine?.handleDidFailToConnect(error: error)
         }
     }
 

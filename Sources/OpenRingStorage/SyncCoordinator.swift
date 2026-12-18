@@ -31,12 +31,12 @@ public actor SyncCoordinator {
     private var fallbackAnchorUnixSeconds: UInt32? = nil
 
     private let streamFlushDebounceNanoseconds: UInt64
+    private let streamBatchSize: Int
     private var syncTask: Task<Void, Never>?
     private var idleFlushTask: Task<Void, Never>?
-    private var pendingStreamEventsCount: Int = 0
-    private var pendingStreamRecognizedCount: Int = 0
-    private var pendingStreamRawCount: Int = 0
-    private var dirtySleepSessionIds: [String] = []
+    private var pendingStreamEvents: [RingEvent] = []
+    private var isFlushingStreamBatch: Bool = false
+    private var flushWaiters: [CheckedContinuation<Void, Never>] = []
 
     // MARK: - Initialization
 
@@ -44,12 +44,14 @@ public actor SyncCoordinator {
         database: DatabaseService,
         evaluationEngine: DailyEvaluationEngine? = nil,
         logger: DiagnosticLogger = .shared,
-        streamFlushDebounceNanoseconds: UInt64 = 500_000_000
+        streamFlushDebounceNanoseconds: UInt64 = 500_000_000,
+        streamBatchSize: Int = 64
     ) {
         self.database = database
         self.evaluationEngine = evaluationEngine ?? DailyEvaluationEngine(database: database)
         self.logger = logger
         self.streamFlushDebounceNanoseconds = streamFlushDebounceNanoseconds
+        self.streamBatchSize = max(1, streamBatchSize)
 
         let (stream, continuation) = AsyncStream.makeStream(of: SyncCompletionEvent.self)
         self.syncCompletions = stream
@@ -65,58 +67,45 @@ public actor SyncCoordinator {
     // MARK: - Streaming Ingestion Pipeline
 
     /// Starts continuous synchronization from an asynchronous stream of `RingEvent` instances.
-    /// Live events are persisted immediately and sleep evaluation is debounced until the stream idles
-    /// (`streamFlushDebounceNanoseconds`, default 500ms) or completes, emitting `SyncCompletionEvent`.
+    /// Incoming events are buffered into micro-batches (`streamBatchSize`, default 64) and flushed
+    /// atomically via `processEvents(_:)` (`database.saveSyncBatch`) whenever the chunk threshold is
+    /// reached, the stream idles (`streamFlushDebounceNanoseconds`, default 500ms), or the stream closes.
     public func startSync(from stream: AsyncStream<RingEvent>) {
         guard !isSyncing else { return }
         isSyncing = true
-        logger.logAsync(.sync, level: .info, "Started continuous event stream synchronization")
+        logger.logAsync(.sync, level: .info, "Started continuous event stream synchronization (batchSize=\(streamBatchSize))")
 
         syncTask = Task { [weak self] in
             for await event in stream {
                 guard let self = self else { break }
-                do {
-                    try await self.ingestStreamingEvent(event)
-                } catch {
-                    await self.logStreamingError(tag: event.tag, error: error)
-                }
+                await self.ingestStreamingEvent(event)
             }
             await self?.markSyncFinished()
         }
     }
 
-    /// Stops continuous synchronization and cancels listening and debounce tasks.
-    public func stopSync() {
+    /// Stops continuous synchronization, cancels listening/debounce tasks, and flushes any buffered events
+    /// before returning so zero streamed events are lost.
+    public func stopSync() async {
         syncTask?.cancel()
         syncTask = nil
         idleFlushTask?.cancel()
         idleFlushTask = nil
+        await flushPendingStreamBatch()
         isSyncing = false
         logger.logAsync(.sync, level: .info, "Stopped continuous event stream synchronization")
     }
 
-    private func logStreamingError(tag: UInt8, error: Error) {
-        logger.logAsync(
-            .sync,
-            level: .error,
-            "Failed to persist streamed event 0x\(String(format: "%02X", tag)): \(error.localizedDescription)"
-        )
-    }
+    private func ingestStreamingEvent(_ event: RingEvent) async {
+        pendingStreamEvents.append(event)
 
-    private func ingestStreamingEvent(_ event: RingEvent) async throws {
-        let affectedSessionId = try await ingestSingleEvent(event, evaluateImmediately: false)
-        pendingStreamEventsCount += 1
-        if case .raw = event.payload {
-            pendingStreamRawCount += 1
+        if pendingStreamEvents.count >= streamBatchSize {
+            idleFlushTask?.cancel()
+            idleFlushTask = nil
+            await flushPendingStreamBatch()
         } else {
-            pendingStreamRecognizedCount += 1
+            scheduleIdleFlush()
         }
-
-        if let sessionId = affectedSessionId, !dirtySleepSessionIds.contains(sessionId) {
-            dirtySleepSessionIds.append(sessionId)
-        }
-
-        scheduleIdleFlush()
     }
 
     private func scheduleIdleFlush() {
@@ -141,61 +130,38 @@ public actor SyncCoordinator {
     }
 
     private func flushPendingStreamBatch() async {
-        guard pendingStreamEventsCount > 0 || !dirtySleepSessionIds.isEmpty else { return }
-
-        let burstCount = pendingStreamEventsCount
-        let recognizedCount = pendingStreamRecognizedCount
-        let rawCount = pendingStreamRawCount
-        let sessionIds = dirtySleepSessionIds
-
-        pendingStreamEventsCount = 0
-        pendingStreamRecognizedCount = 0
-        pendingStreamRawCount = 0
-        dirtySleepSessionIds = []
-
-        var latestEvalDate: String? = nil
-
-        if !sessionIds.isEmpty {
-            var episodesToEvaluate: [SleepEpisodeRecord] = []
-            for sessionId in sessionIds {
-                if let ep = try? await database.fetchSleepEpisode(sessionId: sessionId) {
-                    episodesToEvaluate.append(ep)
-                }
-            }
-            episodesToEvaluate.sort { $0.startTime < $1.startTime }
-
-            for episode in episodesToEvaluate {
-                do {
-                    let (eval, _) = try await evaluationEngine.evaluateSleepSession(episode)
-                    latestEvalDate = eval.evaluationDate
-                } catch {
-                    logger.logAsync(
-                        .sync,
-                        level: .error,
-                        "Failed to evaluate streamed sleep session '\(episode.sessionId)': \(error.localizedDescription)"
-                    )
-                }
-            }
-        } else {
-            // Biometrics/temperatures arrived without new sleep packets; refresh latest episode if present
-            if let eval = try? await evaluationEngine.evaluateLatestSession() {
-                latestEvalDate = eval.evaluationDate
+        while isFlushingStreamBatch {
+            await withCheckedContinuation { continuation in
+                flushWaiters.append(continuation)
             }
         }
 
-        logger.logAsync(
-            .sync,
-            level: .info,
-            "Stream burst flushed: events=\(burstCount) (recognized=\(recognizedCount), raw=\(rawCount)), sessionsEvaluated=\(sessionIds.count), evaluationDate=\(latestEvalDate ?? "none")"
-        )
+        guard !pendingStreamEvents.isEmpty else { return }
+        isFlushingStreamBatch = true
+        defer {
+            isFlushingStreamBatch = false
+            let waiters = flushWaiters
+            flushWaiters.removeAll()
+            for waiter in waiters {
+                waiter.resume()
+            }
+        }
 
-        syncCompletionContinuation.yield(
-            SyncCompletionEvent(
-                completedAt: Date(),
-                eventsProcessed: burstCount,
-                evaluationDate: latestEvalDate
-            )
-        )
+        while !pendingStreamEvents.isEmpty {
+            let chunkCount = min(pendingStreamEvents.count, streamBatchSize)
+            let batch = Array(pendingStreamEvents.prefix(chunkCount))
+            pendingStreamEvents.removeFirst(chunkCount)
+
+            do {
+                try await processEvents(batch)
+            } catch {
+                logger.logAsync(
+                    .sync,
+                    level: .error,
+                    "Failed to persist streamed batch (\(batch.count) events): \(error.localizedDescription)"
+                )
+            }
+        }
     }
 
     // MARK: - Single-Event Ingestion

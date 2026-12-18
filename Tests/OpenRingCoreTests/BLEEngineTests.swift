@@ -372,12 +372,13 @@ struct BLEEngineTests {
 
         #expect(recorder.all().count == 2)
         #expect(recorder.all()[1] == OuraProtocolRequests.getEvents(startTimestamp: 1000, maxEvents: 4))
+        // Per-page checkpointing updates lastSyncedRingTimestamp immediately after Page 1
         #expect(await engine.currentSyncStatus() == HistorySyncStatus(
             isSyncing: true,
             pagesCompleted: 1,
             eventsReceived: 1,
             bytesRemaining: 512,
-            lastSyncedRingTimestamp: 0
+            lastSyncedRingTimestamp: 1000
         ))
 
         // Page 2: FULL page of 4 events, but bytesLeft == 0 -> MUST stop immediately (no wasted 3rd request!)
@@ -647,11 +648,175 @@ struct BLEEngineTests {
             try store.saveKey(Data([1, 2, 3, 4, 5]))
         }
     }
+
+    @Test("Routine CBError idle disconnects map to .disconnected while real errors and connect failures map to .error")
+    func testRoutineIdleDisconnectVsRealErrors() async {
+        let logger = DiagnosticLogger(capacity: 50)
+        let engine = BLEEngine(authKey: defaultKey, logger: logger)
+
+        // 1. CBError.connectionTimeout (code 6) -> normal .disconnected (NOT .error)
+        await engine.handleDisconnected(error: CBError(.connectionTimeout))
+        #expect(await engine.state == .disconnected)
+
+        // 2. CBError.peripheralDisconnected (code 7) -> normal .disconnected (NOT .error)
+        await engine.handleDisconnected(error: CBError(.peripheralDisconnected))
+        #expect(await engine.state == .disconnected)
+
+        // 3. Genuine BLE error (peerRemovedPairingInformation) -> .error
+        await engine.handleDisconnected(error: CBError(.peerRemovedPairingInformation))
+        if case .error(let msg) = await engine.state {
+            #expect(msg.contains("Disconnected:"))
+        } else {
+            Issue.record("Expected .error state for peerRemovedPairingInformation")
+        }
+
+        // 4. didFailToConnect with timeout -> .error ("Failed to connect:")
+        await engine.handleDidFailToConnect(error: CBError(.connectionTimeout))
+        if case .error(let msg) = await engine.state {
+            #expect(msg.contains("Failed to connect:"))
+        } else {
+            Issue.record("Expected .error state for handleDidFailToConnect")
+        }
+
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let bleLogs = await logger.entries(subsystem: .ble)
+        #expect(bleLogs.contains { $0.level == .info && $0.message.contains("Ring disconnected (idle/timeout)") })
+    }
+
+    @Test("reconnectLastRing queues before poweredOn, reconnects on poweredOn, and respects manual disconnect")
+    func testReconnectLastRingAndManualDisconnectGuard() async {
+        final class ConnectRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var ids: [UUID] = []
+            var shouldSucceed: Bool = true
+            func record(_ id: UUID) -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                ids.append(id)
+                return shouldSucceed
+            }
+            func all() -> [UUID] {
+                lock.lock()
+                defer { lock.unlock() }
+                return ids
+            }
+        }
+
+        let recorder = ConnectRecorder()
+        let engine = BLEEngine(authKey: defaultKey, logger: DiagnosticLogger(capacity: 50))
+        await engine.setTestConnectHandler { recorder.record($0) }
+
+        // 1. No saved UUID -> false
+        #expect(await engine.reconnectLastRing() == false)
+        #expect(recorder.all().isEmpty)
+
+        // 2. Save a ring UUID; calling reconnectLastRing before .poweredOn queues pendingAutoReconnect
+        let ringId = UUID()
+        await engine.saveLastRingUUID(ringId)
+        #expect(await engine.lastConnectedRingUUID() == ringId)
+        #expect(await engine.reconnectLastRing() == true)
+        #expect(recorder.all().isEmpty) // waiting for poweredOn
+
+        // 3. Bluetooth powers on -> automatically initiates reconnect to saved ring
+        await engine.handleCentralStateChange(cbState: .poweredOn, authStatus: .allowedAlways)
+        #expect(recorder.all() == [ringId])
+        #expect(await engine.state == .connecting)
+
+        // 4. Routine idle timeout drops to .disconnected (NOT manual disconnect) -> reconnectLastRing succeeds immediately
+        await engine.handleDisconnected(error: CBError(.connectionTimeout))
+        #expect(await engine.state == .disconnected)
+        #expect(await engine.reconnectLastRing() == true)
+        #expect(recorder.all() == [ringId, ringId])
+        #expect(await engine.state == .connecting)
+
+        // 5. Explicit user disconnect() sets userInitiatedDisconnect -> reconnectLastRing returns false
+        await engine.disconnect()
+        #expect(await engine.state == .disconnected)
+        #expect(await engine.reconnectLastRing() == false)
+        #expect(recorder.all().count == 2)
+
+        // 6. Failed retrievePeripherals (handler returns false) returns to .disconnected instead of stalling in .connecting
+        recorder.shouldSucceed = false
+        await engine.connect(to: ringId)
+        #expect(await engine.state == .disconnected)
+    }
+
+    @Test("Per-page cursor checkpointing survives mid-sync disconnect and default maxEventsPerPage is 64")
+    func testPerPageCursorCheckpointingSurvivesMidSyncDisconnect() async {
+        let recorder = WriteRecorder()
+        let engine = BLEEngine(authKey: defaultKey, logger: DiagnosticLogger(capacity: 50))
+        await engine.setTestWriteHandler { recorder.record($0) }
+        await engine.setPaginationIdleTimeoutForTesting(nanoseconds: 5_000_000_000)
+
+        // Default maxEventsPerPage must be 64
+        await engine.requestHistorySync()
+        #expect(recorder.all().count == 1)
+        #expect(recorder.all()[0] == OuraProtocolRequests.getEvents(startTimestamp: 0, maxEvents: 64))
+
+        // Page 1 completes with ts=1000, 2000 and bytesLeft=512 -> cursor immediately checkpoints to 2000
+        let ev1 = Packet(tag: 0x5D, payload: Data([0xE8, 0x03, 0x00, 0x00, 55, 60])) // ts = 1000
+        let ev2 = Packet(tag: 0x5D, payload: Data([0xD0, 0x07, 0x00, 0x00, 54, 62])) // ts = 2000
+        let page1Summary = Packet(tag: 0x11, payload: Data([2, 0x00, 0x00, 0x02, 0x00, 0x00]))
+        await engine.handleIncomingNotification(data: ev1.encode() + ev2.encode() + page1Summary.encode())
+        #expect(await engine.lastSyncedTimestamp() == 2000)
+        #expect(await engine.currentSyncStatus().isSyncing == true)
+
+        // Page 2 delivers 1 event (ts=3500) then ring disconnects mid-page due to timeout
+        let ev3 = Packet(tag: 0x5D, payload: Data([0xAC, 0x0D, 0x00, 0x00, 53, 64])) // ts = 3500
+        await engine.handleIncomingNotification(data: ev3.encode())
+        await engine.handleDisconnected(error: CBError(.connectionTimeout))
+
+        #expect(await engine.state == .disconnected)
+        #expect(await engine.currentSyncStatus().isSyncing == false)
+        #expect(await engine.lastSyncedTimestamp() == 3500)
+        #expect(await engine.currentSyncStatus().lastSyncedRingTimestamp == 3500)
+
+        // Next incremental sync resumes from 3501 instead of restarting from 0
+        await engine.requestHistorySync()
+        #expect(recorder.all().last == OuraProtocolRequests.getEvents(startTimestamp: 3501, maxEvents: 64))
+        await engine.disconnect()
+    }
+
+    @Test("syncCursorDefaultsKey and lastRingUUIDDefaultsKey persist and reload across BLEEngine instances")
+    func testDefaultsPersistenceRoundTrip() async {
+        let suffix = UUID().uuidString
+        let cursorKey = "org.openring.test.cursor.\(suffix)"
+        let ringKey = "org.openring.test.ring.\(suffix)"
+        defer {
+            UserDefaults.standard.removeObject(forKey: cursorKey)
+            UserDefaults.standard.removeObject(forKey: ringKey)
+        }
+
+        let ringUUID = UUID()
+        let engine1 = BLEEngine(
+            authKey: defaultKey,
+            logger: DiagnosticLogger(capacity: 50),
+            syncCursorDefaultsKey: cursorKey,
+            lastRingUUIDDefaultsKey: ringKey
+        )
+        await engine1.setLastSyncedTimestamp(123_456)
+        await engine1.saveLastRingUUID(ringUUID)
+
+        // Reload in a fresh BLEEngine instance pointing at the same UserDefaults keys
+        let engine2 = BLEEngine(
+            authKey: defaultKey,
+            logger: DiagnosticLogger(capacity: 50),
+            syncCursorDefaultsKey: cursorKey,
+            lastRingUUIDDefaultsKey: ringKey
+        )
+        #expect(await engine2.lastSyncedTimestamp() == 123_456)
+        #expect(await engine2.currentSyncStatus().lastSyncedRingTimestamp == 123_456)
+        #expect(await engine2.lastConnectedRingUUID() == ringUUID)
+    }
 }
 
 private extension BLEEngine {
     func setTestWriteHandler(_ handler: (@Sendable (Data) -> Void)?) {
         self.testWriteHandler = handler
+    }
+
+    func setTestConnectHandler(_ handler: (@Sendable (UUID) -> Bool)?) {
+        self.testConnectHandler = handler
     }
 
     func setPaginationIdleTimeoutForTesting(nanoseconds: UInt64) {

@@ -369,6 +369,21 @@ struct MockGeneratorTests {
         #expect(incrementalStatus.eventsReceived == 0)
         #expect(incrementalStatus.bytesRemaining == 0)
         #expect(incrementalStatus.lastSyncedRingTimestamp == MockDataGenerator.defaultBaseDeciseconds + 83 * 3000)
+
+        // Default maxEventsPerPage = 64 drains all 190 events in just 3 pages (64 + 64 + 62)
+        await engine.resetSyncCursor()
+        await engine.requestHistorySync()
+        var fastPages = 0
+        while let req = writes.dequeue() {
+            let resp = try #require(mock.processCommand(req))
+            fastPages += 1
+            await engine.handleIncomingNotification(data: resp)
+        }
+        let fastStatus = await engine.currentSyncStatus()
+        #expect(fastPages == 3)
+        #expect(fastStatus.pagesCompleted == 3)
+        #expect(fastStatus.eventsReceived == 190)
+        #expect(fastStatus.bytesRemaining == 0)
     }
 }
 

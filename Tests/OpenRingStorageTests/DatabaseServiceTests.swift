@@ -833,4 +833,127 @@ struct DatabaseServiceTests {
             #expect(meta.isRecognized == false)
         }
     }
+
+    @Test("SyncCoordinator micro-batched streaming flushes full 190-event stream in 64-event chunks and flushes tail on stream close")
+    func testSyncCoordinatorMicroBatchedStreamingFullNight() async throws {
+        let dbService = try DatabaseService(inMemory: true)
+        // Use a long debounce (5s) so chunk flushes (64 + 64) prove threshold-triggered flushing
+        // and the final 62-event tail proves immediate flush on stream close without waiting for debounce.
+        let coordinator = SyncCoordinator(
+            database: dbService,
+            streamFlushDebounceNanoseconds: 5_000_000_000,
+            streamBatchSize: 64
+        )
+
+        let generator = MockDataGenerator()
+        let fullNightBytes = generator.generateFullNightStream()
+        let reassembler = PacketReassemblyEngine()
+        let events = await reassembler.ingestAndExtractEvents(fullNightBytes)
+        #expect(events.count == 190)
+
+        let (eventStream, eventContinuation) = AsyncStream.makeStream(of: RingEvent.self)
+        await coordinator.startSync(from: eventStream)
+
+        // Collect all 3 expected micro-batch completion events (64 + 64 + 62 = 190)
+        let completionsTask = Task<[SyncCompletionEvent], Never> {
+            var collected: [SyncCompletionEvent] = []
+            for await completion in coordinator.syncCompletions {
+                collected.append(completion)
+                let totalProcessed = collected.reduce(0) { $0 + $1.eventsProcessed }
+                if totalProcessed >= 190 {
+                    break
+                }
+            }
+            return collected
+        }
+
+        for event in events {
+            eventContinuation.yield(event)
+        }
+        eventContinuation.finish()
+
+        let completions = await completionsTask.value
+        #expect(completions.count == 3)
+        #expect(completions.map(\.eventsProcessed) == [64, 64, 62])
+        #expect(completions.last?.evaluationDate != nil)
+
+        // Verify 100% of events persisted across all 5 tables
+        let rawEvents = try await dbService.fetchRecentRawEvents(limit: 250)
+        let biometrics = try await dbService.fetchBiometrics(from: 0, to: Int64.max)
+        let temps = try await dbService.fetchTemperature(from: 0, to: Int64.max)
+        let episode = try await dbService.fetchLatestSleepEpisode()
+        let stats = try await dbService.fetchDatabaseStats()
+
+        #expect(rawEvents.count == 190)
+        #expect(biometrics.count == 84)
+        #expect(temps.count == 84)
+        #expect(stats.biometricCount == 84)
+        #expect(stats.temperatureCount == 84)
+        #expect(stats.sleepCount == 1)
+        #expect(stats.evalCount == 1)
+
+        // Verify 0x42 anchor persisted across all 3 micro-batches & sleep stages consolidated losslessly
+        #expect(episode != nil)
+        let expectedStages = generator.generateRealisticNightSleepStages()
+        #expect(episode?.sleepStages == expectedStages)
+        #expect(episode?.durationSeconds == 84 * 300)
+        let currentYear = Calendar.current.component(.year, from: Date())
+        let episodeYear = Calendar.current.component(.year, from: Date(timeIntervalSince1970: Double(episode!.endTime) / 1000.0))
+        #expect(episodeYear == currentYear)
+
+        let evalDate = DailyEvaluationEngine.calculateWakeDate(forEndTimeMs: episode!.endTime)
+        let evaluation = try await dbService.fetchDailyEvaluation(for: evalDate)
+        #expect(evaluation != nil)
+        #expect(evaluation?.temperatureBaseline != nil)
+        #expect(evaluation!.temperatureBaseline! > 33.0)
+
+        let processedCount = await coordinator.eventsProcessedCount
+        #expect(processedCount == 190)
+
+        await coordinator.stopSync()
+    }
+
+    @Test("SyncCoordinator stopSync flushes buffered streaming events before returning")
+    func testSyncCoordinatorStopSyncFlushesPendingBuffer() async throws {
+        let dbService = try DatabaseService(inMemory: true)
+        let coordinator = SyncCoordinator(
+            database: dbService,
+            streamFlushDebounceNanoseconds: 10_000_000_000, // 10s so idle timer will NOT fire
+            streamBatchSize: 64
+        )
+
+        let (eventStream, eventContinuation) = AsyncStream.makeStream(of: RingEvent.self)
+        await coordinator.startSync(from: eventStream)
+
+        let anchorUnix = UInt32(Self.utcTimestampMs(year: 2026, month: 12, day: 18, hour: 12) / 1000)
+        let tsEvent = RingEvent(
+            tag: 0x42,
+            name: "time_sync",
+            timestampDeciseconds: 700_000,
+            rawBody: Data(count: 4),
+            payload: .timeSync(unixSeconds: anchorUnix)
+        )
+        let ibiEvent = RingEvent(
+            tag: 0x80,
+            name: "green_ibi_quality",
+            timestampDeciseconds: 700_000,
+            rawBody: Data([0x6a, 0x0e, 0x67, 0x0d]),
+            payload: .interBeatIntervals(ibiMs: [854, 829], quality: [1, 1])
+        )
+
+        eventContinuation.yield(tsEvent)
+        eventContinuation.yield(ibiEvent)
+
+        // Allow syncTask to pull both events into pendingStreamEvents without closing the stream
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        // stopSync() must flush the buffered events immediately before returning
+        await coordinator.stopSync()
+        eventContinuation.finish()
+
+        let stats = try await dbService.fetchDatabaseStats()
+        #expect(stats.biometricCount == 1)
+        let processedCount = await coordinator.eventsProcessedCount
+        #expect(processedCount == 2)
+    }
 }
