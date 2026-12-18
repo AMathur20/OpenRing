@@ -1,5 +1,8 @@
 # OpenRing `v0.2-testable` Release Notes
 
+> [!NOTE]
+> **Historical Release Snapshot:** Git tag `v0.2-testable` (`e3f3a7a`) has been superseded by **`v0.3` (`0.3.0`)** — see [**`RELEASE_v0.3.md`**](RELEASE_v0.3.md) for current release notes.
+
 **Release Version:** `v0.2-testable` (Physical Gen 3 Hardware Triage & Incremental Sync Milestone)  
 **Builds On:** [`v0.1-testable`](RELEASE_v0.1.md) (`c3b9226`)  
 **Target Platforms:** iOS 17.0+ (iPhone & iPad), macOS 14.0+  

@@ -95,7 +95,7 @@ struct OpenRingApp: App {
             )
             self.databaseInitError = nil
 
-            logger.logAsync(.app, level: .info, "Initialized OpenRing core subsystem with MockInferenceBackend")
+            logger.logAsync(.app, level: .info, "Initialized OpenRing v0.3 (0.3.0) with MockInferenceBackend")
 
             // 5. Connect BLE event stream to SyncCoordinator immediately before BLE events arrive
             Task {

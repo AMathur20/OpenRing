@@ -238,6 +238,29 @@ public struct SettingsView: View {
                     .padding(.vertical, 4)
 
                     HStack {
+                        Text("App Version")
+                        Spacer()
+                        Text(appVersionString)
+                            .font(.system(.subheadline, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
+
+                    HStack {
+                        Text("Release Tag")
+                        Spacer()
+                        Link(destination: OpenRingVersion.githubReleaseURL) {
+                            HStack(spacing: 4) {
+                                Text(OpenRingVersion.releaseTag)
+                                    .font(.system(.subheadline, design: .monospaced))
+                                    .fontWeight(.medium)
+                                Image(systemName: "arrow.up.right.square")
+                                    .font(.caption)
+                            }
+                            .foregroundColor(Theme.nominal)
+                        }
+                    }
+
+                    HStack {
                         Text("License")
                         Spacer()
                         Text("GNU GPLv3 + App Store Exception")
@@ -312,33 +335,31 @@ public struct SettingsView: View {
                     Text("OpenRing Sovereignty Project")
                         .font(.title3)
                         .fontWeight(.bold)
-                    Text("Author & Maintainer: AMathur20")
+                    Text("OpenRing \(OpenRingVersion.releaseTag) (\(appVersionString)) • Author & Maintainer: AMathur20")
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                 }
 
-                if let repoURL = URL(string: "https://github.com/AMathur20/OpenRing") {
-                    Link(destination: repoURL) {
-                        HStack(spacing: 10) {
-                            Image(systemName: "chevron.left.forwardslash.chevron.right")
-                                .foregroundColor(Theme.nominal)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Source Code on GitHub")
-                                    .font(.subheadline)
-                                    .fontWeight(.semibold)
-                                    .foregroundColor(.primary)
-                                Text("github.com/AMathur20/OpenRing")
-                                    .font(.caption)
-                                    .foregroundColor(Theme.nominal)
-                            }
-                            Spacer()
-                            Image(systemName: "arrow.up.right.square")
+                Link(destination: OpenRingVersion.githubRepoURL) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "chevron.left.forwardslash.chevron.right")
+                            .foregroundColor(Theme.nominal)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Source Code on GitHub")
+                                .font(.subheadline)
+                                .fontWeight(.semibold)
+                                .foregroundColor(.primary)
+                            Text("github.com/AMathur20/OpenRing")
+                                .font(.caption)
                                 .foregroundColor(Theme.nominal)
                         }
-                        .padding(12)
-                        .background(Theme.secondaryBackground)
-                        .cornerRadius(10)
+                        Spacer()
+                        Image(systemName: "arrow.up.right.square")
+                            .foregroundColor(Theme.nominal)
                     }
+                    .padding(12)
+                    .background(Theme.secondaryBackground)
+                    .cornerRadius(10)
                 }
 
                 Text("OpenRing is built under the GNU General Public License Version 3 (GPLv3) with an explicit Section 7 Mobile Distribution Exception granting rights to distribute through the Apple App Store and Google Play Store while legally requiring all source code modifications to remain 100% free and open source.")
@@ -370,51 +391,50 @@ public struct SettingsView: View {
                 roadmapMilestoneRow(
                     icon: "checkmark.seal.fill",
                     color: Theme.optimal,
-                    title: "Shipped (v0.2–v0.3)",
+                    title: "v0.3 — Current Release",
                     badge: "Shipped",
                     items: [
-                        "Real Oura Gen 3 BLE / AES-128 auth & odd response tags (0x0D / 0x09 / 0x11 / 0x13 / 0x25).",
-                        "Fast 64-event incremental history sync with persistent cursor & foreground auto-reconnect.",
-                        "Live daytime HR & skin temperature vitals, 7d / 14d / 30d trend charts, and floating 5-minute hypnogram bands.",
-                        "Decluttered Settings + Advanced Options, 3-step Pairing Onboarding Wizard, and file-based CSV/JSON exports."
+                        "CoreBluetooth GATT 98ED + AES-128-ECB PKCS#7 auth + iOS Keychain key persistence, with real Gen 3 odd response tags (0x0D / 0x09 / 0x11 / 0x13 / 0x25), strict FIFO BLE framing & GATT error recovery.",
+                        "Native zero-dependency SQLite WAL storage + lossless raw_ingestion_log (with v3 raw dedupe & pruning) and fast 64-event incremental sync with persistent per-page cursor & foreground auto-reconnect.",
+                        "Deterministic DSP Sleep & Readiness scoring with 14-day RHR / HRV / Temp EMA baselines, live daytime HR & skin temperature vitals, 7d / 14d / 30d trend charts, floating 5-minute hypnogram bands, and °F / °C toggle.",
+                        "4-tab SwiftUI app (Readiness, Sleep, Recovery, Settings), offline simulated Edge AI prompt & lifecycle framework, DiagnosticLogger + Raw Packet Tag Inspector, decluttered Settings + Advanced Options, 3-step Pairing Onboarding Wizard, file-based CSV/JSON exports, dual Swift 6.1 / 6.4 parity, and CI."
                     ]
                 )
             } header: {
-                Text("Completed Milestones")
+                Text("Current Release")
             }
 
             Section {
                 roadmapMilestoneRow(
                     icon: "moon.stars.fill",
                     color: Theme.deepSleep,
-                    title: "v0.3 Overnight Decoders",
+                    title: "v0.3.1 — Overnight Decoders",
                     badge: "Next",
                     items: [
                         "Physical overnight sleep packet triage on real Gen 3 hardware.",
-                        "Binary decoders for 0x44 / 0x60 (nocturnal IBI), 0x49 / 0x4C / 0x4F / 0x58 (sleep summaries), 0x6F / 0x70 (SpO2), and 0x47 / 0x6B / 0x72 (motion / MAD)."
+                        "Binary decoders for 0x44 / 0x60 (nocturnal IBI), 0x49 / 0x4C / 0x4F / 0x58 (sleep summaries), 0x6F / 0x70 (SpO2), and 0x47 / 0x6B / 0x72 (motion / MAD) + overnight fixture replay tests."
                     ]
                 )
 
                 roadmapMilestoneRow(
                     icon: "cpu.fill",
                     color: Theme.nominal,
-                    title: "v0.4 On-Device Edge AI (Phase 6B)",
+                    title: "v0.4 — On-Device Edge AI (Phase 6B)",
                     badge: "Planned",
                     items: [
                         "Real llama.cpp + Apple Metal GPU inference replacing the simulated mock backend.",
-                        "Explicit user-triggered in-app .gguf downloader recommending ~2.02 GB (Llama-3.2-3B) for 8 GB+ iPhones or ~0.80 GB (Llama-3.2-1B) for 4–6 GB iPhones.",
-                        "SHA-256 weight verification with strictly zero biometric egress."
+                        "User-triggered, RAM-recommended in-app .gguf download (~2.02 GB Llama-3.2-3B for 8 GB+ iPhones vs ~0.80 GB Llama-3.2-1B for 4–6 GB iPhones, SHA-256 verified, zero biometric egress)."
                     ]
                 )
 
                 roadmapMilestoneRow(
                     icon: "lock.shield.fill",
                     color: Theme.strain,
-                    title: "v1.0 Production Sideload Release",
+                    title: "v1.0 — Production Sideload Release",
                     badge: "v1.0 Target",
                     items: [
-                        "Background willRestoreState BLE sync (< 30 s execution, 30–60 MB RAM budget).",
-                        "Native Apple SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN database encryption at rest.",
+                        "Background willRestoreState BLE sync (< 30 s execution, 30–60 MB RAM).",
+                        "Native Apple SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN encryption at rest.",
                         "Dedicated App Icon & Launch Screen, zero-telemetry biometric air-gap audit, and wellness copy review."
                     ]
                 )
@@ -426,13 +446,12 @@ public struct SettingsView: View {
                 roadmapMilestoneRow(
                     icon: "figure.run.circle.fill",
                     color: Theme.remSleep,
-                    title: "v2.0 Future",
+                    title: "v2.0 — Future",
                     badge: "v2.0",
                     items: [
-                        "Opt-in in-app model updater to upgrade to newer similarly-sized models when available.",
+                        "Opt-in in-app model updater for similar-size model upgrades.",
                         "Custom .gguf model swapping via the iOS Files app.",
-                        "Dedicated 5th Workout Tracking tab with live HR zones & activity strain.",
-                        "iPad / macOS adaptive layouts and native Android client."
+                        "5th Workout Tracking tab, iPad / macOS adaptive layouts, and native Android client."
                     ]
                 )
             } header: {
@@ -487,6 +506,10 @@ public struct SettingsView: View {
     }
 
     // MARK: - Helpers
+
+    private var appVersionString: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? OpenRingVersion.appVersion
+    }
 
     private var bleStatusColor: Color {
         switch viewModel.bleState {

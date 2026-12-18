@@ -6,6 +6,14 @@ import UIKit
 import AppKit
 #endif
 
+/// Canonical OpenRing app version, release tag, and GitHub links.
+public enum OpenRingVersion: Sendable {
+    public static let appVersion = "0.3.0"
+    public static let releaseTag = "v0.3"
+    public static let githubRepoURL = URL(string: "https://github.com/AMathur20/OpenRing")!
+    public static let githubReleaseURL = URL(string: "https://github.com/AMathur20/OpenRing/releases/tag/v0.3")!
+}
+
 /// User-selectable display unit for skin temperature readings and nocturnal deviations (defaults to US °F).
 public enum TemperatureUnit: String, CaseIterable, Sendable, Equatable {
     case fahrenheit = "F"

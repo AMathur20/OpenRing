@@ -90,6 +90,14 @@ struct OpenRingUITests {
         #expect(TemperatureUnit.current == .celsius)
     }
 
+    @Test("OpenRingVersion exposes canonical v0.3 app version, release tag, and GitHub release URL")
+    func testOpenRingVersionMetadata() {
+        #expect(OpenRingVersion.appVersion == "0.3.0")
+        #expect(OpenRingVersion.releaseTag == "v0.3")
+        #expect(OpenRingVersion.githubRepoURL.absoluteString == "https://github.com/AMathur20/OpenRing")
+        #expect(OpenRingVersion.githubReleaseURL.absoluteString == "https://github.com/AMathur20/OpenRing/releases/tag/v0.3")
+    }
+
     // MARK: - DashboardViewModel Tests
 
     @Test("DashboardViewModel.refresh(for:) loads real non-zero vitals from SleepEpisodeRecord + DailyEvaluationRecord")

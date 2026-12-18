@@ -1,6 +1,6 @@
 # OpenRing Physical Ring Testing Protocol (`v0.3`)
 
-This document provides a step-by-step engineering runbook for deploying **OpenRing** (`v0.2-testable` + Phase A/B `v0.3` updates) to a physical iPhone and verifying real-world Bluetooth Low Energy (BLE) discovery, AES-128 cryptographic authentication, Keychain persistence, odd Gen 3 response tags, fast incremental history synchronization, daytime `0x80` IBI & `0x46` temperature ingestion, Live Daytime Vitals, foreground auto-reconnect, deterministic scoring, local diagnostic inspection, and simulated offline Edge AI streaming with an actual **Oura Ring Gen 3** (Horizon or Heritage).
+This document provides a step-by-step engineering runbook for deploying **OpenRing `v0.3`** (`0.3.0`, git tag `v0.3` — [`RELEASE_v0.3.md`](RELEASE_v0.3.md)) to a physical iPhone and verifying real-world Bluetooth Low Energy (BLE) discovery, AES-128 cryptographic authentication, Keychain persistence, odd Gen 3 response tags, fast incremental history synchronization, daytime `0x80` IBI & `0x46` temperature ingestion, Live Daytime Vitals, foreground auto-reconnect, deterministic scoring, local diagnostic inspection, and simulated offline Edge AI streaming with an actual **Oura Ring Gen 3** (Horizon or Heritage).
 
 > [!TIP]
 > **Full Structured Test-Case Suite (`T5`):** For the complete numbered validation matrix (macOS Swift 6 tests, `openring-mock` virtual ring checks, physical iPhone + Gen 3 triage cases, and raw firmware tag capture templates), see [**`TEST_VALIDATION_GUIDE.md`**](TEST_VALIDATION_GUIDE.md).
@@ -17,10 +17,10 @@ This document provides a step-by-step engineering runbook for deploying **OpenRi
    - USB-C or Lightning cable to connect iPhone to Mac.
 2. **Apple Developer Account**:
    - A free personal Apple ID is sufficient (no paid developer program required).
-3. **No `.gguf` Model Download Required for `v0.2-testable`**:
+3. **No `.gguf` Model Download Required for `v0.3` (`0.3.0`)**:
    - **`OpenRing.xcodeproj` builds and deploys directly out of the box without any `.gguf` model file.**
-   - `v0.2-testable` runs the offline simulated backend (`MockInferenceBackend`, labeled in the UI as `"Simulated AI (Mock Backend — On-Device llama.cpp Deferred)"`) so BLE, SQLite WAL, DSP, and UI testing are completely unblocked.
-   - Optional preparation for future **Phase 6B** (real `llama.cpp` + Metal GPU integration): [`scripts/download_model.sh`](scripts/download_model.sh) downloads `Llama-3.2-3B-Instruct-Q4_K_M.gguf` (`~2.02 GB`), which is **not** needed for this protocol.
+   - `v0.3` runs the offline simulated backend (`MockInferenceBackend`, labeled in the UI as `"Simulated AI (Mock Backend — On-Device llama.cpp Deferred)"`) so BLE, SQLite WAL, DSP, and UI testing are completely unblocked.
+   - Optional preparation for **`v0.4` (Phase 6B On-Device Edge AI** — real `llama.cpp` + Metal GPU integration with explicit in-app `.gguf` downloader): [`scripts/download_model.sh`](scripts/download_model.sh) downloads `Llama-3.2-3B-Instruct-Q4_K_M.gguf` (`~2.02 GB`), which is **not** needed for this protocol.
 
 ---
 
@@ -115,7 +115,7 @@ In **Tab 4: Settings** (and **Settings → Advanced Options**), verify the follo
    - **Diagnostics & Hardware Triage**: **View Local Diagnostic Logs & Raw Packets**.
    - **Local Database (SQLite WAL)**: Shows `SQLite 3 (WAL Mode)` and live counts for **Biometric Samples Stored**, **Temperature Samples Stored**, **Sleep Episodes Stored**, **Daily Evaluations Stored**, **Raw Packets Stored**, **Database File Size (`KB`)**, plus **Prune Raw Packets (> 30 Days)**.
 5. **About OpenRing** (Main Settings):
-   - Displays the **`Offline-First Architecture`** posture, GPLv3 credits, GitHub link, and Roadmap summary.
+   - Displays **App Version (`0.3.0`)**, clickable **Release Tag (`v0.3`)** linking to [GitHub Releases](https://github.com/AMathur20/OpenRing/releases/tag/v0.3), the **`Offline-First Architecture`** posture, GPLv3 credits, GitHub repo link, and the **`v0.3` → `v0.3.1` → `v0.4` → `v1.0` → `v2.0`** Roadmap summary.
 
 ---
 
@@ -170,7 +170,7 @@ In **Tab 4: Settings** (and **Settings → Advanced Options**), verify the follo
 * **Offline Simulated Token Streaming**:
   - Tap **`Synthesize Morning Recovery`** (button updates to **`Synthesizing Offline...`** while streaming, and **`Regenerate Coaching`** after completion).
   - Verify live typewriter streaming renders inline Markdown (`**bold**`, `*italic*`) with an inline cursor, completes in 3 structured paragraphs under 140 words with the FDA SaMD non-diagnostic disclaimer footer, persists to SQLite for the current evaluation date, and works in **Airplane Mode** (Wi-Fi and Cellular OFF, Bluetooth ON).
-  - *(Note: Real on-device `llama.cpp` + Metal GPU inference is deferred to Phase 6B.)*
+  - *(Note: Real on-device `llama.cpp` + Metal GPU inference is scheduled for `v0.4` / Phase 6B.)*
 
 ### Tab 4: Settings (`SettingsView` & `AdvancedSettingsView`)
 * **Preferences**: Switch **Temperature Units** between **`°F`** (default) and **`°C`** and verify Readiness/Sleep/Trends update immediately.
@@ -204,4 +204,4 @@ OpenRing includes an offline ring-buffered diagnostic logger (`DiagnosticLogger`
    - **`Raw Event Tag Inspector`**: Inspects `raw_ingestion_log` directly:
      - **Observed Packet Tags**: Displays hex tag ID, name, packet count, **`Recognized`** vs **`Unrecognized (.raw)`** badge, and latest hex payload preview.
      - **Recent Raw Packets**: Displays tag hex, sequence ID, receive timestamp, and raw hex payload.
-3. Record all **`Unrecognized (.raw)`** tags (including known labeled Gen 3 debug/BLE tags `0x43` `debug_log`, `0x45` `debug_state`, `0x5B` `ble_connection`, `0x61` `debug_data`, as well as Phase 8 biometric targets IBI `0x44`/`0x60`, SpO2 `0x6F`/`0x70`, sleep summaries `0x49`/`0x4C`/`0x4F`/`0x58`, or any new `unknown_0xXX` firmware tags) using the capture template in [**`TEST_VALIDATION_GUIDE.md`**](TEST_VALIDATION_GUIDE.md) to guide Phase 8 decoder implementation.
+3. Record all **`Unrecognized (.raw)`** tags (including known labeled Gen 3 debug/BLE tags `0x43` `debug_log`, `0x45` `debug_state`, `0x5B` `ble_connection`, `0x61` `debug_data`, as well as **`v0.3.1` Overnight Gen 3 Decoder** targets IBI `0x44`/`0x60`, SpO2 `0x6F`/`0x70`, sleep summaries `0x49`/`0x4C`/`0x4F`/`0x58`, or any new `unknown_0xXX` firmware tags) using the capture template in [**`TEST_VALIDATION_GUIDE.md`**](TEST_VALIDATION_GUIDE.md) to guide **`v0.3.1`** decoder implementation.

@@ -1,10 +1,10 @@
-# OpenRing Roadmap: `v0.2-testable` → `v1.0` (and `v2.0`)
+# OpenRing Roadmap: `v0.3` → `v1.0` (and `v2.0`)
 
-This roadmap synthesizes every requirement, bug, architectural gap, and release gate across `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`/`OpenRingApp`, `OpenRing.xcodeproj`, and the project docs ([`Implementation Plan.md`](Implementation%20Plan.md), [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md), [`Decisions Log.md`](Decisions%20Log.md), [`RELEASE_v0.2.md`](RELEASE_v0.2.md)).
+This roadmap synthesizes every requirement, bug, architectural gap, and release gate across `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`/`OpenRingApp`, `OpenRing.xcodeproj`, and the project docs ([`Implementation Plan.md`](Implementation%20Plan.md), [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md), [`Decisions Log.md`](Decisions%20Log.md), [`RELEASE_v0.3.md`](RELEASE_v0.3.md), [`RELEASE_v0.2.md`](RELEASE_v0.2.md)).
 
 > [!TIP]
-> **Immediate Gate — Overnight Physical Gen 3 Capture (Remaining T5 / Phase B):**
-> Phase A (`v0.2.1`, `dc50f8a`) and all non-overnight Phase B (`v0.3`) storage, UX, Settings declutter, test consolidation, and CI work are **complete** (**112/112 Swift Testing tests across 9 suites** + **58/58 `TestRunner` tests**, passing with 0 errors and 0 warnings on **both** Swift `6.1.2` / Xcode 16 and Swift `6.4.4` / Xcode 27.3). Before writing the remaining overnight binary decoders, inspect a real overnight `raw_ingestion_log` from physical Gen 3 hardware (`oura_A038F8A7331B`, fw `2.10.4`) to verify exact nocturnal tags (`0x5D`, `0x4B`/`0x4E`/`0x5A`, `0x46`/`0x69`/`0x75`, `0x42`) and capture ground-truth hex layouts for `0x44`/`0x60` (IBI), `0x49`/`0x4C`/`0x4F`/`0x58` (sleep summaries), `0x6F`/`0x70` (SpO2), and `0x47`/`0x6B`/`0x72` (motion).
+> **Current Release (`v0.3` / `0.3.0`) & Immediate Gate (`v0.3.1` Overnight Capture):**
+> **[`v0.3`](https://github.com/AMathur20/OpenRing/releases/tag/v0.3) (`0.3.0`)** ships all of Phase A (`v0.2.1`, `dc50f8a`) and Phase B storage hardening, core UX, Settings declutter, onboarding, `°F`/`°C` preferences, test consolidation, and CI (**113/113 Swift Testing tests across 9 suites: `50/10/27/10/16`** + **58/58 `TestRunner` tests**, passing with 0 errors and 0 warnings on **both** Apple CLT Swift `6.1.2` / Xcode 16 and Xcode 27.3 / Swift `6.4.4`). Next up is **`v0.3.1`**: inspect a real overnight `raw_ingestion_log` from physical Gen 3 hardware (`oura_A038F8A7331B`, fw `2.10.4`) to verify nocturnal tags (`0x5D`, `0x4B`/`0x4E`/`0x5A`, `0x46`/`0x69`/`0x75`, `0x42`) and capture ground-truth hex layouts for `0x44`/`0x60` (IBI), `0x49`/`0x4C`/`0x4F`/`0x58` (sleep summaries), `0x6F`/`0x70` (SpO2), and `0x47`/`0x6B`/`0x72` (motion).
 
 ---
 
@@ -12,11 +12,12 @@ This roadmap synthesizes every requirement, bug, architectural gap, and release 
 
 ```mermaid
 flowchart LR
-    V02["v0.2-testable (Tagged)"] --> V021["Phase A: v0.2.1 Hardening (Done)"]
-    V021 --> V03["Phase B: v0.3 Core UX & Storage (Done) + Overnight Decoders (Next)"]
-    V03 --> V04["Phase C: v0.4 Phase 6B Real On-Device LLM"]
-    V04 --> V10["Phase D: v1.0 Background Sync, Security & Sideload"]
-    V10 --> V20["Phase E: v2.0 Model Updater, Workouts & Android"]
+    V01["v0.1-testable (c3b9226)"] --> V02["v0.2-testable (e3f3a7a)"]
+    V02 --> V03["v0.3 Current Release (0.3.0)"]
+    V03 --> V031["v0.3.1 Overnight Decoders (Next)"]
+    V031 --> V04["v0.4 Phase 6B On-Device Edge AI"]
+    V04 --> V10["v1.0 Production Sideload Release"]
+    V10 --> V20["v2.0 Model Updater, Workouts & Android"]
 ```
 
 ---
@@ -34,7 +35,7 @@ flowchart LR
 
 ---
 
-## Phase B — `v0.3` Core UX, Storage Hardening, CI & Overnight Decoders
+## Phase B — `v0.3` Core UX, Storage Hardening & CI (COMPLETED — Current Release `0.3.0`)
 
 ### 1. Storage Hardening, Multi-Night Sync & Backfill EMA (COMPLETED)
 - [x] **`v3_storage_hardening` Migration ([`DatabaseService.swift`](Sources/OpenRingStorage/DatabaseService.swift)):** Deduplicated `raw_ingestion_log` via `ringTimestampDecisec` + partial unique index + `INSERT OR IGNORE`, added `rawPacketCount` to `DatabaseStats`, added `pruneRawPackets(olderThanDays:)` + `checkpointWAL()`, added composite `idx_raw_tag_id`, dropped redundant PK indexes (`idx_samples_timestamp`, `idx_temp_timestamp`), and added unbounded/ranged `fetchDailyEvaluations(from:to:)`, `fetchAllTemperatureRecords()`, `fetchAllSleepEpisodes()`, and `fetchDaytimeBiometricsSummary(forDate:)`.
@@ -45,16 +46,18 @@ flowchart LR
 - [x] **Historical Date Steppers & 7d/14d/30d Trend Charts (`P0`):** Added date navigation across Readiness, Sleep, and Recovery plus multi-day Swift Charts in [`TrendChartsView.swift`](Sources/OpenRingUI/Components/TrendChartsView.swift).
 - [x] **Live Daytime Vitals Card (`P1`):** Surfaced synced daytime `0x80` heart rate (Latest HR, Avg HR + range) and `0x46` skin temperature on [`ReadinessDashboardView.swift`](Sources/OpenRingUI/Views/ReadinessDashboardView.swift) (daytime HRV intentionally excluded), even before an overnight sleep session exists.
 - [x] **1-Tap Sync & Live Progress (`P1`):** Added quick sync button and `HistorySyncStatus` bar to `ReadinessDashboardView.bleStatusBar` via [`MainTabView.swift`](Sources/OpenRingUI/Views/MainTabView.swift).
-- [x] **Settings Declutter (`DEC-021`) & Preferences (`P1`):** Streamlined [`SettingsView.swift`](Sources/OpenRingUI/Views/SettingsView.swift) (`My Oura Ring`, `Edge AI Engine`, `Preferences` with default US `°F` / `°C` `TemperatureUnit` toggle, `About OpenRing` with `AMathur20` + GitHub link + full v1.0/v2.0 Roadmap, and `Advanced Options`) and moved AES-128 keys/`0x24`, file-based Data Export (`.csv`/`.json` temp URLs for Biometrics, Temperature, Sleep Episodes, and Daily Evaluations), Full Re-Sync (`0x10`), Local Diagnostics & Raw Tag Inspector, and SQLite WAL stats + Raw Packet pruning into [`AdvancedSettingsView.swift`](Sources/OpenRingUI/Views/AdvancedSettingsView.swift).
+- [x] **Settings Declutter (`DEC-021`) & Preferences (`P1`):** Streamlined [`SettingsView.swift`](Sources/OpenRingUI/Views/SettingsView.swift) (`My Oura Ring`, `Edge AI Engine`, `Preferences` with default US `°F` / `°C` `TemperatureUnit` toggle, `About OpenRing` with **App Version `0.3.0`**, clickable **Release Tag `v0.3`**, `AMathur20` + GitHub link + full v0.3–v2.0 Roadmap, and `Advanced Options`) and moved AES-128 keys/`0x24`, file-based Data Export (`.csv`/`.json` temp URLs for Biometrics, Temperature, Sleep Episodes, and Daily Evaluations), Full Re-Sync (`0x10`), Local Diagnostics & Raw Tag Inspector, and SQLite WAL stats + Raw Packet pruning into [`AdvancedSettingsView.swift`](Sources/OpenRingUI/Views/AdvancedSettingsView.swift).
 - [x] **3-Step Pairing Onboarding Wizard (`P1`):** Added [`PairingOnboardingSheet.swift`](Sources/OpenRingUI/Views/PairingOnboardingSheet.swift) (Welcome/Bluetooth → Scan & Connect → Factory-Reset `0x24` vs Pre-Paired Hex Import & First Sync).
 - [x] **Visual Polish, Accessibility & Safe Startup (`P1`):** Upgraded [`HypnogramChartView.swift`](Sources/OpenRingUI/Components/HypnogramChartView.swift) to floating 5-minute `RectangleMark` stage bands, fixed duplicated Temperature/Efficiency card deltas and added driver-aware autonomic summaries, added empty-state "Go to Settings" deep links, replaced silent DB `catch` blocks with logged/surfaced errors, added VoiceOver accessibility across core views/components, and replaced `OpenRingApp.init()` `fatalError` with a graceful SQLite init recovery view ([`OpenRingApp.swift`](Sources/OpenRingApp/OpenRingApp.swift)).
 
 ### 3. Test Consolidation, Keychain Isolation & CI (COMPLETED)
 - [x] **Keychain Isolation & Deterministic Fixtures:** Added `AuthKeyStoring` + `InMemoryAuthKeyStore` ([`KeychainAuthKeyStore.swift`](Sources/OpenRingCore/Crypto/KeychainAuthKeyStore.swift)) so unit tests and `TestRunner` never touch the host macOS Keychain, and added deterministic `referenceDate`/`calendar` parameters to [`MockDataGenerator.swift`](Sources/OpenRingMock/MockDataGenerator.swift).
-- [x] **Test Consolidation & Hardened `TestRunner`:** Ported all 7 unique `TestRunner` tests into SwiftPM (**112 Swift Testing tests across 9 suites**: `50/10/27/10/15`) and replaced raw `assert()`/`fatalError()` in [`Tests/TestRunner/main.swift`](Tests/TestRunner/main.swift) (**58 tests**) with throwing `expect()`/`fail()`.
+- [x] **Test Consolidation & Hardened `TestRunner`:** Ported all 7 unique `TestRunner` tests into SwiftPM (**113 Swift Testing tests across 9 suites**: `50/10/27/10/16`, incl. `testOpenRingVersionMetadata`) and replaced raw `assert()`/`fatalError()` in [`Tests/TestRunner/main.swift`](Tests/TestRunner/main.swift) (**58 tests**) with throwing `expect()`/`fail()`.
 - [x] **GitHub Actions CI:** Added [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (`macos-15`) running repo hygiene guards (rejecting committed `DEVELOPMENT_TEAM`, `*.gguf`, `*.pkg`), `Package.swift`/`pbxproj`/`xcscheme` lint, `swift test`, and iOS Simulator `xcodebuild` (`CODE_SIGNING_ALLOWED=NO`).
 
-### 4. T5-Driven Overnight Gen 3 Decoders *(Remaining in Phase B — Gated on Overnight Physical Gen 3 Capture)*
+---
+
+## Next Up — `v0.3.1` Overnight Gen 3 Decoders *(Gated on Physical Overnight Capture)*
 - [ ] **Nocturnal & Biometric Decoders ([`RingEvent.swift`](Sources/OpenRingCore/Decoders/RingEvent.swift), [`EventPayloads.swift`](Sources/OpenRingCore/Decoders/EventPayloads.swift)):**
   - `0x44` / `0x60` (nocturnal IBI + amplitude) → high-resolution HRV & `SignalProcessor.computeRmssd`.
   - `0x49` / `0x4C` / `0x4F` / `0x58` (hardware sleep summaries) → cross-check latency, lowest HR, breathing rate, and firmware totals.
