@@ -90,9 +90,9 @@ struct OpenRingUITests {
         #expect(TemperatureUnit.current == .celsius)
     }
 
-    @Test("OpenRingVersion exposes canonical v0.3 app version, release tag, and GitHub release URL")
+    @Test("OpenRingVersion exposes canonical v0.3.0.1 app version, v0.3 release tag, and GitHub release URL")
     func testOpenRingVersionMetadata() {
-        #expect(OpenRingVersion.appVersion == "0.3.0")
+        #expect(OpenRingVersion.appVersion == "0.3.0.1")
         #expect(OpenRingVersion.releaseTag == "v0.3")
         #expect(OpenRingVersion.githubRepoURL.absoluteString == "https://github.com/AMathur20/OpenRing")
         #expect(OpenRingVersion.githubReleaseURL.absoluteString == "https://github.com/AMathur20/OpenRing/releases/tag/v0.3")
@@ -691,6 +691,60 @@ struct OpenRingUITests {
         let evalURL = try #require(vm.exportFileURL)
         #expect(evalURL.lastPathComponent == "openring-evaluations.json")
         #expect(try String(contentsOf: evalURL, encoding: .utf8) == evalJSON)
+    }
+
+    @Test("SettingsViewModel formats Raw Event Tag Inspector report and writes shareable .txt temp file")
+    @MainActor
+    func testRawTagInspectorReportExport() async throws {
+        let db = try DatabaseService(inMemory: true, logger: DiagnosticLogger(capacity: 50))
+        let vm = SettingsViewModel(database: db, keyStore: InMemoryAuthKeyStore())
+        vm.updateTelemetry(RingTelemetry(batteryPercent: 84, firmwareVersion: "3.0.1"))
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        try await db.saveRawPackets([
+            RawIngestionRecord(
+                receivedTimestamp: nowMs,
+                packetType: 0x80,
+                sequenceId: 10,
+                framePayload: Data([0x11, 0x22, 0x33, 0x44]),
+                ringTimestampDecisec: 123_456
+            ),
+            RawIngestionRecord(
+                receivedTimestamp: nowMs + 500,
+                packetType: 0x80,
+                sequenceId: 11,
+                framePayload: Data([0x55, 0x66, 0x77, 0x88]),
+                ringTimestampDecisec: 123_461
+            ),
+            RawIngestionRecord(
+                receivedTimestamp: nowMs + 1000,
+                packetType: 0x43,
+                sequenceId: 12,
+                framePayload: Data([0xDE, 0xAD, 0xBE, 0xEF]),
+                ringTimestampDecisec: nil
+            )
+        ])
+
+        await vm.refresh()
+
+        let report = vm.formattedRawTagInspectorReport()
+        #expect(report.contains("OpenRing Raw Event Tag Inspector Report"))
+        #expect(report.contains("Release Tag: v0.3"))
+        #expect(report.contains("Ring Firmware: 3.0.1 | Battery: 84%"))
+        #expect(report.contains("=== Observed Packet Tags (2) ==="))
+        #expect(report.contains("0x80 green_ibi_quality [Recognized] | 2x"))
+        #expect(report.contains("0x43 debug_log (raw) [Unrecognized (.raw)] | 1x"))
+        #expect(report.contains("=== Recent Raw Packets (3) ==="))
+        #expect(report.contains("seq #11"))
+        #expect(report.contains("ringTs=123461"))
+        #expect(report.contains("de ad be ef"))
+
+        let fileURL = try #require(vm.rawTagInspectorShareFileURL())
+        #expect(fileURL.lastPathComponent == "openring-raw-tags.txt")
+        let fileContents = try String(contentsOf: fileURL, encoding: .utf8)
+        #expect(fileContents.contains("0x80 green_ibi_quality [Recognized] | 2x"))
+        #expect(fileContents.contains("de ad be ef"))
+        #expect(vm.rawTagReportFileURL == fileURL)
     }
 
     // MARK: - TypewriterTextCard Markdown Tests

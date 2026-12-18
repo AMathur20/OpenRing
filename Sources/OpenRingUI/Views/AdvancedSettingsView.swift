@@ -385,6 +385,7 @@ private final class DiagnosticsSheetState: ObservableObject {
 
     @Published var activeTab: InspectorTab = .logs
     @Published var copiedConfirmation: Bool = false
+    @Published var copiedRawConfirmation: Bool = false
 }
 
 struct DiagnosticsInspectorSheet: View {
@@ -516,86 +517,126 @@ struct DiagnosticsInspectorSheet: View {
     }
 
     private var rawEventInspectorPane: some View {
-        List {
-            Section("Observed Packet Tags (\(viewModel.rawTagSummaries.count))") {
-                if viewModel.rawTagSummaries.isEmpty {
-                    Text("No raw packets stored in raw_ingestion_log yet. Sync your ring to inspect firmware event tags.")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                } else {
-                    ForEach(viewModel.rawTagSummaries) { summary in
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 8) {
-                                Text(String(format: "0x%02X", summary.tag))
-                                    .font(.system(.subheadline, design: .monospaced))
-                                    .fontWeight(.bold)
+        let hasRawData = !viewModel.rawTagSummaries.isEmpty || !viewModel.recentRawEvents.isEmpty
+        return VStack(spacing: 10) {
+            // Action bar: Copy Report & Share
+            HStack(spacing: 12) {
+                Button {
+                    copyToClipboard(viewModel.formattedRawTagInspectorReport())
+                    sheetState.copiedRawConfirmation = true
+                    Task {
+                        try? await Task.sleep(for: .milliseconds(1500))
+                        guard !Task.isCancelled else { return }
+                        sheetState.copiedRawConfirmation = false
+                    }
+                } label: {
+                    Label(sheetState.copiedRawConfirmation ? "Copied" : "Copy Report", systemImage: "doc.on.doc")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .disabled(!hasRawData)
 
-                                Text(summary.tagName)
-                                    .font(.subheadline)
-                                    .foregroundColor(.primary)
+                if hasRawData {
+                    if let fileURL = viewModel.rawTagReportFileURL {
+                        ShareLink(item: fileURL) {
+                            Label("Share", systemImage: "square.and.arrow.up")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                    } else {
+                        ShareLink(item: viewModel.formattedRawTagInspectorReport()) {
+                            Label("Share", systemImage: "square.and.arrow.up")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
 
-                                Spacer()
+                Spacer()
+            }
+            .padding(.horizontal, 16)
 
-                                Text("\(summary.count)x")
-                                    .font(.system(.caption, design: .monospaced))
-                                    .fontWeight(.semibold)
-                                    .foregroundColor(.secondary)
+            List {
+                Section("Observed Packet Tags (\(viewModel.rawTagSummaries.count))") {
+                    if viewModel.rawTagSummaries.isEmpty {
+                        Text("No raw packets stored in raw_ingestion_log yet. Sync your ring to inspect firmware event tags.")
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                    } else {
+                        ForEach(viewModel.rawTagSummaries) { summary in
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 8) {
+                                    Text(String(format: "0x%02X", summary.tag))
+                                        .font(.system(.subheadline, design: .monospaced))
+                                        .fontWeight(.bold)
+
+                                    Text(summary.tagName)
+                                        .font(.subheadline)
+                                        .foregroundColor(.primary)
+
+                                    Spacer()
+
+                                    Text("\(summary.count)x")
+                                        .font(.system(.caption, design: .monospaced))
+                                        .fontWeight(.semibold)
+                                        .foregroundColor(.secondary)
+                                }
+
+                                HStack(spacing: 6) {
+                                    Text(summary.isRecognized ? "Recognized" : "Unrecognized (.raw)")
+                                        .font(.caption2)
+                                        .fontWeight(.semibold)
+                                        .foregroundColor(summary.isRecognized ? Theme.optimal : Theme.strain)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background((summary.isRecognized ? Theme.optimal : Theme.strain).opacity(0.14))
+                                        .clipShape(Capsule())
+
+                                    Spacer()
+                                }
+
+                                if !summary.latestHexPreview.isEmpty {
+                                    Text(summary.latestHexPreview)
+                                        .font(.system(.caption2, design: .monospaced))
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(2)
+                                        .textSelection(.enabled)
+                                }
                             }
+                            .padding(.vertical, 3)
+                        }
+                    }
+                }
 
-                            HStack(spacing: 6) {
-                                Text(summary.isRecognized ? "Recognized" : "Unrecognized (.raw)")
-                                    .font(.caption2)
-                                    .fontWeight(.semibold)
-                                    .foregroundColor(summary.isRecognized ? Theme.optimal : Theme.strain)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background((summary.isRecognized ? Theme.optimal : Theme.strain).opacity(0.14))
-                                    .clipShape(Capsule())
+                Section("Recent Raw Packets (\(viewModel.recentRawEvents.count))") {
+                    if viewModel.recentRawEvents.isEmpty {
+                        Text("No recent raw packets recorded.")
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                    } else {
+                        ForEach(viewModel.recentRawEvents) { event in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(String(format: "0x%02X", event.packetType))
+                                        .font(.system(.caption, design: .monospaced))
+                                        .fontWeight(.bold)
+                                    Text("seq #\(event.sequenceId)")
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                    Spacer()
+                                    Text(Date(timeIntervalSince1970: Double(event.receivedTimestampMs) / 1000.0).formatted(date: .abbreviated, time: .standard))
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                }
 
-                                Spacer()
-                            }
-
-                            if !summary.latestHexPreview.isEmpty {
-                                Text(summary.latestHexPreview)
+                                Text(event.hexPayload.isEmpty ? "(empty payload)" : event.hexPayload)
                                     .font(.system(.caption2, design: .monospaced))
                                     .foregroundColor(.secondary)
                                     .lineLimit(2)
                                     .textSelection(.enabled)
                             }
+                            .padding(.vertical, 2)
                         }
-                        .padding(.vertical, 3)
-                    }
-                }
-            }
-
-            Section("Recent Raw Packets (\(viewModel.recentRawEvents.count))") {
-                if viewModel.recentRawEvents.isEmpty {
-                    Text("No recent raw packets recorded.")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                } else {
-                    ForEach(viewModel.recentRawEvents) { event in
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text(String(format: "0x%02X", event.packetType))
-                                    .font(.system(.caption, design: .monospaced))
-                                    .fontWeight(.bold)
-                                Text("seq #\(event.sequenceId)")
-                                    .font(.caption2)
-                                    .foregroundColor(.secondary)
-                                Spacer()
-                                Text(Date(timeIntervalSince1970: Double(event.receivedTimestampMs) / 1000.0).formatted(date: .abbreviated, time: .standard))
-                                    .font(.caption2)
-                                    .foregroundColor(.secondary)
-                            }
-
-                            Text(event.hexPayload.isEmpty ? "(empty payload)" : event.hexPayload)
-                                .font(.system(.caption2, design: .monospaced))
-                                .foregroundColor(.secondary)
-                                .lineLimit(2)
-                                .textSelection(.enabled)
-                        }
-                        .padding(.vertical, 2)
                     }
                 }
             }

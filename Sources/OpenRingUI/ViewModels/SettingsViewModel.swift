@@ -69,6 +69,7 @@ public final class SettingsViewModel: ObservableObject {
     @Published public private(set) var recentRawEvents: [RawIngestionRecord] = []
     @Published public var selectedLogSubsystem: DiagnosticLogger.Subsystem? = nil
     @Published public private(set) var diagnosticExportText: String = ""
+    @Published public private(set) var rawTagReportFileURL: URL? = nil
 
     // Export Status & Sheet Controls
     @Published public var showingKeyImportSheet: Bool = false
@@ -526,10 +527,86 @@ public final class SettingsViewModel: ObservableObject {
         }
 
         do {
-            self.recentRawEvents = try await database.fetchRecentRawEvents(limit: 50)
+            self.recentRawEvents = try await database.fetchRecentRawEvents(limit: 100)
         } catch {
             self.recentRawEvents = []
             await diagnosticLogger.log(.database, level: .error, "Failed to load recent raw events: \(error.localizedDescription)")
+        }
+
+        if rawTagSummaries.isEmpty && recentRawEvents.isEmpty {
+            self.rawTagReportFileURL = nil
+        } else {
+            self.rawTagReportFileURL = rawTagInspectorShareFileURL()
+        }
+    }
+
+    /// Formats a plain-text triage report of observed packet tags and recent raw payloads
+    /// for clipboard copy or file sharing from the Raw Event Tag Inspector.
+    public func formattedRawTagInspectorReport() -> String {
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+
+        let bundleVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
+        let effectiveVersion = bundleVersion ?? OpenRingVersion.appVersion
+        let firmwareLabel = firmwareVersion ?? "Unknown"
+        let batteryLabel = ringBatteryLevel.map { "\($0)%" } ?? "Unknown"
+        let totalCount = max(totalRawPackets, rawTagSummaries.reduce(0) { $0 + $1.count })
+
+        var lines: [String] = [
+            "OpenRing Raw Event Tag Inspector Report",
+            "App Version: \(effectiveVersion) (Release Tag: \(OpenRingVersion.releaseTag))",
+            "Exported At: \(iso.string(from: Date()))",
+            "Ring Firmware: \(firmwareLabel) | Battery: \(batteryLabel)",
+            "Observed Tag Types: \(rawTagSummaries.count) | Total Raw Packets: \(totalCount)",
+            "",
+            "=== Observed Packet Tags (\(rawTagSummaries.count)) ==="
+        ]
+
+        if rawTagSummaries.isEmpty {
+            lines.append("(none)")
+        } else {
+            for summary in rawTagSummaries {
+                let tagHex = String(format: "0x%02X", summary.tag)
+                let statusTag = summary.isRecognized ? "[Recognized]" : "[Unrecognized (.raw)]"
+                let latestDate = Date(timeIntervalSince1970: Double(summary.latestReceivedMs) / 1000.0)
+                lines.append("- \(tagHex) \(summary.tagName) \(statusTag) | \(summary.count)x | latest=\(iso.string(from: latestDate))")
+                let hexText = summary.latestHexPreview.isEmpty ? "(empty payload)" : summary.latestHexPreview
+                lines.append("  hex: \(hexText)")
+            }
+        }
+
+        lines.append("")
+        lines.append("=== Recent Raw Packets (\(recentRawEvents.count)) ===")
+
+        if recentRawEvents.isEmpty {
+            lines.append("(none)")
+        } else {
+            for event in recentRawEvents {
+                let tagHex = String(format: "0x%02X", event.packetType)
+                let receivedDate = Date(timeIntervalSince1970: Double(event.receivedTimestampMs) / 1000.0)
+                let ringTsPart = event.ringTimestampDecisec.map { " | ringTs=\($0)" } ?? ""
+                let hexText = event.hexPayload.isEmpty ? "(empty payload)" : event.hexPayload
+                lines.append("- seq #\(event.sequenceId) | \(iso.string(from: receivedDate))\(ringTsPart) | \(tagHex) | \(hexText)")
+            }
+        }
+
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Writes `formattedRawTagInspectorReport()` to a temporary `.txt` file for `ShareLink` export.
+    public func rawTagInspectorShareFileURL() -> URL? {
+        let report = formattedRawTagInspectorReport()
+        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("openring-raw-tags.txt")
+        do {
+            try report.write(to: tempURL, atomically: true, encoding: .utf8)
+            return tempURL
+        } catch {
+            diagnosticLogger.logAsync(
+                .app,
+                level: .error,
+                "Failed to write raw tag inspector report temp file: \(error.localizedDescription)"
+            )
+            return nil
         }
     }
 
