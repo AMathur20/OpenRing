@@ -13,12 +13,12 @@ OpenRing restores device sovereignty by establishing an offline bridge directly 
 
 | Dimension | Architectural Decision | Core Rationale & Current `v0.2-testable` Posture |
 | :--- | :--- | :--- |
-| **Data Sovereignty** | Offline-First & Zero Telemetry | Zero network APIs, cloud accounts, or analytics SDKs in code (`Offline-First Architecture`). Formal runtime sandbox & `.entitlements` audit is scheduled for Phase 8 (`DEC-006`). |
+| **Data Sovereignty** | Zero-Telemetry Biometric Air-Gap | Zero analytics, cloud accounts, or biometric network egress ever (`DEC-006` amended by `DEC-021`). Phase 6B adds only an explicit, user-triggered, SHA-256-verified in-app `.gguf` model downloader; biometric zero-egress audit runs in Phase 8. |
 | **Primary Platform** | Native iOS (Swift 6 & SwiftUI) | Direct access to CoreBluetooth, Keychain (`SecItem*`), Apple `Accelerate` (`vDSP`), native `libsqlite3`, and future Metal GPU inference (`DEC-001`, `DEC-018`). |
 | **Concurrency Model** | Swift 6 Isolated Actors | Compiler-enforced data-race freedom (`-swift-version 6`, `SWIFT_STRICT_CONCURRENCY = complete`) across BLE ingestion, SQLite persistence, diagnostics, and AI inference (`DEC-003`). |
-| **Local Persistence** | Native `libsqlite3` in WAL Mode | Zero third-party dependencies (`DEC-015`). Thread-safe WAL mode with `v1` + `v2` migrations, 64-event micro-batched streaming commits, and sub-millisecond (`0.72 ms`) 30-day range queries. |
+| **Local Persistence** | Native `libsqlite3` in WAL Mode | Zero third-party dependencies (`DEC-015`). Thread-safe WAL mode with `v1` + `v2` migrations, 64-event micro-batched streaming commits, sub-millisecond (`0.72 ms`) 30-day range queries, and planned native `SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN` encryption (`DEC-021`). |
 | **Biometric Decoding** | Lossless Raw + Firmware Staging | Persists every raw BLE frame in `raw_ingestion_log` for hardware triage, anchors ring deciseconds via Tag `0x42`, ingests live daytime `0x80` IBI samples, and decodes on-device 2-bit hypnograms (`0x4B`/`0x4E`/`0x5A`, 4 stages/byte). |
-| **Edge AI Engine** | Dual-Backend (`Mock` Now / `llama.cpp` Phase 6B) | **`v0.2-testable`** runs `MockInferenceBackend` (`simulated-mock-v0.1`), explicitly labeled `"Simulated AI (Mock Backend — On-Device llama.cpp Deferred)"` in the UI (`DEC-017`, `DEC-019`). `LlamaCppBackend` is a scaffold stub pending **Phase 6B** real `llama.cpp` + Metal GPU execution of `Llama-3.2-3B-Instruct-Q4_K_M.gguf` (`~2.02 GB`, `~1.85–2.2 GB` peak RAM). |
+| **Edge AI Engine** | Dual-Backend (`Mock` Now / `llama.cpp` Phase 6B) | **`v0.2-testable`** runs `MockInferenceBackend` (`simulated-mock-v0.1`), explicitly labeled `"Simulated AI (Mock Backend — On-Device llama.cpp Deferred)"` in the UI (`DEC-017`, `DEC-019`). **Phase 6B** adds real `llama.cpp` + Metal GPU with an opt-in, SHA-256-verified in-app downloader recommending **Standard (`~2.02 GB` `Llama-3.2-3B`)** for 8 GB+ iPhones or **Compact (`~0.80 GB` `Llama-3.2-1B`)** for 4–6 GB iPhones (`DEC-021`). |
 | **Regulatory Stance** | Functional Wellness / Recovery Framing | Strictly sports physiology and sleep hygiene (<140 words, 3 paragraphs, FDA SaMD disclaimer) to maintain non-diagnostic posture and App Store 1.4.1 compliance (`DEC-005`). |
 
 ---
@@ -33,10 +33,10 @@ We execute development in structured, test-verified phases tracked in [`Implemen
 [Immediate Track T5: Hardware & Mock Triage (v0.2-testable)]  ──► [IN PROGRESS (Daytime Gen 3 Validated; Overnight Sleep Next)]
 [Phase 2: Scaffolding & Virtual Mock Harness]                 ──► [COMPLETED (88 Swift Testing + 58 TestRunner)]
 [Phase 3: CoreBluetooth Central Engine]                       ──► [COMPLETED FOR v0.2 (Bg Restore in Phase 8)]
-[Phase 4: Local Storage Engine & SyncCoordinator]             ──► [COMPLETED FOR v0.2 (Encryption/ACK in Phase 8)]
+[Phase 4: Local Storage Engine & SyncCoordinator]             ──► [COMPLETED FOR v0.2 (Encryption/Compaction in Phase 8)]
 [Phase 5: Deterministic DSP & Readiness Pipelines]            ──► [COMPLETED FOR v0.2 (0x44/0x60 IBI & Motion in Phase 8)]
 [Phase 6A: Edge AI Protocol, Prompting & Mock Backend]        ──► [COMPLETED]
-[Phase 6B: Real llama.cpp + Metal GPU (~2.02 GB GGUF)]        ──► [DEFERRED POST-T5]
+[Phase 6B: Real llama.cpp + Metal & Opt-In GGUF Downloader]   ──► [DEFERRED POST-T5]
 [Phase 7: Native SwiftUI Views, Diagnostics & Charts]         ──► [COMPLETED FOR v0.2]
 [Phase 8: Background Sync, Extra Decoders & Audit]            ──► [NOT STARTED / DEFERRED]
 ```
@@ -46,7 +46,7 @@ We execute development in structured, test-verified phases tracked in [`Implemen
 * Verified Nordic GATT UUIDs: Service `98ed0001`, Write `98ed0002`, Notify `98ed0003` (`DEC-009`).
 * Confirmed App-Level Auth Handshake: **AES-128 / ECB mode with PKCS#7 padding** over a 15-byte challenge nonce and a 16-byte shared key, plus factory-reset key provisioning (`Packet 0x24` → ACK `0x25`).
 * Verified on-device Gen 3 sleep staging (tags `0x4B`, `0x4E`, `0x5A`) as 2-bit hypnogram codes (`DEEP`, `LIGHT`, `REM`, `AWAKE`, 4 stages/byte, `DEC-010`, `DEC-011`).
-* Recorded all **20 accepted Architecture Decision Records (`DEC-001`–`DEC-020`)** in [`Decisions Log.md`](Decisions%20Log.md).
+* Recorded all **21 accepted Architecture Decision Records (`DEC-001`–`DEC-021`)** in [`Decisions Log.md`](Decisions%20Log.md).
 
 ### ✅ Immediate Track T1–T4 (`v0.1-testable`) & Phases 2–5, 6A, 7 (Completed)
 * **T1 — Green Swift 6 Builds & Automated Tests:**
@@ -73,9 +73,10 @@ We execute development in structured, test-verified phases tracked in [`Implemen
   * See [`RELEASE_v0.2.md`](RELEASE_v0.2.md) for full `v0.2-testable` release notes.
 * **Next Up (Remaining T5):** Execute overnight sleep verification on physical Oura Ring Gen 3 (`0x5D` nocturnal HRV, `0x4B`/`0x4E`/`0x5A` hardware hypnograms, sleep summary tags) using [**`TEST_VALIDATION_GUIDE.md`**](TEST_VALIDATION_GUIDE.md) and [**`TESTING_WITH_RING.md`**](TESTING_WITH_RING.md) to finalize Phase 8 decoder scope.
 
-### ⏳ Deferred Post-T5 Scope (Phase 6B & Phase 8)
-* **Phase 6B (Real `llama.cpp` + Metal GPU):** Replace the `LlamaCppBackend` stub with real `llama.cpp` XCFramework/Metal execution of `Llama-3.2-3B-Instruct-Q4_K_M.gguf` (`~2.02 GB`), SHA-256 checksum validation, and physical-device peak RAM profiling.
-* **Phase 8 (Hardening & Remaining Decoders):** `CBCentralManager` `willRestoreState` background sync, pointer-safe ring flash ACK, encryption at rest (`NSFileProtectionComplete` / SQLCipher), formal network sandbox/entitlements audit, and additional binary decoders informed by T5 captures (`0x44`/`0x60` IBI wired into `computeRmssd`, `0x6F`/`0x70` SpO2, `0x49`/`0x4C`/`0x4F`/`0x58` sleep summaries, and 3-axis/MAD `0x47`/`0x6B`/`0x72` motion).
+### ⏳ Deferred Post-T5 Scope (Phase 6B, Phase 8 & `v2.0`, `DEC-021`)
+* **Phase 6B (Real `llama.cpp` + Metal GPU & Opt-In Downloader):** Replace the `LlamaCppBackend` stub with real `llama.cpp` XCFramework/Metal execution and an explicit, user-triggered, SHA-256-verified in-app `.gguf` downloader (`Application Support/openring/models/`, `isExcludedFromBackup = true`; zero biometric egress) recommending **Standard (`~2.02 GB` `Llama-3.2-3B-Instruct-Q4_K_M`, 8 GB+ iPhones + `increased-memory-limit`)** or **Compact (`~0.80 GB` `Llama-3.2-1B-Instruct-Q4_K_M`, 4–6 GB iPhones)** based on `ProcessInfo.physicalMemory`.
+* **Phase 8 (`v1.0` Hardening, Sideload Polish & Remaining Decoders):** `CBCentralManager` `willRestoreState` background sync (retaining `v0.2`'s non-destructive client-side incremental cursor — never wiping ring flash pointers), native Apple encryption at rest (`SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN` + `FileProtectionType.completeUnlessOpen`), biometric zero-egress audit, decluttered Settings with an **Advanced** sub-screen, `Assets.xcassets` + 1024×1024 `AppIcon` targeting open-source Xcode sideload for `v1.0` (App Store submission deferred post-`v1.0`), and additional binary decoders informed by T5 captures (`0x44`/`0x60` IBI wired into `computeRmssd`, `0x6F`/`0x70` SpO2, `0x49`/`0x4C`/`0x4F`/`0x58` sleep summaries, and 3-axis/MAD `0x47`/`0x6B`/`0x72` motion).
+* **`v2.0` Roadmap:** Enhance the opt-in in-app model downloader to check for and update to a newer similarly-sized model (`~2 GB` or `~0.8 GB` tier, pinned SHA-256, zero biometric egress), add custom GGUF import via iOS Files, add a 5th **Workout Tracking** tab, and evaluate App Store submission & Android (`DEC-001`, `DEC-012`, `DEC-018`, `DEC-021`).
 
 ---
 
@@ -117,7 +118,7 @@ Primary sleep episodes concluding in the morning are assigned to the **wake-up d
 ```
 openring/
 ├── README.md                             # Project overview, build commands & status
-├── Decisions Log.md                      # Architecture Decision Records (DEC-001 – DEC-020)
+├── Decisions Log.md                      # Architecture Decision Records (DEC-001 – DEC-021)
 ├── Implementation Plan.md                # Phased implementation roadmap & T1–T5 track
 ├── OpenRing App Engineering Docs.md      # Unified PRD & Technical Design Document
 ├── TEST_VALIDATION_GUIDE.md              # Structured T5 macOS, mock & physical ring test suite
@@ -380,7 +381,7 @@ chmod +x scripts/download_model.sh
 * [**`RELEASE_v0.1.md`**](RELEASE_v0.1.md): `v0.1-testable` baseline release notes (git tag `v0.1-testable` at `c3b9226`).
 * [**`Implementation Plan.md`**](Implementation%20Plan.md): Detailed 8-phase technical execution plan, completed T1–T4 milestone tracking, and active T5 triage status.
 * [**`OpenRing App Engineering Docs.md`**](OpenRing%20App%20Engineering%20Docs.md): Reconciled Product Requirements Document (PRD) and Technical Design Document (TDD).
-* [**`Decisions Log.md`**](Decisions%20Log.md): Architecture Decision Records (ADRs) tracking all **20 accepted decisions (`DEC-001`–`DEC-020`)**.
+* [**`Decisions Log.md`**](Decisions%20Log.md): Architecture Decision Records (ADRs) tracking all **21 accepted decisions (`DEC-001`–`DEC-021`)**.
 * [**`LICENSE`**](LICENSE): GNU General Public License v3.0 with Apple App Store & Google Play Store Exception.
 
 ---

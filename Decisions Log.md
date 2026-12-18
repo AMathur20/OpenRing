@@ -13,7 +13,7 @@ This document records all key architectural, technical, product, and regulatory 
 | **DEC-003** | Isolated Swift Actor Concurrency Model | **Accepted** | 2026-09-16 | Concurrency & Safety |
 | **DEC-004** | On-Device 4-Bit Llama-3.2-3B-Instruct for Recovery Coaching | **Accepted** | 2026-09-16 | Edge AI & Inference |
 | **DEC-005** | Strict Functional Wellness Framing (Rejection of Clinical Models) | **Accepted** | 2026-09-16 | Regulatory & Compliance |
-| **DEC-006** | Zero-Telemetry & Air-Gapped Network Sandboxing | **Accepted** | 2026-09-16 | Privacy & Security |
+| **DEC-006** | Zero-Telemetry Biometric Air-Gap & Opt-In Model Download (`Amended by DEC-021`) | **Accepted (Amended)** | 2026-09-16 | Privacy & Security |
 | **DEC-007** | Segregated Memory Footprints: Foreground-Only Inference | **Accepted** | 2026-09-16 | Performance & Systems |
 | **DEC-008** | Phased Development Roadmap Starting with Phase 1 Clarifications | **Accepted** | 2026-09-16 | Process & Methodology |
 | **DEC-009** | BLE Cryptographic Handshake (AES-128-ECB PKCS#7 & GATT 0x98ED) | **Accepted** | 2026-09-16 | BLE Protocol |
@@ -28,6 +28,7 @@ This document records all key architectural, technical, product, and regulatory 
 | **DEC-018** | Native SwiftUI Modular Architecture, 4-Tab Navigation & Semantic Theming | **Accepted** | 2026-09-18 | UI & App Architecture |
 | **DEC-019** | Testable-First Milestone (`v0.1-testable`), Keychain Auth Persistence & Diagnostic Observability | **Accepted** | 2026-12-15 | Scoping, Security & Observability |
 | **DEC-020** | Gen 3 Hardware-Triage Protocol Fixes, Incremental Sync, Auto-Reconnect & Daytime `0x80` IBI (`v0.2-testable`) | **Accepted** | 2026-12-18 | BLE Protocol, Sync & Storage |
+| **DEC-021** | `v1.0`/`v2.0` Roadmap Lock-In: Opt-In GGUF Downloader, `completeUnlessOpen` Encryption, Non-Destructive Cursor, Sideload & Settings UX | **Accepted** | 2026-12-18 | Edge AI, Security, UX & Release |
 
 ---
 
@@ -98,14 +99,14 @@ This document records all key architectural, technical, product, and regulatory 
 
 ---
 
-### DEC-006: Zero-Telemetry & Air-Gapped Network Sandboxing
-* **Status:** Accepted
-* **Date:** 2026-09-16
-* **Context:** A core value proposition of OpenRing is absolute privacy and data sovereignty for quantified-self users and security-conscious individuals.
-* **Decision:** Strip all incoming and outgoing network entitlements from the app bundle. The sandbox contains zero network socket capabilities.
-* **Rationale:** Guarantees by design that biological telemetry cannot leave the physical iPhone, eliminating cloud breach risks and building total trust.
-* **Consequences:** No cloud backups, no remote diagnostics/crash reporting, no remote analytics. All updates and asset loading must occur locally or via official App Store binaries.
-* **Implementation Status (`v0.1-testable`):** Static source audit confirms zero network APIs, sockets, or third-party telemetry imports (`URLSession`, `Network`, analytics SDKs) across all `Sources/` modules. Runtime network sandbox verification, entitlements hardening, and App Store binary inspection are **deferred to Phase 8**; `SettingsView` honestly reflects this posture (`zeroNetworkVerified = false`, `"Offline-First Architecture (No Network APIs in Code; Sandbox Audit Pending Phase 8)"`).
+### DEC-006: Zero-Telemetry Biometric Air-Gap & Opt-In Model Download (Amended by DEC-021)
+* **Status:** Accepted (Amended 2026-12-18 by [DEC-021](#dec-021-v10v20-roadmap-lock-in-opt-in-gguf-downloader-completeunlessopen-encryption-non-destructive-cursor-sideload--settings-ux))
+* **Date:** 2026-09-16 (Amended 2026-12-18)
+* **Context:** A core value proposition of OpenRing is absolute privacy and data sovereignty for quantified-self users and security-conscious individuals. Originally, OpenRing planned to strip all network capabilities and bundle a `~2.02 GB` `.gguf` directly inside the `.ipa`. However, bundling 2+ GB inside the Xcode project slows sideloading, bloats installs, and locks 4–6 GB iPhones into a model tier that risks foreground Jetsam termination.
+* **Decision (Amended by DEC-021):** Maintain a **strict zero-telemetry biometric air-gap** — zero analytics, zero crash reporting, zero cloud accounts/sync, and **zero biometric egress ever** — while permitting an **explicit, user-triggered in-app `.gguf` model download only** (via SHA-256-verified `URLSession` into `Application Support/openring/models/` with `isExcludedFromBackup = true`). All BLE ingestion, SQLite persistence, DSP scoring, and AI inference run 100% offline.
+* **Rationale:** Preserves absolute biometric data sovereignty (biological telemetry never touches a network stack) while keeping the app binary lean, allowing RAM-matched Standard (`~2.02 GB`) vs. Compact (`~0.80 GB`) model selection, and enabling opt-in model updates in `v2.0`.
+* **Consequences:** No cloud backups, no remote diagnostics/crash reporting, no remote analytics, and no automatic background network calls. Network access in Phase 6B is strictly isolated to the user-initiated `.gguf` download flow with pinned SHA-256 integrity checks.
+* **Implementation Status (`v0.2-testable`):** Static source audit confirms zero network APIs, sockets, or third-party telemetry imports (`URLSession`, `Network`, analytics SDKs) across all `Sources/` modules today. The isolated, user-triggered `.gguf` downloader arrives in **Phase 6B**; biometric zero-egress audit is scheduled for **Phase 8** (`SettingsView` honestly reflects `"Offline-First Architecture (No Network APIs in Code; Sandbox Audit Pending Phase 8)"`).
 
 ---
 
@@ -190,7 +191,7 @@ This document records all key architectural, technical, product, and regulatory 
   * Metal GPU backend delivers fast inference (25–35 tokens/sec on iPhone 16 A18).
   * Bundling in v1.0 preserves the zero-network air-gapped security model.
 * **Consequences:** Full v1.0 app bundle size will be ~2.05 GB (model weights ~2.02 GB, updated from an earlier ~1.45–1.5 GB estimate). Inference occurs strictly in the foreground. User-facing model management is deferred to v2.0.
-* **Implementation Status (`v0.1-testable`):** **Deferred to Phase 6B.** To keep `OpenRing.xcodeproj` immediately buildable and deployable for physical hardware validation without requiring a ~2.02 GB download ([DEC-019](#dec-019-testable-first-milestone-v01-testable-keychain-auth-persistence--diagnostic-observability)), the mandatory `.gguf` Copy Bundle Resources entry was removed for `v0.1-testable`, `LlamaCppBackend` remains a Phase 6A scaffold stub (`isSimulated = true`), and `OpenRingApp` wires `MockInferenceBackend` ([DEC-017](#dec-017-dual-backend-edge-ai-engine--foreground-jetsam-defense)) with explicit simulated-AI banners.
+* **Implementation Status (`v0.2-testable` & `DEC-021` Amendment):** **Deferred to Phase 6B.** To keep `OpenRing.xcodeproj` immediately buildable and deployable without bundling multi-gigabyte weights ([DEC-019](#dec-019-testable-first-milestone-v01-testable-keychain-auth-persistence--diagnostic-observability)), `LlamaCppBackend` remains a Phase 6A scaffold stub (`isSimulated = true`) while `MockInferenceBackend` ([DEC-017](#dec-017-dual-backend-edge-ai-engine--foreground-jetsam-defense)) is active. Per [DEC-021](#dec-021-v10v20-roadmap-lock-in-opt-in-gguf-downloader-completeunlessopen-encryption-non-destructive-cursor-sideload--settings-ux), `v1.0` replaces `.ipa` weight bundling with an **explicit, user-triggered, SHA-256-verified in-app `.gguf` downloader** offering RAM-recommended **Standard (`~2.02 GB`, `Llama-3.2-3B-Instruct-Q4_K_M`)** or **Compact (`~0.80 GB`, `Llama-3.2-1B-Instruct-Q4_K_M`)** tiers stored in `Application Support/openring/models/` (`isExcludedFromBackup = true`), with opt-in same-tier model updates planned for `v2.0`.
 
 ---
 
@@ -327,4 +328,30 @@ This document records all key architectural, technical, product, and regulatory 
   4. **Daytime `0x80` IBI Ingestion, Temperature Stats, `.raw` Labels & Micro-Batched WAL Streaming:** Wire `0x80` (`green_ibi_quality`) into `SyncCoordinator.makeBiometricSampleFromIBI` (filtering beats outside `300...2000 ms` and computing mean HR + outlier-safe adjacent-pair rMSSD + normalized PPG quality) into `biometric_samples`; expose `DatabaseStats.temperatureCount` as **`Temperature Samples Stored`** in `SettingsView`; label observed Gen 3 `.raw` tags `0x43` (`debug_log`), `0x45` (`debug_state`), `0x5B` (`ble_connection`), and `0x61` (`debug_data`) in `RawTagSummary`; and buffer streamed events into 64-event atomic `saveSyncBatch` micro-batches (`streamBatchSize = 64`, flushed on threshold, 500ms idle debounce, stream close, or `async stopSync()`).
 * **Rationale:** Aligns OpenRing directly with observed physical Oura Ring Gen 3 firmware behavior, makes multi-day history drains fast and resumable without redundant re-syncing, eliminates noisy error banners on normal ring sleep/disconnect cycles, delivers immediate daytime biometric feedback before overnight sleep testing, and cuts SQLite WAL write overhead during large BLE bursts.
 * **Consequences:** Tagged as **`v0.2-testable`** (`RELEASE_v0.2.md`), verified with **88 Swift Testing tests across 9 suites** (`41/10/18/10/9`) + **58 standalone `TestRunner` tests** (0 errors, 0 warnings on Swift `6.4.4` / Xcode 27.3; note older Swift `6.1.2` CommandLineTools fails strict concurrency on `OpenRingUI`). Remaining T5 validation focuses on overnight sleep capture (`0x5D` / `0x4B` / sleep summary tags) ahead of Phase 6B and Phase 8.
+
+---
+
+### DEC-021: `v1.0`/`v2.0` Roadmap Lock-In: Opt-In GGUF Downloader, `completeUnlessOpen` Encryption, Non-Destructive Cursor, Sideload & Settings UX
+* **Status:** Accepted
+* **Date:** 2026-12-18
+* **Context:** Following `v0.2-testable` physical Oura Ring Gen 3 validation, six open architectural and product trade-offs required resolution before executing Phase 6B (`llama.cpp` + Metal) and Phase 8 (`v1.0` hardening): (1) how to deliver multi-gigabyte `.gguf` weights across both 4–6 GB and 8 GB+ iPhones without breaking the biometric air-gap or bloating the Xcode bundle; (2) how to encrypt SQLite at rest without breaking locked-screen background BLE sync (`FR-BLE-02`) or violating zero-external-dependency storage (`DEC-015`); (3) whether `v1.0` should mutate ring flash pointers via ring-side ACK or preserve the non-destructive client-side incremental cursor; (4) `v1.0` distribution scope and app branding; (5) keeping **Tab 4: Settings** approachable as diagnostic/power-user tools grow; and (6) keeping on-device LLM weights fresh in `v2.0`.
+* **Decision:**
+  1. **Strict Zero-Telemetry Biometric Air-Gap + Explicit User-Triggered In-App `.gguf` Downloader (Amends [DEC-006](#dec-006-zero-telemetry-biometric-air-gap--opt-in-model-download-amended-by-dec-021) & [DEC-012](#dec-012-edge-llm-runtime-llamacpp-with-bundled-gguf-model)):**
+     * Maintain absolute zero-telemetry biometric isolation (zero analytics, zero cloud sync, zero biometric egress).
+     * Replace `.ipa` model bundling with an **explicit, user-triggered in-app `.gguf` downloader** using SHA-256-verified `URLSession` writes into `Application Support/openring/models/` with `isExcludedFromBackup = true`.
+     * Detect physical RAM via `ProcessInfo.processInfo.physicalMemory` and recommend between two tiers:
+       * **Standard (`~2.02 GB`):** `Llama-3.2-3B-Instruct-Q4_K_M.gguf` — recommended for **8 GB+ iPhones** (paired with `com.apple.developer.kernel.increased-memory-limit` entitlement).
+       * **Compact (`~0.80 GB`):** `Llama-3.2-1B-Instruct-Q4_K_M.gguf` — recommended for **4–6 GB iPhones** to stay safely beneath foreground Jetsam ceilings.
+     * **`v2.0` Roadmap Enhancement:** Extend the in-app model downloader to check for and update to a newer similarly-sized model (`~2 GB` or `~0.8 GB` tier) when available — strictly opt-in and user-triggered, with pinned SHA-256 verification and zero biometric egress.
+  2. **Native Hardware SQLite Encryption at Rest (`completeUnlessOpen`):**
+     * Standardize on Apple's native **`SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN`** paired with `FileProtectionType.completeUnlessOpen` on the SQLite database/WAL files (hardware AES-256 via Apple Secure Enclave).
+     * Rejects SQLCipher (preserves zero external dependencies per [DEC-015](#dec-015-native-sqlite3-wal-engine-layer-zero-external-dependencies)) and rejects `NSFileProtectionComplete` (which locks database access while the iPhone is locked and breaks overnight background `willRestoreState` BLE syncs).
+  3. **Non-Destructive Ring Sync Strategy for `v1.0`:**
+     * Keep `v0.2`'s **non-destructive client-side incremental cursor** (`UserDefaults` per-page checkpoint + `0x13` ring-reboot reset guard) as the `v1.0` architecture. OpenRing will **not** mutate or wipe the ring's internal flash read pointers, preserving hardware safety and side-by-side testing with the ring's onboard buffer.
+  4. **`v1.0` Distribution Target & App Icon:**
+     * Target **open-source Xcode sideload** for `v1.0` (deferring Apple App Store submission to post-`v1.0`) while shipping a polished **`Assets.xcassets` + 1024×1024 `AppIcon`** in `v1.0`.
+  5. **Settings UX Cleanup (`Advanced` Sub-Screen):**
+     * Declutter **Tab 4: Settings** by moving low-level technical controls — AES-128 hex key import/generation/`0x24` provisioning, **Full Re-Sync from Start (0x10)**, **Local Diagnostic Logs & Raw Event Tag Inspector**, and SQLite WAL stats/compaction — into a dedicated **Advanced** sub-screen so primary Settings stays clean and approachable.
+* **Rationale:** Eliminates 2+ GB app bundle bloat while keeping biometric data 100% air-gapped, prevents Jetsam OOMs on 4–6 GB iPhones, delivers zero-dependency Secure Enclave encryption compatible with locked-screen background sync, guarantees non-destructive ring operation, keeps `v1.0` focused on shipping a polished sideloadable iOS build, and streamlines day-to-day UX without sacrificing power-user diagnostics.
+* **Consequences:** Phase 6B implements the isolated, user-triggered SHA-256 `.gguf` downloader and two-tier RAM recommender; Phase 8 implements `SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN`, `Assets.xcassets`/`AppIcon`, and the Settings **Advanced** sub-screen while removing ring-side flash pointer mutation and App Store submission from `v1.0` blockers. `v2.0` tracks opt-in same-tier model updates alongside user GGUF import and Workout Tracking.
 

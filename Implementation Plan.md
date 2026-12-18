@@ -12,7 +12,7 @@ OpenRing is an offline, zero-telemetry, local-first mobile client for Oura Ring 
 > **Active Milestone: `v0.2-testable` — T1–T4 Completed, T5 In Progress (Physical Gen 3 Daytime Triage Complete — Overnight Sleep Verification Pending)**
 > T1 through T4 (`v0.1-testable` @ `c3b9226`) and daytime physical Oura Ring Gen 3 hardware triage (`v0.2-testable`, `DEC-020`) are complete and verified. The immediate next step to finish **T5** is executing overnight sleep capture on physical Oura Ring Gen 3 using [`TEST_VALIDATION_GUIDE.md`](TEST_VALIDATION_GUIDE.md) and [`TESTING_WITH_RING.md`](TESTING_WITH_RING.md) to verify nocturnal `0x5D` HRV, `0x4B`/`0x4E`/`0x5A` hardware hypnograms, and sleep summary tags before beginning Phase 6B and Phase 8.
 
-Key scoping decisions governing this testable milestone (recorded in [`Decisions Log.md`](Decisions%20Log.md), including `DEC-019` and `DEC-020`):
+Key scoping decisions governing this testable milestone and the path to `v1.0`/`v2.0` (recorded in [`Decisions Log.md`](Decisions%20Log.md), including `DEC-006` amended, `DEC-019`, `DEC-020`, and `DEC-021`):
 
 1. **Primary Testing Targets:** Physical Oura Ring Gen 3 paired with an iPhone (Xcode build + real BLE scan/connect/sync/diagnostic logging) **and** macOS Swift 6 test suite + `MockRunner` virtual peripheral testing.
 2. **Edge AI Scope (Deferred Real Runtime):** Use the deterministic simulated AI backend (`MockInferenceBackend`, model tag `simulated-mock-v0.1`) **explicitly labeled as `"Simulated AI (Mock Backend — On-Device llama.cpp Deferred)"` in the UI**, and unblock Xcode builds by removing the mandatory `.gguf` bundle resource. Real `llama.cpp` + Metal GPU integration (`~2.02 GB` `Llama-3.2-3B-Instruct-Q4_K_M.gguf`) is explicitly deferred to **Post-Testable Phase 6B**.
@@ -156,7 +156,7 @@ T1 through T4 (`v0.1-testable`, tag `c3b9226`) are **COMPLETED**; **T5** is **IN
 ## Phase 1: Specifications & Protocol Clarifications (COMPLETED)
 
 > [!NOTE]
-> Protocol and architectural decisions are recorded in [`Decisions Log.md`](Decisions%20Log.md) (`DEC-001`–`DEC-020`) and reconciled in [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md).
+> Protocol and architectural decisions are recorded in [`Decisions Log.md`](Decisions%20Log.md) (`DEC-001`–`DEC-021`) and reconciled in [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md).
 
 Based on reverse-engineering analysis of physical Oura Ring (Gen 3 Horizon & Heritage) communications in `Th0rgal/open_oura`:
 
@@ -272,7 +272,7 @@ Based on reverse-engineering analysis of physical Oura Ring (Gen 3 Horizon & Her
   - `Tests/OpenRingCoreTests/BLEEngineTests.swift` and `OpenRingCoreTests` expanded to 41 Swift Testing `@Test` cases across 5 suites.
 - **Deferred to Phase 8:**
   - Full `CBCentralManager` `willRestoreState` background reconnection/re-auth/sync within iOS's 30-second background execution window.
-  - Pointer-safe ACK advancement, bond-eviction recovery, and `Packet.encode`/`parse` edge hardening beyond `v0.2-testable`.
+  - Bond-eviction recovery and `Packet.encode`/`parse` edge hardening beyond `v0.2-testable`. *(Per `DEC-021`, `v1.0` keeps `v0.2`'s non-destructive client-side incremental cursor and intentionally does **not** mutate/wipe ring flash pointers.)*
 
 ### Phase 4: Local Storage Engine (Native SQLite3 WAL Mode) & SyncCoordinator (COMPLETED FOR `v0.2-testable`)
 - **Implemented & Resolved in T2–T3 & `v0.2-testable` (`DEC-020`):**
@@ -280,7 +280,7 @@ Based on reverse-engineering analysis of physical Oura Ring (Gen 3 Horizon & Her
   - Measured 30-day range query benchmark (8,640 samples): **`0.72 ms`** (target `< 10 ms`).
   - `SyncCoordinator` anchors `0x42` decisecond timestamps (with host wall-clock fallback), ingests live daytime `0x80` (`green_ibi_quality`) packets into `biometric_samples` (`300...2000 ms` filter, outlier-safe adjacent-pair rMSSD), unpacks all 4 stages/byte via `SleepSessionAccumulator`, buffers live streams into 64-event atomic `saveSyncBatch` micro-batches (`streamBatchSize = 64`, flushed on threshold, 500ms idle debounce, stream close, or `async stopSync()`), and publishes `syncCompletions` to auto-refresh UI tabs.
 - **Deferred to Phase 8:**
-  - Encryption at rest (`NSFileProtectionComplete` / SQLCipher), raw BLOB compaction/downsampling, pointer-safe ACK, and dedicated reader pool optimization.
+  - Native Apple encryption at rest (`SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN` + `FileProtectionType.completeUnlessOpen`, per `DEC-021`), raw BLOB retention/compaction, and dedicated reader pool optimization.
 
 ### Phase 5: Deterministic DSP & Biometric Evaluation Pipelines (COMPLETED FOR `v0.2-testable`)
 - **Implemented & Resolved in T3 & `v0.2-testable`:**
@@ -295,10 +295,14 @@ Based on reverse-engineering analysis of physical Oura Ring (Gen 3 Horizon & Her
   - `InferenceBackend` protocol (`isSimulated`, `backendDisplayName`), `MockInferenceBackend` (`simulated-mock-v0.1`, explicitly labeled simulated), `PromptBuilder` (non-diagnostic 3-paragraph `<140`-word Llama-3.2 instruct prompt, Sleep Efficiency row, safe `episode == nil` handling), and `LLMInferenceService` actor (foreground Jetsam gate on both `loadModel` and generation, throw/cancel-safe `isBusy` recovery, date-matched sleep episode lookup, pre-`finish()` SQLite commit, and `[LLMInferenceService]` diagnostic logs).
   - `OpenRingApp` wires `@Environment(\.scenePhase)` to `setForeground(_:)` and memory warnings to `unloadModel()`.
   - `Tests/OpenRingAITests/OpenRingAITests.swift` expanded to 10 Swift Testing `@Test` cases.
-- **Phase 6B — Real `llama.cpp` + Metal GPU Runtime (STUBBED / DEFERRED POST-TESTABLE):**
+- **Phase 6B — Real `llama.cpp` + Metal GPU Runtime & Opt-In Model Downloader (STUBBED / DEFERRED POST-TESTABLE, `DEC-006` Amended, `DEC-021`):**
   - `LlamaCppBackend` remains a scaffold stub (`isSimulated = true`) with zero `llama.cpp`, GGUF parsing, or Metal GPU integration today.
-  - [`scripts/download_model.sh`](scripts/download_model.sh) downloads `Llama-3.2-3B-Instruct-Q4_K_M.gguf` (`~2.02 GB`) for future Phase 6B work (not required to build/run `v0.1-testable`; add `curl -f` and SHA-256 verification during Phase 6B).
-  - Real `llama.cpp` XCFramework/SPM integration, Metal GPU inference, optional fallback model (`Gemma-2-2B-Instruct`), and physical-device peak RAM profiling (`~1.85–2.2 GB` envelope) resume after T5 hardware triage completes.
+  - Implement an **explicit, user-triggered in-app `.gguf` downloader** (isolated `URLSession` download with pinned SHA-256 verification into `Application Support/openring/models/` with `isExcludedFromBackup = true`; zero analytics, zero cloud sync, zero biometric egress per amended `DEC-006`), replacing `.ipa` model bundling.
+  - Detect device RAM (`ProcessInfo.processInfo.physicalMemory`) and recommend between two tiers:
+    - **Standard (`~2.02 GB`):** `Llama-3.2-3B-Instruct-Q4_K_M.gguf` for **8 GB+ iPhones** (with `com.apple.developer.kernel.increased-memory-limit` entitlement).
+    - **Compact (`~0.80 GB`):** `Llama-3.2-1B-Instruct-Q4_K_M.gguf` for **4–6 GB iPhones**.
+  - [`scripts/download_model.sh`](scripts/download_model.sh) remains an optional developer helper (add `curl -f` and SHA-256 verification during Phase 6B).
+  - Real `llama.cpp` XCFramework/SPM integration, Metal GPU inference, mid-stream background abort/unload, and physical-device peak RAM profiling (`~1.85–2.2 GB` on 3B; compact envelope on 1B) resume after T5 overnight hardware triage completes.
 
 ### Phase 7: Native SwiftUI Views & Interactive 60 FPS Charts (COMPLETED FOR `v0.2-testable`)
 - **Implemented & Resolved in T2–T4 & `v0.2-testable`:**
@@ -306,23 +310,29 @@ Based on reverse-engineering analysis of physical Oura Ring (Gen 3 Horizon & Her
   - Live BLE stream fan-out in `MainTabView` (including `BLEEngine.syncStatuses` for live `isSyncing` / `syncProgressText`), real `SleepEpisodeRecord` vitals binding in `DashboardViewModel`, auto-refresh on `syncCompletions`, and persisted hardware hypnogram rendering (`0x4B`/`0x4E`/`0x5A`) with fallback badge in `SleepArchitectureView`.
   - Full interactive BLE management (including **`Full Re-Sync from Start (0x10)`** and 150ms write-spaced battery/firmware reads), dual Keychain-backed auth key flows, **`Temperature Samples Stored`** counter (`DatabaseStats.temperatureCount`), **"View Local Diagnostic Logs & Raw Packets"** inspector sheet, CSV/JSON `ShareLink` export, honest simulated AI labels, and honest offline posture copy in `SettingsView` and `RecoveryCoachView`.
   - `Tests/OpenRingUITests/OpenRingUITests.swift` expanded to 9 Swift Testing `@Test` cases.
-- **Optional Future Enhancements (Post-`v0.1-testable`):**
-  - Hypnogram pinch-to-zoom/pan gestures and expanding export bundles to include `temperature_telemetry`, `sleep_episodes`, and `raw_ingestion_log`.
+- **`v1.0` UX Polish & Settings Cleanup (`DEC-021`):**
+  - Declutter **Tab 4: Settings** by moving low-level technical controls (AES-128 hex key import/gen/`0x24` provisioning, **Full Re-Sync from Start (0x10)**, **Local Diagnostic Logs & Raw Event Tag Inspector**, and SQLite WAL stats/compaction) into an **Advanced** sub-screen so primary Settings stays clean and uncrowded.
+  - Add `Assets.xcassets` + 1024×1024 `AppIcon`, historical date browsing / 7d–30d trend charts, daytime HR/HRV/Temp visualization, Markdown rendering in `TypewriterTextCard`, hypnogram pinch-to-zoom/pan, and file-based expanded exports (`temperature_telemetry`, `sleep_episodes`, `raw_ingestion_log`).
 
-### Phase 8: Background Restoration, Missing Decoders, Security & Audit (NOT STARTED / DEFERRED)
-Deferred until after `v0.1-testable` (T5) hardware triage completes:
+### Phase 8: Background Restoration, Missing Decoders, Security & `v1.0` Sideload Release (NOT STARTED / DEFERRED, `DEC-021`)
+Deferred until after T5 overnight hardware triage completes:
 - **Firmware Binary Decoders Informed by T5 Captures:**
   - Implement IBI decoders (`0x44`, `0x60`) and wire `SignalProcessor.computeRmssd` (fixing its outlier-adjacent diff bug) into `SyncCoordinator`.
   - Implement SpO2 (`0x6F`, `0x70`), sleep summary (`0x49`, `0x4C`, `0x4F`, `0x58`), and true 3-axis/MAD motion (`0x47`, `0x6B`, `0x72`) decoders based on real Gen 3 captures from T5.
   - Add any newly discovered Gen 3 firmware tags captured in `raw_ingestion_log`.
-- **Background Execution & Reliability:**
+- **Background Execution & Non-Destructive Sync Reliability:**
   - Complete `CBCentralManager` `willRestoreState` reconnection/re-auth/sync within iOS's 30-second background execution window.
-  - Implement Pointer-Safe ACK protocol (advancing ring flash pointer only after verified SQLite WAL commit).
+  - Retain `v0.2`'s **non-destructive client-side incremental cursor** (`UserDefaults` per-page checkpoint + `0x13` ring-reboot reset guard) as the `v1.0` design — do **not** mutate/wipe ring flash pointers (`DEC-021`).
   - Verify background memory stays $\le 30\text{–}60\text{ MB}$ without Jetsam `SIGKILL`.
-- **Security, Privacy & Compliance Hardening:**
-  - Encryption at rest (`NSFileProtectionComplete` and/or SQLCipher) and optional raw BLOB compaction/downsampling.
-  - Real network sandboxing audit (`.entitlements`, zero outbound socket verification on iOS/macOS).
-  - App Store Guideline 1.4.1 & FDA SaMD non-diagnostic compliance audit across all UI copy, prompts, and Phase 6B real LLM outputs.
+- **Security, Privacy, UX & `v1.0` Sideload Packaging (`DEC-006` Amended, `DEC-021`):**
+  - Native Apple encryption at rest via **`SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN`** + `FileProtectionType.completeUnlessOpen` (hardware AES-256, zero external deps per `DEC-015`, stays writable during locked-screen background BLE syncs) plus optional `raw_ingestion_log` retention/compaction.
+  - Biometric zero-egress audit (`.entitlements` incl. `increased-memory-limit` for 3B LLM, verifying zero biometric/analytics/cloud traffic and that network access is strictly confined to the opt-in SHA-256 `.gguf` downloader).
+  - Target **open-source Xcode sideload** for `v1.0` with **`Assets.xcassets` + 1024×1024 `AppIcon`** and the decluttered Settings **Advanced** sub-screen.
+  - Formal Apple App Store submission (and App Store Guideline 1.4.1 / FDA SaMD review packaging) deferred **post-`v1.0`** while keeping non-diagnostic wellness framing enforced across all UI copy, prompts, and real LLM outputs (`DEC-005`).
+
+### Post-`v1.0` / `v2.0` Roadmap (`DEC-001`, `DEC-012`, `DEC-018`, `DEC-021`)
+- **Opt-In Same-Tier Model Updater (`DEC-021`):** Enhance the in-app `.gguf` downloader to check for and update to a newer similarly-sized model (`~2 GB` Standard or `~0.8 GB` Compact tier) when available — strictly opt-in and user-triggered, with pinned SHA-256 verification and zero biometric egress.
+- **Custom Model Import & Workout Tracking:** User-imported GGUF model swapping via iOS Files app (`DEC-012`), 5th **Workout Tracking** tab (`DEC-018`), App Store submission, and Android client (`DEC-001`).
 
 ---
 
@@ -342,5 +352,5 @@ Deferred until after `v0.1-testable` (T5) hardware triage completes:
 - **Database Scale Benchmark (Disk WAL):** Ingest 100,000 synthetic biometric samples into on-disk SQLite WAL (verifying `PRAGMA journal_mode == "wal"`) and assert 30-day range query latency $< 10\text{ ms}$.
 - **Protocol Framing & Resync Suite:** Verify `Packet.encode` length guards, slice-safe `Packet.parse`, and recovery under fragmented/corrupted/dropped BLE notifications.
 - **DSP Reference Validation:** Validate fixed `computeRmssd` outlier rejection against reference IBI datasets, 14-day EMA convergence (including thermal baseline), and Readiness/Sleep Score bounds ($[0, 100]$).
-- **On-Device LLM Memory & Latency (Phase 6B):** Measure active physical RAM and token throughput during real `llama.cpp` + Metal GPU inference with `Llama-3.2-3B-Instruct-Q4_K_M.gguf` (`~2.02 GB`, `~1.85–2.2 GB` peak RAM envelope on iPhone 16 / Apple Silicon).
-- **Background Sync & Jetsam Resilience (Phase 8):** Trigger background suspension and BLE state restoration via Xcode debug gauges, verifying pointer-safe ACK and zero Jetsam `SIGKILL` ($\le 30\text{–}60\text{ MB}$ background footprint).
+- **On-Device LLM Memory & Latency (Phase 6B):** Measure active physical RAM and token throughput during real `llama.cpp` + Metal GPU inference across both RAM-recommended tiers (`Standard ~2.02 GB` `Llama-3.2-3B-Instruct-Q4_K_M` on 8 GB+ iPhones with `increased-memory-limit` and `Compact ~0.80 GB` `Llama-3.2-1B-Instruct-Q4_K_M` on 4–6 GB iPhones).
+- **Background Sync & Jetsam Resilience (Phase 8):** Trigger background suspension and BLE state restoration via Xcode debug gauges, verifying non-destructive client-side incremental cursor resume, `SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN` locked-screen writes, and zero Jetsam `SIGKILL` ($\le 30\text{–}60\text{ MB}$ background footprint).
