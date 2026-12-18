@@ -28,7 +28,7 @@ public struct DiscoveredRing: Sendable, Identifiable, Equatable {
     }
 }
 
-/// Live device telemetry reported by the Oura Ring (from Oura opcodes `0x0C`/`0x08` or standard GATT services).
+/// Live device telemetry reported by the Oura Ring (from Oura opcodes `0x0C`→`0x0D`/`0x08`→`0x09` or standard GATT services).
 public struct RingTelemetry: Sendable, Equatable {
     public let batteryPercent: Int?
     public let firmwareVersion: String?
@@ -257,7 +257,7 @@ public actor BLEEngine {
     }
 
     /// Triggers a paginated history telemetry flash dump (Command `0x10`).
-    /// Continues requesting subsequent pages when full pages arrive until a short page, `0x10` completion,
+    /// Continues requesting subsequent pages when full pages arrive until a short page, `0x11` completion,
     /// `maxPages` limit, or idle timeout occurs.
     public func requestHistorySync(
         startTimestamp: UInt32 = 0,
@@ -409,7 +409,7 @@ public actor BLEEngine {
             if char.uuid == GATTConstants.writeUUID {
                 self.writeCharacteristic = char
                 self.isWriteReady = true
-                log(.debug, "Discovered Oura write characteristic (98ed0002)")
+                log(.info, "Discovered Oura write characteristic (98ed0002) properties=\(describeProperties(char.properties))")
             } else if char.uuid == GATTConstants.notifyUUID {
                 self.notifyCharacteristic = char
                 self.isNotifyReady = true
@@ -450,6 +450,12 @@ public actor BLEEngine {
         guard !version.isEmpty else { return }
         updateTelemetry(firmwareVersion: version)
         log(.info, "GATT Firmware Revision (0x2A26): \(version)")
+    }
+
+    internal func handleDidWriteValue(characteristicUUID: String, error: (any Error)?) {
+        if let error {
+            log(.error, "GATT write error on \(characteristicUUID): \(error.localizedDescription)")
+        }
     }
 
     public func handleIncomingNotification(data: Data) async {
@@ -512,44 +518,80 @@ public actor BLEEngine {
             return
         }
 
-        // 3. Battery Status Response (Tag 0x0C)
-        if packet.tag == 0x0C {
+        // 3. Battery Status Response (Tag 0x0D, response to 0x0C)
+        if packet.tag == 0x0D {
             if let rawByte = packet.payload.first {
                 let percent = min(100, max(0, Int(rawByte)))
                 updateTelemetry(batteryPercent: percent)
-                await logger.log(.ble, level: .info, "Battery response (0x0C): \(percent)%")
+                if packet.payload.count >= 2 {
+                    let chargingByte = packet.payload[packet.payload.startIndex + 1]
+                    let chargingHex = String(format: "0x%02X", chargingByte)
+                    await logger.log(.ble, level: .info, "Battery response (0x0D): \(percent)% (charging=\(chargingHex))")
+                } else {
+                    await logger.log(.ble, level: .info, "Battery response (0x0D): \(percent)%")
+                }
             } else {
-                await logger.log(.ble, level: .warning, "Received empty battery response (0x0C)")
+                await logger.log(.ble, level: .warning, "Received empty battery response (0x0D)")
             }
             return
         }
 
-        // 4. Firmware Version Response (Tag 0x08)
-        if packet.tag == 0x08 {
-            if let version = parseFirmwareVersion(from: packet.payload) {
-                updateTelemetry(firmwareVersion: version)
-                await logger.log(.ble, level: .info, "Firmware response (0x08): \(version)")
+        // 4. Firmware Version Response (Tag 0x09, response to 0x08)
+        if packet.tag == 0x09 {
+            if let parsed = parseFirmwareResponse(from: packet.payload) {
+                updateTelemetry(firmwareVersion: parsed.firmwareVersion)
+                await logger.log(.ble, level: .info, "Firmware response (0x09): \(parsed.logSummary)")
             } else {
-                await logger.log(.ble, level: .warning, "Received empty firmware response (0x08)")
+                await logger.log(.ble, level: .warning, "Received empty firmware response (0x09)")
             }
             return
         }
 
-        // 5. Auth Key Provisioning Acknowledgment (Tag 0x24)
-        if packet.tag == 0x24 {
+        // 5. Auth Key Provisioning Acknowledgment (Tag 0x25, response to 0x24)
+        if packet.tag == 0x25 {
             let statusByte = packet.payload.first
             let statusText = statusByte.map { String(format: "0x%02X", $0) } ?? "empty"
-            await logger.log(.ble, level: .info, "Key provisioning response (0x24): status=\(statusText)")
+            await logger.log(.ble, level: .info, "Key provisioning response (0x25): status=\(statusText)")
+
+            if statusByte == 0x00 && canWriteToRing {
+                didStartAuthForConnection = true
+                pendingChallengeNonce = nil
+                updateState(.authenticating)
+                await logger.log(.ble, level: .info, "Key provisioning (0x25) succeeded; re-triggering auth handshake (0x2F/0x2B)")
+                sendRawData(OuraProtocolRequests.authNonce())
+            }
             return
         }
 
-        // 6. History Sync Page Completion / Status (Tag 0x10)
-        if packet.tag == 0x10 {
-            await handleHistoryPageBoundary(reason: "0x10_completion")
+        // 6. Time Sync Acknowledgment (Tag 0x13, response to 0x12)
+        if packet.tag == 0x13 {
+            let payloadHex = packet.payload.isEmpty ? "empty" : OuraAuthCrypto.dataToHexString(packet.payload)
+            await logger.log(.ble, level: .info, "TimeSync ACK (0x13) (\(packet.payload.count)B): \(payloadHex)")
             return
         }
 
-        // 7. History Telemetry Events (Tag >= 0x41)
+        // 7. History Sync Page Completion / Summary (Tag 0x11, response to 0x10)
+        if packet.tag == 0x11 {
+            let eventsReceived = packet.payload.first.map(String.init) ?? "none"
+            let bytesLeft: String
+            if packet.payload.count >= 6 {
+                let remaining = packet.payload.withUnsafeBytes {
+                    $0.loadUnaligned(fromByteOffset: 2, as: UInt32.self).littleEndian
+                }
+                bytesLeft = "\(remaining)"
+            } else {
+                bytesLeft = "n/a"
+            }
+            await logger.log(
+                .ble,
+                level: .info,
+                "History sync summary (0x11): eventsReceived=\(eventsReceived), bytesLeft=\(bytesLeft)"
+            )
+            await handleHistoryPageBoundary(reason: "0x11_completion")
+            return
+        }
+
+        // 8. History Telemetry Events (Tag >= 0x41)
         if packet.isHistoryEvent {
             let event = RingEvent.from(packet: packet)
             eventContinuation?.yield(event)
@@ -562,7 +604,17 @@ public actor BLEEngine {
                 }
                 schedulePaginationIdleTimeout()
             }
+            return
         }
+
+        // 9. Catch-all for any unhandled control/error packet (< 0x41) so responses are never silently dropped
+        let tagHex = String(format: "0x%02X", packet.tag)
+        let payloadHex = packet.payload.isEmpty ? "empty" : OuraAuthCrypto.dataToHexString(packet.payload)
+        await logger.log(
+            .ble,
+            level: .info,
+            "Unhandled control packet \(tagHex) (\(packet.payload.count)B): \(payloadHex)"
+        )
     }
 
     // MARK: - Private Helpers
@@ -696,7 +748,7 @@ public actor BLEEngine {
         }
     }
 
-    private func parseFirmwareVersion(from payload: Data) -> String? {
+    private func parseFirmwareResponse(from payload: Data) -> (firmwareVersion: String, logSummary: String)? {
         guard !payload.isEmpty else { return nil }
 
         // If payload is a printable ASCII version string containing '.', preserve it directly.
@@ -704,12 +756,39 @@ public actor BLEEngine {
         if isPrintableASCII, payload.contains(UInt8(ascii: ".")),
            let ascii = String(data: payload, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
            !ascii.isEmpty {
-            return ascii
+            return (ascii, ascii)
         }
 
-        // Otherwise decode numeric version components (e.g. [3, 0, 1] -> "3.0.1").
-        let bytes = Array(payload.prefix(3))
-        return bytes.map(String.init).joined(separator: ".")
+        let bytes = Array(payload)
+
+        // Real Oura Gen 3 0x09 layout: [api(3), fw(3), bootloader(3), btStack(3), mac(6)]
+        if bytes.count >= 6 {
+            let apiVersion = "\(bytes[0]).\(bytes[1]).\(bytes[2])"
+            let fwVersion = "\(bytes[3]).\(bytes[4]).\(bytes[5])"
+            var parts = ["fw=\(fwVersion)", "api=\(apiVersion)"]
+            if bytes.count >= 9 {
+                parts.append("boot=\(bytes[6]).\(bytes[7]).\(bytes[8])")
+            }
+            if bytes.count >= 12 {
+                parts.append("bt=\(bytes[9]).\(bytes[10]).\(bytes[11])")
+            }
+            return (fwVersion, parts.joined(separator: " "))
+        }
+
+        // Fallback for short 1-3 byte numeric version components (e.g. [3, 0, 1] -> "3.0.1").
+        let version = bytes.prefix(3).map(String.init).joined(separator: ".")
+        return (version, version)
+    }
+
+    private func describeProperties(_ properties: CBCharacteristicProperties) -> String {
+        var names: [String] = []
+        if properties.contains(.read) { names.append("read") }
+        if properties.contains(.writeWithoutResponse) { names.append("writeWithoutResponse") }
+        if properties.contains(.write) { names.append("write") }
+        if properties.contains(.notify) { names.append("notify") }
+        if properties.contains(.indicate) { names.append("indicate") }
+        let list = names.isEmpty ? "none" : names.joined(separator: "|")
+        return "[\(list)] (raw=0x\(String(format: "%02X", properties.rawValue)))"
     }
 
     private func log(_ level: DiagnosticLogger.Level, _ message: String) {
@@ -874,6 +953,13 @@ private final class BLECentralBridge: NSObject, CBCentralManagerDelegate, CBPeri
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: (any Error)?) {
         Task { [weak engine] in
             await engine?.handleNotificationStateUpdated(characteristic: characteristic)
+        }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: (any Error)?) {
+        let uuid = characteristic.uuid.uuidString
+        Task { [weak engine] in
+            await engine?.handleDidWriteValue(characteristicUUID: uuid, error: error)
         }
     }
 

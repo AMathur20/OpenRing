@@ -282,6 +282,9 @@ public final class SettingsViewModel: ObservableObject {
         }
         await diagnosticLogger.log(.app, level: .info, "User requested battery (0x0C) and firmware (0x08) from Settings")
         await engine.requestBatteryStatus()
+        // Space back-to-back GATT writes so Oura Ring Gen 3 Nordic firmware does not drop the second command.
+        try? await Task.sleep(for: .milliseconds(150))
+        guard !Task.isCancelled else { return }
         await engine.requestFirmwareVersion()
     }
 

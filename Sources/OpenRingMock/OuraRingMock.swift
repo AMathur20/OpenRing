@@ -11,11 +11,23 @@ public final class OuraRingMock: NSObject, CBPeripheralManagerDelegate, @uncheck
     /// Default 16-byte testing AES-128 key (`0102030405060708090a0b0c0d0e0f10`).
     public static let defaultAuthKey = Data((1...16).map { UInt8($0) })
     
-    /// Default simulated battery percentage reported for opcode `0x0C`.
+    /// Default simulated battery percentage reported for opcode `0x0C` → `0x0D`.
     public static let defaultBatteryPercent: UInt8 = 87
     
-    /// Default simulated firmware version bytes reported for opcode `0x08` (`3.0.1`).
+    /// Default simulated API version bytes (`1.18.1`) in the 18-byte `0x09` firmware response.
+    public static let defaultApiVersion: [UInt8] = [1, 18, 1]
+    
+    /// Default simulated firmware version bytes reported for opcode `0x08` → `0x09` (`3.0.1`).
     public static let defaultFirmwareVersion: [UInt8] = [3, 0, 1]
+    
+    /// Default simulated bootloader version bytes (`1.0.3`) in the 18-byte `0x09` firmware response.
+    public static let defaultBootloaderVersion: [UInt8] = [1, 0, 3]
+    
+    /// Default simulated Bluetooth stack version bytes (`5.0.4`) in the 18-byte `0x09` firmware response.
+    public static let defaultBluetoothStackVersion: [UInt8] = [5, 0, 4]
+    
+    /// Default simulated 6-byte hardware MAC address in the 18-byte `0x09` firmware response.
+    public static let defaultMacAddress: [UInt8] = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]
     
     private let lock = NSLock()
     private let bleQueue = DispatchQueue(label: "org.openring.mock.peripheral", qos: .userInitiated)
@@ -227,11 +239,11 @@ public final class OuraRingMock: NSObject, CBPeripheralManagerDelegate, @uncheck
             }
         }
         
-        // 3. Set Auth Key / Factory Provisioning: Tag 0x24 + 16-byte key
+        // 3. Set Auth Key / Factory Provisioning: Tag 0x24 + 16-byte key -> Tag 0x25 ACK
         if packet.tag == 0x24 {
             guard packet.payload.count == 16 else {
                 log("WARNING: Rejected SetAuthKey (0x24) — expected 16-byte payload, got \(packet.payload.count) bytes.")
-                return Packet(tag: 0x24, payload: Data([0x01])).encode()
+                return Packet(tag: 0x25, payload: Data([0x01])).encode()
             }
             
             let newKey = Data(packet.payload)
@@ -241,11 +253,11 @@ public final class OuraRingMock: NSObject, CBPeripheralManagerDelegate, @uncheck
             lock.unlock()
             
             let newKeyHex = newKey.map { String(format: "%02x", $0) }.joined()
-            log("Provisioned new 16-byte AES-128 auth key (0x24): \(newKeyHex)")
-            return Packet(tag: 0x24, payload: Data([0x00])).encode()
+            log("Provisioned new 16-byte AES-128 auth key (0x24 -> 0x25): \(newKeyHex)")
+            return Packet(tag: 0x25, payload: Data([0x00])).encode()
         }
         
-        // 4. Time Sync: Tag 0x12 ([8-byte LE unixSeconds, 1-byte Int8 timezoneHalfHours])
+        // 4. Time Sync: Tag 0x12 ([8-byte LE unixSeconds, 1-byte Int8 timezoneHalfHours]) -> Tag 0x13 ACK
         if packet.tag == 0x12 {
             let p = packet.payload
             let unixSeconds: UInt64
@@ -263,30 +275,40 @@ public final class OuraRingMock: NSObject, CBPeripheralManagerDelegate, @uncheck
             let tzFormatted = String(format: "UTC%@%02d:%02d", sign, absMinutes / 60, absMinutes % 60)
             let dateStr = ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: TimeInterval(unixSeconds)))
             
-            log("TimeSync (0x12) acknowledged: hostUnix=\(unixSeconds) (\(dateStr)), tz=\(tzHalfHours) half-hours (\(tzFormatted))")
-            return Packet(tag: 0x12, payload: Data([0x00])).encode()
+            log("TimeSync (0x12 -> 0x13) acknowledged: hostUnix=\(unixSeconds) (\(dateStr)), tz=\(tzHalfHours) half-hours (\(tzFormatted))")
+            return Packet(tag: 0x13, payload: Data([0x00])).encode()
         }
         
-        // 5. Battery Status: Tag 0x0C
+        // 5. Battery Status: Tag 0x0C -> Tag 0x0D ([batteryPercent, chargingProgress])
         if packet.tag == 0x0C {
             lock.lock()
             let level = _batteryPercent
             lock.unlock()
-            log("Battery request (0x0C): replying with \(level)%")
-            return Packet(tag: 0x0C, payload: Data([level])).encode()
+            log("Battery request (0x0C -> 0x0D): replying with \(level)% (charging=0x00)")
+            return Packet(tag: 0x0D, payload: Data([level, 0x00])).encode()
         }
         
-        // 6. Firmware Version: Tag 0x08
+        // 6. Firmware Version: Tag 0x08 -> Tag 0x09 (18B: [api(3), fw(3), boot(3), bt(3), mac(6)])
         if packet.tag == 0x08 {
             lock.lock()
             let fw = _firmwareVersion
             lock.unlock()
-            let fwString = fw.map(String.init).joined(separator: ".")
-            log("Firmware request (0x08): replying with v\(fwString)")
-            return Packet(tag: 0x08, payload: Data(fw)).encode()
+            var normalizedFw = Array(fw.prefix(3))
+            while normalizedFw.count < 3 {
+                normalizedFw.append(0)
+            }
+            var responsePayload = Data(capacity: 18)
+            responsePayload.append(contentsOf: Self.defaultApiVersion)
+            responsePayload.append(contentsOf: normalizedFw)
+            responsePayload.append(contentsOf: Self.defaultBootloaderVersion)
+            responsePayload.append(contentsOf: Self.defaultBluetoothStackVersion)
+            responsePayload.append(contentsOf: Self.defaultMacAddress)
+            let fwString = normalizedFw.map(String.init).joined(separator: ".")
+            log("Firmware request (0x08 -> 0x09): replying with 18B block (fw=v\(fwString))")
+            return Packet(tag: 0x09, payload: responsePayload).encode()
         }
         
-        // 7. Get Events (History Sync): Tag 0x10 — gated on authentication
+        // 7. Get Events (History Sync): Tag 0x10 -> events + Tag 0x11 summary — gated on authentication
         if packet.tag == 0x10 {
             lock.lock()
             let authed = _isAuthenticated
@@ -307,12 +329,13 @@ public final class OuraRingMock: NSObject, CBPeripheralManagerDelegate, @uncheck
             
             let mockEndDeciseconds = MockDataGenerator.defaultBaseDeciseconds + UInt32(83 * 3000)
             if requestedStart > 0 && requestedStart >= mockEndDeciseconds {
-                log("GetEvents (0x10) startTimestamp=\(requestedStart): end of synthetic history reached; sending 0x10 completion.")
-                return Packet(tag: 0x10, payload: Data([0x00])).encode()
+                log("GetEvents (0x10) startTimestamp=\(requestedStart): end of synthetic history reached; sending 0x11 summary.")
+                return Packet(tag: 0x11, payload: Data([0x00, 0x00, 0x00, 0x00, 0x00, 0x00])).encode()
             }
             
             var stream = generator.generateFullNightStream()
-            stream.append(Packet(tag: 0x10, payload: Data([0x00])).encode())
+            // Trailing 0x11 summary: [eventsReceived=190, sleepProgress=0, bytesLeft=0 (4B LE)]
+            stream.append(Packet(tag: 0x11, payload: Data([190, 0x00, 0x00, 0x00, 0x00, 0x00])).encode())
             log("Received GetEvents (0x10) from authenticated central (startTimestamp=\(requestedStart)). Streaming \(stream.count) bytes in MTU-safe chunks...")
             return stream
         }

@@ -193,7 +193,7 @@ struct MockGeneratorTests {
         #expect(decrypted == challengeNonce)
     }
     
-    @Test("OuraRingMock gates 0x10 on auth and handles 0x12, 0x0C, 0x08, and 0x24 opcodes")
+    @Test("OuraRingMock gates 0x10 on auth and emits real Gen 3 odd response tags (0x0D, 0x09, 0x13, 0x11, 0x25)")
     func testMockCommandHandlingAndProvisioning() async throws {
         let mock = OuraRingMock()
         #expect(mock.isAuthenticated == false)
@@ -202,22 +202,27 @@ struct MockGeneratorTests {
         let rejectedEvents = mock.processCommand(OuraProtocolRequests.getEvents())
         #expect(rejectedEvents == nil)
         
-        // 2. 0x0C Battery query returns 87%
+        // 2. 0x0C Battery query returns 0x0D [87%, charging=0x00]
         let batteryBytes = try #require(mock.processCommand(OuraProtocolRequests.battery()))
         let batteryPacket = try #require(Packet.parse(from: batteryBytes))
-        #expect(batteryPacket.tag == 0x0C)
-        #expect(batteryPacket.payload == Data([OuraRingMock.defaultBatteryPercent]))
+        #expect(batteryPacket.tag == 0x0D)
+        #expect(batteryPacket.payload == Data([OuraRingMock.defaultBatteryPercent, 0x00]))
         
-        // 3. 0x08 Firmware query returns [3, 0, 1]
+        // 3. 0x08 Firmware query returns 0x09 18-byte layout [api(3), fw(3), boot(3), bt(3), mac(6)]
         let fwBytes = try #require(mock.processCommand(OuraProtocolRequests.firmware()))
         let fwPacket = try #require(Packet.parse(from: fwBytes))
-        #expect(fwPacket.tag == 0x08)
-        #expect(fwPacket.payload == Data(OuraRingMock.defaultFirmwareVersion))
+        #expect(fwPacket.tag == 0x09)
+        #expect(fwPacket.payload.count == 18)
+        #expect(Array(fwPacket.payload[0..<3]) == OuraRingMock.defaultApiVersion)
+        #expect(Array(fwPacket.payload[3..<6]) == OuraRingMock.defaultFirmwareVersion)
+        #expect(Array(fwPacket.payload[6..<9]) == OuraRingMock.defaultBootloaderVersion)
+        #expect(Array(fwPacket.payload[9..<12]) == OuraRingMock.defaultBluetoothStackVersion)
+        #expect(Array(fwPacket.payload[12..<18]) == OuraRingMock.defaultMacAddress)
         
-        // 4. 0x12 Time Sync returns ACK [0x00]
+        // 4. 0x12 Time Sync returns 0x13 ACK [0x00]
         let timeSyncBytes = try #require(mock.processCommand(OuraProtocolRequests.syncTime(date: Date(), timezoneHalfHours: -14)))
         let timeSyncPacket = try #require(Packet.parse(from: timeSyncBytes))
-        #expect(timeSyncPacket.tag == 0x12)
+        #expect(timeSyncPacket.tag == 0x13)
         #expect(timeSyncPacket.payload == Data([0x00]))
         
         // 5. Full AES-128-ECB auth handshake using default key
@@ -235,17 +240,21 @@ struct MockGeneratorTests {
         #expect(authResultPacket.payload == Data([0x2e, 0x00]))
         #expect(mock.isAuthenticated == true)
         
-        // 6. 0x10 GetEvents now succeeds and yields valid telemetry
+        // 6. 0x10 GetEvents now succeeds and yields 190 events + trailing 0x11 summary
         let streamBytes = try #require(mock.processCommand(OuraProtocolRequests.getEvents(startTimestamp: 0)))
         let reassembler = PacketReassemblyEngine()
-        let events = await reassembler.ingestAndExtractEvents(streamBytes)
-        #expect(events.count == 190)
+        let packets = await reassembler.ingestChunk(streamBytes)
+        let historyPackets = packets.filter { $0.isHistoryEvent }
+        let summaryPacket = try #require(packets.last)
+        #expect(historyPackets.count == 190)
+        #expect(summaryPacket.tag == 0x11)
+        #expect(summaryPacket.payload == Data([190, 0x00, 0x00, 0x00, 0x00, 0x00]))
         
-        // Paginated request past end of synthetic night terminates cleanly with 0x10 completion (0 history events)
+        // Paginated request past end of synthetic night terminates cleanly with 0x11 summary (0 history events)
         let nextPageBytes = try #require(mock.processCommand(OuraProtocolRequests.getEvents(startTimestamp: MockDataGenerator.defaultBaseDeciseconds + 83 * 3000)))
         let nextPagePacket = try #require(Packet.parse(from: nextPageBytes))
-        #expect(nextPagePacket.tag == 0x10)
-        #expect(nextPagePacket.payload == Data([0x00]))
+        #expect(nextPagePacket.tag == 0x11)
+        #expect(nextPagePacket.payload == Data([0x00, 0x00, 0x00, 0x00, 0x00, 0x00]))
         let nextPageEvents = await reassembler.ingestAndExtractEvents(nextPageBytes)
         #expect(nextPageEvents.isEmpty)
         
@@ -254,11 +263,11 @@ struct MockGeneratorTests {
         #expect(mock.isAuthenticated == false)
         #expect(mock.processCommand(OuraProtocolRequests.getEvents()) == nil)
         
-        // 8. 0x24 Set Auth Key provisioning updates active key and accepts new key on re-auth
+        // 8. 0x24 Set Auth Key provisioning returns 0x25 ACK, updates active key, and accepts new key on re-auth
         let newKey = Data((0xA0...0xAF).map { UInt8($0) })
         let provisionBytes = try #require(mock.processCommand(OuraProtocolRequests.setAuthKey(newKey)))
         let provisionPacket = try #require(Packet.parse(from: provisionBytes))
-        #expect(provisionPacket.tag == 0x24)
+        #expect(provisionPacket.tag == 0x25)
         #expect(provisionPacket.payload == Data([0x00]))
         #expect(mock.activeAuthKey == newKey)
         #expect(mock.activeAuthKeyHex == "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf")
@@ -272,5 +281,21 @@ struct MockGeneratorTests {
         let auth2Packet = try #require(Packet.parse(from: auth2Bytes))
         #expect(auth2Packet.payload == Data([0x2e, 0x00]))
         #expect(mock.isAuthenticated == true)
+    }
+
+    @Test("BLEEngine decodes OuraRingMock 0x0D battery and 18-byte 0x09 firmware end-to-end")
+    func testBLEEngineAndMockTelemetryRoundTrip() async throws {
+        let mock = OuraRingMock()
+        let engine = BLEEngine(authKey: mock.activeAuthKey, logger: DiagnosticLogger(capacity: 50))
+
+        let batteryResp = try #require(mock.processCommand(OuraProtocolRequests.battery()))
+        let firmwareResp = try #require(mock.processCommand(OuraProtocolRequests.firmware()))
+
+        await engine.handleIncomingNotification(data: batteryResp)
+        await engine.handleIncomingNotification(data: firmwareResp)
+
+        let telemetry = await engine.currentTelemetry()
+        #expect(telemetry.batteryPercent == Int(OuraRingMock.defaultBatteryPercent))
+        #expect(telemetry.firmwareVersion == "3.0.1")
     }
 }

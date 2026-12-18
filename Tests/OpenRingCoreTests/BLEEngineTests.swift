@@ -212,9 +212,10 @@ struct BLEEngineTests {
         #expect(entries.contains { $0.message.contains("0x24") })
     }
 
-    @Test("Battery (0x0C), firmware (0x08), and GATT fallback telemetry parsing")
+    @Test("Battery (0x0D), 18-byte firmware (0x09), fallbacks, and GATT telemetry parsing")
     func testBatteryAndFirmwareTelemetryParsing() async {
-        let engine = BLEEngine(authKey: defaultKey, logger: DiagnosticLogger(capacity: 50))
+        let logger = DiagnosticLogger(capacity: 50)
+        let engine = BLEEngine(authKey: defaultKey, logger: logger)
 
         let firstTelemetryTask = Task<RingTelemetry?, Never> {
             for await item in engine.telemetry {
@@ -223,17 +224,33 @@ struct BLEEngineTests {
             return nil
         }
 
-        // Oura 0x0C battery response (87%)
-        await engine.handleIncomingNotification(data: Packet(tag: 0x0C, payload: Data([87])).encode())
+        // Oura 0x0D battery response (87% + charging byte 0x01)
+        await engine.handleIncomingNotification(data: Packet(tag: 0x0D, payload: Data([87, 0x01])).encode())
         let streamed = await firstTelemetryTask.value
         #expect(streamed == RingTelemetry(batteryPercent: 87, firmwareVersion: nil))
 
-        // Oura 0x08 numeric firmware response ([3, 0, 1] -> "3.0.1")
-        await engine.handleIncomingNotification(data: Packet(tag: 0x08, payload: Data([3, 0, 1])).encode())
+        // Real Gen 3 18-byte 0x09 firmware response: [api(3), fw(3), boot(3), bt(3), mac(6)]
+        // Must extract fw (bytes[3..<6] = "3.0.1"), NOT api (bytes[0..<3] = "1.18.1").
+        let gen3FirmwarePayload = Data([
+            1, 18, 1,                   // API version 1.18.1
+            3, 0, 1,                    // Firmware version 3.0.1
+            1, 0, 3,                    // Bootloader version 1.0.3
+            5, 0, 4,                    // BT stack version 5.0.4
+            0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF // MAC address
+        ])
+        await engine.handleIncomingNotification(data: Packet(tag: 0x09, payload: gen3FirmwarePayload).encode())
         #expect(await engine.currentTelemetry() == RingTelemetry(batteryPercent: 87, firmwareVersion: "3.0.1"))
 
-        // Oura 0x08 ASCII firmware response ("2.9.25")
-        await engine.handleIncomingNotification(data: Packet(tag: 0x08, payload: Data("2.9.25".utf8)).encode())
+        let bleLogs = await logger.entries(subsystem: .ble)
+        #expect(bleLogs.contains { $0.message.contains("0x0D") && $0.message.contains("87%") && $0.message.contains("charging=0x01") })
+        #expect(bleLogs.contains { $0.message.contains("0x09") && $0.message.contains("fw=3.0.1") && $0.message.contains("api=1.18.1") && $0.message.contains("boot=1.0.3") && $0.message.contains("bt=5.0.4") })
+
+        // Short 3-byte 0x09 fallback ([3, 0, 2] -> "3.0.2")
+        await engine.handleIncomingNotification(data: Packet(tag: 0x09, payload: Data([3, 0, 2])).encode())
+        #expect(await engine.currentTelemetry() == RingTelemetry(batteryPercent: 87, firmwareVersion: "3.0.2"))
+
+        // Printable ASCII 0x09 fallback ("2.9.25")
+        await engine.handleIncomingNotification(data: Packet(tag: 0x09, payload: Data("2.9.25".utf8)).encode())
         #expect(await engine.currentTelemetry() == RingTelemetry(batteryPercent: 87, firmwareVersion: "2.9.25"))
 
         // Standard GATT fallback handlers (0x2A19 / 0x2A26)
@@ -242,10 +259,11 @@ struct BLEEngineTests {
         #expect(await engine.currentTelemetry() == RingTelemetry(batteryPercent: 64, firmwareVersion: "3.1.2"))
     }
 
-    @Test("History event stream routing and paginated 0x10 draining")
+    @Test("History event stream routing and paginated 0x10/0x11 draining")
     func testHistoryEventRoutingAndPagination() async throws {
         let recorder = WriteRecorder()
-        let engine = BLEEngine(authKey: defaultKey, logger: DiagnosticLogger(capacity: 50))
+        let logger = DiagnosticLogger(capacity: 50)
+        let engine = BLEEngine(authKey: defaultKey, logger: logger)
         await engine.setTestWriteHandler { recorder.record($0) }
         await engine.setPaginationIdleTimeoutForTesting(nanoseconds: 500_000_000)
 
@@ -261,12 +279,12 @@ struct BLEEngineTests {
         #expect(recorder.all().count == 1)
         #expect(recorder.all()[0] == OuraProtocolRequests.getEvents(startTimestamp: 0, maxEvents: 2))
 
-        // Page 1: send 2 HRV events (ts=1000 and ts=2000) followed by 0x10 page completion
+        // Page 1: send 2 HRV events (ts=1000 and ts=2000) followed by 0x11 page summary (eventsReceived=2, bytesLeft=1000)
         let ev1 = Packet(tag: 0x5D, payload: Data([0xE8, 0x03, 0x00, 0x00, 54, 62])) // ts = 1000
         let ev2 = Packet(tag: 0x5D, payload: Data([0xD0, 0x07, 0x00, 0x00, 52, 66])) // ts = 2000
-        let pageEnd = Packet(tag: 0x10, payload: Data([0x00]))
+        let page1End = Packet(tag: 0x11, payload: Data([2, 0x00, 0xE8, 0x03, 0x00, 0x00]))
 
-        await engine.handleIncomingNotification(data: ev1.encode() + ev2.encode() + pageEnd.encode())
+        await engine.handleIncomingNotification(data: ev1.encode() + ev2.encode() + page1End.encode())
 
         // Verify first event arrived on events stream
         let firstEvent = try #require(await eventTask.value)
@@ -284,10 +302,64 @@ struct BLEEngineTests {
         #expect(recorder.all().count == 2)
         #expect(recorder.all()[1] == OuraProtocolRequests.getEvents(startTimestamp: 2000, maxEvents: 2))
 
-        // Page 2: short page (only 1 event, ts=3000) + 0x10 completion -> must stop cleanly
+        // Page 2: short page (only 1 event, ts=3000) + 0x11 summary -> must stop cleanly
         let ev3 = Packet(tag: 0x5D, payload: Data([0xB8, 0x0B, 0x00, 0x00, 50, 70])) // ts = 3000
-        await engine.handleIncomingNotification(data: ev3.encode() + pageEnd.encode())
+        let page2End = Packet(tag: 0x11, payload: Data([1, 0x00, 0x00, 0x00, 0x00, 0x00]))
+        await engine.handleIncomingNotification(data: ev3.encode() + page2End.encode())
         #expect(recorder.all().count == 2)
+
+        let bleLogs = await logger.entries(subsystem: .ble)
+        #expect(bleLogs.contains { $0.message.contains("0x11") && $0.message.contains("eventsReceived=2") && $0.message.contains("bytesLeft=1000") })
+        #expect(bleLogs.contains { $0.message.contains("0x11_completion") })
+    }
+
+    @Test("TimeSync ACK (0x13) logs receipt and hex payload")
+    func testTimeSyncAckLogging() async {
+        let logger = DiagnosticLogger(capacity: 50)
+        let engine = BLEEngine(authKey: defaultKey, logger: logger)
+
+        await engine.handleIncomingNotification(data: Packet(tag: 0x13, payload: Data([0x00, 0xAB])).encode())
+
+        let bleLogs = await logger.entries(subsystem: .ble)
+        #expect(bleLogs.contains { $0.message.contains("0x13") && $0.message.contains("00ab") })
+    }
+
+    @Test("SetAuthKey ACK (0x25) auto-retriggers auth on status=0x00 and skips reauth on failure")
+    func testSetAuthKeyAckAutoReauth() async {
+        let recorder = WriteRecorder()
+        let logger = DiagnosticLogger(capacity: 50)
+        let engine = BLEEngine(authKey: defaultKey, logger: logger)
+        await engine.setTestWriteHandler { recorder.record($0) }
+
+        // Failure status (0x01) logs without re-triggering authNonce
+        await engine.handleIncomingNotification(data: Packet(tag: 0x25, payload: Data([0x01])).encode())
+        #expect(recorder.all().isEmpty)
+        #expect(await engine.state == .disconnected)
+
+        // Success status (0x00) while writable automatically re-triggers 0x2F/0x2B authNonce
+        await engine.handleIncomingNotification(data: Packet(tag: 0x25, payload: Data([0x00])).encode())
+        #expect(recorder.all() == [OuraProtocolRequests.authNonce()])
+        #expect(await engine.state == .authenticating)
+
+        let bleLogs = await logger.entries(subsystem: .ble)
+        #expect(bleLogs.contains { $0.message.contains("0x25") && $0.message.contains("status=0x01") })
+        #expect(bleLogs.contains { $0.message.contains("0x25") && $0.message.contains("status=0x00") })
+        #expect(bleLogs.contains { $0.message.contains("re-triggering auth handshake") })
+    }
+
+    @Test("Unhandled control packets (< 0x41) are logged with tag and payload hex")
+    func testUnhandledControlPacketLogging() async {
+        let logger = DiagnosticLogger(capacity: 50)
+        let engine = BLEEngine(authKey: defaultKey, logger: logger)
+
+        // Unknown top-level control packet (< 0x41)
+        await engine.handleIncomingNotification(data: Packet(tag: 0x1F, payload: Data([0xDE, 0xAD])).encode())
+        // Unhandled extended error packet (e.g. Oura 0x2F / 0x2F unauthenticated error)
+        await engine.handleIncomingNotification(data: Packet(tag: 0x2F, payload: Data([0x2F, 0x01])).encode())
+
+        let bleLogs = await logger.entries(subsystem: .ble)
+        #expect(bleLogs.contains { $0.message.contains("Unhandled control packet 0x1F") && $0.message.contains("dead") })
+        #expect(bleLogs.contains { $0.message.contains("Unhandled control packet 0x2F") && $0.message.contains("2f01") })
     }
 
     @Test("synchronizeClock encodes actual timezone half-hours offset")
