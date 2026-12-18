@@ -134,9 +134,30 @@ public struct SettingsView: View {
                     Button {
                         Task { await viewModel.requestHistorySync() }
                     } label: {
-                        Label("Sync History (0x10)", systemImage: "arrow.down.circle")
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Label("Sync History (0x10)", systemImage: "arrow.down.circle")
+                                Spacer()
+                                if viewModel.isSyncing {
+                                    ProgressView()
+                                        .scaleEffect(0.75)
+                                }
+                            }
+                            if let progressText = viewModel.syncProgressText {
+                                Text(progressText)
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
                     }
-                    .disabled(!viewModel.isConnected)
+                    .disabled(!viewModel.isConnected || viewModel.isSyncing)
+
+                    Button {
+                        Task { await viewModel.requestFullHistoryResync() }
+                    } label: {
+                        Label("Full Re-Sync from Start (0x10)", systemImage: "arrow.counterclockwise.circle")
+                    }
+                    .disabled(!viewModel.isConnected || viewModel.isSyncing)
 
                     Button {
                         Task { await viewModel.readBatteryAndFirmware() }
@@ -266,6 +287,14 @@ public struct SettingsView: View {
                         Text("Biometric Samples Stored")
                         Spacer()
                         Text("\(viewModel.totalBiometricSamples)")
+                            .fontWeight(.medium)
+                            .foregroundColor(.secondary)
+                    }
+
+                    HStack {
+                        Text("Temperature Samples Stored")
+                        Spacer()
+                        Text("\(viewModel.totalTemperatureSamples)")
                             .fontWeight(.medium)
                             .foregroundColor(.secondary)
                     }

@@ -17,6 +17,8 @@ public final class SettingsViewModel: ObservableObject {
     @Published public private(set) var ringBatteryLevel: Int?
     @Published public private(set) var firmwareVersion: String?
     @Published public private(set) var isScanning: Bool = false
+    @Published public var isSyncing: Bool = false
+    @Published public var syncProgressText: String? = nil
     @Published public private(set) var lastSyncSummary: String?
 
     /// Convenience alias for `ringBatteryLevel`.
@@ -38,6 +40,7 @@ public final class SettingsViewModel: ObservableObject {
 
     // Data Sovereignty & SQLite WAL Stats
     @Published public private(set) var totalBiometricSamples: Int = 0
+    @Published public var totalTemperatureSamples: Int = 0
     @Published public private(set) var totalSleepEpisodes: Int = 0
     @Published public private(set) var totalDailyEvaluations: Int = 0
     @Published public private(set) var databaseSizeKB: Int = 0
@@ -110,17 +113,21 @@ public final class SettingsViewModel: ObservableObject {
         await loadDiagnostics()
     }
 
-    public func loadSettingsAndStats() async {
+    public func refreshDatabaseStats() async {
         do {
             let stats = try await database.fetchDatabaseStats()
             self.totalBiometricSamples = stats.biometricCount
+            self.totalTemperatureSamples = stats.temperatureCount
             self.totalSleepEpisodes = stats.sleepCount
             self.totalDailyEvaluations = stats.evalCount
             self.databaseSizeKB = stats.sizeKB
         } catch {
             // Keep existing stats on failure
         }
+    }
 
+    public func loadSettingsAndStats() async {
+        await refreshDatabaseStats()
         await loadCurrentAuthKey()
         await loadAIStatus()
     }
@@ -145,15 +152,17 @@ public final class SettingsViewModel: ObservableObject {
 
     // MARK: - BLE Observation
 
-    /// Subscribes to `bleEngine.states`, `bleEngine.discoveredRings`, and `bleEngine.telemetry`.
+    /// Subscribes to `bleEngine.states`, `bleEngine.discoveredRings`, `bleEngine.telemetry`, and `bleEngine.syncStatuses`.
     public func startObservingBLE() {
         guard bleObservationTask == nil, let engine = bleEngine else { return }
 
         bleObservationTask = Task { [weak self] in
             let initialState = await engine.state
             let initialTelemetry = await engine.currentTelemetry()
+            let initialSyncStatus = await engine.currentSyncStatus()
             self?.updateBLEState(initialState)
             self?.updateTelemetry(initialTelemetry)
+            self?.updateSyncStatus(initialSyncStatus)
 
             await withTaskGroup(of: Void.self) { group in
                 group.addTask { [weak self] in
@@ -177,6 +186,14 @@ public final class SettingsViewModel: ObservableObject {
                         guard !Task.isCancelled else { break }
                         await MainActor.run {
                             self?.updateTelemetry(telemetry)
+                        }
+                    }
+                }
+                group.addTask { [weak self] in
+                    for await syncStatus in engine.syncStatuses {
+                        guard !Task.isCancelled else { break }
+                        await MainActor.run {
+                            self?.updateSyncStatus(syncStatus)
                         }
                     }
                 }
@@ -209,6 +226,19 @@ public final class SettingsViewModel: ObservableObject {
         }
     }
 
+    public func updateSyncStatus(_ status: HistorySyncStatus) {
+        self.isSyncing = status.isSyncing
+        if status.isSyncing {
+            var summary = "Page \(status.pagesCompleted) • \(status.eventsReceived) events"
+            if let bytes = status.bytesRemaining {
+                summary += " • \(String(format: "%.1f", Double(bytes) / 1024.0)) KB left"
+            }
+            self.syncProgressText = summary
+        } else {
+            self.syncProgressText = nil
+        }
+    }
+
     public func updateBLEState(_ state: BLEConnectionState, name: String? = nil, battery: Int? = nil) {
         self.bleState = state
         self.isScanning = (state == .scanning)
@@ -220,6 +250,8 @@ public final class SettingsViewModel: ObservableObject {
         }
         if state == .disconnected {
             self.isScanning = false
+            self.isSyncing = false
+            self.syncProgressText = nil
         }
     }
 
@@ -267,12 +299,30 @@ public final class SettingsViewModel: ObservableObject {
     }
 
     public func requestHistorySync() async {
+        guard !isSyncing else { return }
         guard let engine = bleEngine else {
             presentAlert("BLE engine is unavailable.")
             return
         }
+        isSyncing = true
         await diagnosticLogger.log(.app, level: .info, "User triggered 0x10 history sync from Settings")
         await engine.requestHistorySync()
+        let currentStatus = await engine.currentSyncStatus()
+        updateSyncStatus(currentStatus)
+    }
+
+    public func requestFullHistoryResync() async {
+        guard !isSyncing else { return }
+        guard let engine = bleEngine else {
+            presentAlert("BLE engine is unavailable.")
+            return
+        }
+        isSyncing = true
+        await diagnosticLogger.log(.app, level: .info, "User triggered full 0x10 history re-sync from start in Settings")
+        await engine.resetSyncCursor()
+        await engine.requestHistorySync(startTimestamp: 0)
+        let currentStatus = await engine.currentSyncStatus()
+        updateSyncStatus(currentStatus)
     }
 
     public func readBatteryAndFirmware() async {

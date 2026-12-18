@@ -50,6 +50,14 @@ struct BLEEngineTests {
         _ = engine.events
         _ = engine.discoveredRings
         _ = engine.telemetry
+        _ = engine.syncStatuses
+        #expect(await engine.currentSyncStatus() == HistorySyncStatus(
+            isSyncing: false,
+            pagesCompleted: 0,
+            eventsReceived: 0,
+            bytesRemaining: nil,
+            lastSyncedRingTimestamp: 0
+        ))
     }
 
     @Test("Central state transitions map unsupported, unauthorized, poweredOff, and poweredOn")
@@ -307,10 +315,180 @@ struct BLEEngineTests {
         let page2End = Packet(tag: 0x11, payload: Data([1, 0x00, 0x00, 0x00, 0x00, 0x00]))
         await engine.handleIncomingNotification(data: ev3.encode() + page2End.encode())
         #expect(recorder.all().count == 2)
+        #expect(await engine.lastSyncedTimestamp() == 3000)
+        #expect(await engine.currentSyncStatus() == HistorySyncStatus(
+            isSyncing: false,
+            pagesCompleted: 2,
+            eventsReceived: 3,
+            bytesRemaining: 0,
+            lastSyncedRingTimestamp: 3000
+        ))
 
         let bleLogs = await logger.entries(subsystem: .ble)
         #expect(bleLogs.contains { $0.message.contains("0x11") && $0.message.contains("eventsReceived=2") && $0.message.contains("bytesLeft=1000") })
         #expect(bleLogs.contains { $0.message.contains("0x11_completion") })
+    }
+
+    @Test("Duplicate requestHistorySync is ignored while sync is already in flight")
+    func testDuplicateHistorySyncIgnoredWhileActive() async {
+        let recorder = WriteRecorder()
+        let logger = DiagnosticLogger(capacity: 50)
+        let engine = BLEEngine(authKey: defaultKey, logger: logger)
+        await engine.setTestWriteHandler { recorder.record($0) }
+        await engine.setPaginationIdleTimeoutForTesting(nanoseconds: 5_000_000_000)
+
+        await engine.requestHistorySync(startTimestamp: 0, maxEventsPerPage: 16, maxPages: 8)
+        #expect(recorder.all().count == 1)
+        #expect(await engine.currentSyncStatus().isSyncing == true)
+
+        // Second request while active must be ignored with zero extra writes
+        await engine.requestHistorySync(startTimestamp: 0, maxEventsPerPage: 16, maxPages: 8)
+        #expect(recorder.all().count == 1)
+
+        // Allow fire-and-forget logAsync task from synchronous requestHistorySync to complete
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let bleLogs = await logger.entries(subsystem: .ble)
+        #expect(bleLogs.contains { $0.message.contains("Ignoring duplicate history sync request") })
+
+        // Clean up active timer
+        await engine.disconnect()
+    }
+
+    @Test("0x11 bytesLeft > 0 drains partial pages and bytesLeft == 0 stops immediately even on full page")
+    func testBytesLeftDrivenPagination() async {
+        let recorder = WriteRecorder()
+        let engine = BLEEngine(authKey: defaultKey, logger: DiagnosticLogger(capacity: 50))
+        await engine.setTestWriteHandler { recorder.record($0) }
+        await engine.setPaginationIdleTimeoutForTesting(nanoseconds: 5_000_000_000)
+
+        // Request maxEventsPerPage = 4
+        await engine.requestHistorySync(startTimestamp: 0, maxEventsPerPage: 4, maxPages: 10)
+        #expect(recorder.all().count == 1)
+
+        // Page 1: ONLY 1 event (< maxEventsPerPage=4), but bytesLeft = 512 (> 0) -> MUST keep draining!
+        let ev1 = Packet(tag: 0x5D, payload: Data([0xE8, 0x03, 0x00, 0x00, 55, 60])) // ts = 1000
+        let page1Summary = Packet(tag: 0x11, payload: Data([1, 0x00, 0x00, 0x02, 0x00, 0x00])) // bytesLeft = 512
+        await engine.handleIncomingNotification(data: ev1.encode() + page1Summary.encode())
+
+        #expect(recorder.all().count == 2)
+        #expect(recorder.all()[1] == OuraProtocolRequests.getEvents(startTimestamp: 1000, maxEvents: 4))
+        #expect(await engine.currentSyncStatus() == HistorySyncStatus(
+            isSyncing: true,
+            pagesCompleted: 1,
+            eventsReceived: 1,
+            bytesRemaining: 512,
+            lastSyncedRingTimestamp: 0
+        ))
+
+        // Page 2: FULL page of 4 events, but bytesLeft == 0 -> MUST stop immediately (no wasted 3rd request!)
+        let ev2 = Packet(tag: 0x5D, payload: Data([0xD0, 0x07, 0x00, 0x00, 54, 62])) // ts = 2000
+        let ev3 = Packet(tag: 0x5D, payload: Data([0xB8, 0x0B, 0x00, 0x00, 53, 64])) // ts = 3000
+        let ev4 = Packet(tag: 0x5D, payload: Data([0xA0, 0x0F, 0x00, 0x00, 52, 66])) // ts = 4000
+        let ev5 = Packet(tag: 0x5D, payload: Data([0x88, 0x13, 0x00, 0x00, 51, 68])) // ts = 5000
+        let page2Summary = Packet(tag: 0x11, payload: Data([4, 0x00, 0x00, 0x00, 0x00, 0x00])) // bytesLeft = 0
+        await engine.handleIncomingNotification(
+            data: ev2.encode() + ev3.encode() + ev4.encode() + ev5.encode() + page2Summary.encode()
+        )
+
+        #expect(recorder.all().count == 2)
+        #expect(await engine.currentSyncStatus() == HistorySyncStatus(
+            isSyncing: false,
+            pagesCompleted: 2,
+            eventsReceived: 5,
+            bytesRemaining: 0,
+            lastSyncedRingTimestamp: 5000
+        ))
+        #expect(await engine.lastSyncedTimestamp() == 5000)
+    }
+
+    @Test("Incremental sync cursor resumes at lastSyncedTimestamp + 1 and resetSyncCursor resets to 0")
+    func testIncrementalSyncCursorAndReset() async {
+        let recorder = WriteRecorder()
+        let engine = BLEEngine(authKey: defaultKey, logger: DiagnosticLogger(capacity: 50))
+        await engine.setTestWriteHandler { recorder.record($0) }
+        await engine.setPaginationIdleTimeoutForTesting(nanoseconds: 5_000_000_000)
+
+        // Initial nil startTimestamp starts at 0
+        await engine.requestHistorySync(startTimestamp: nil, maxEventsPerPage: 16)
+        #expect(recorder.all()[0] == OuraProtocolRequests.getEvents(startTimestamp: 0, maxEvents: 16))
+
+        let ev = Packet(tag: 0x5D, payload: Data([0xE8, 0x03, 0x00, 0x00, 55, 60])) // ts = 1000
+        let done = Packet(tag: 0x11, payload: Data([1, 0x00, 0x00, 0x00, 0x00, 0x00]))
+        await engine.handleIncomingNotification(data: ev.encode() + done.encode())
+        #expect(await engine.lastSyncedTimestamp() == 1000)
+
+        // Next incremental sync starts at 1001
+        await engine.requestHistorySync(startTimestamp: nil, maxEventsPerPage: 16)
+        #expect(recorder.all()[1] == OuraProtocolRequests.getEvents(startTimestamp: 1001, maxEvents: 16))
+
+        // Empty sync (0 events) must NOT advance cursor past 1000
+        await engine.handleIncomingNotification(data: Packet(tag: 0x11, payload: Data([0, 0, 0, 0, 0, 0])).encode())
+        #expect(await engine.lastSyncedTimestamp() == 1000)
+
+        // resetSyncCursor resets cursor to 0 and emits updated status
+        await engine.resetSyncCursor()
+        #expect(await engine.lastSyncedTimestamp() == 0)
+        #expect(await engine.currentSyncStatus().lastSyncedRingTimestamp == 0)
+
+        await engine.requestHistorySync(startTimestamp: nil, maxEventsPerPage: 16)
+        #expect(recorder.all()[2] == OuraProtocolRequests.getEvents(startTimestamp: 0, maxEvents: 16))
+        await engine.disconnect()
+    }
+
+    @Test("TimeSync ACK (0x13) detects ring reboot and resets cursor when lastSynced > ringUptime")
+    func testTimeSyncAckRebootCursorReset() async {
+        let logger = DiagnosticLogger(capacity: 50)
+        let engine = BLEEngine(authKey: defaultKey, logger: logger)
+
+        // Set cursor to 600,000 deciseconds
+        await engine.setLastSyncedTimestamp(600_000)
+        #expect(await engine.lastSyncedTimestamp() == 600_000)
+
+        // Ring uptime = 700,000 (>= cursor) -> cursor preserved
+        var highUptime: UInt32 = 700_000
+        let highPayload = withUnsafeBytes(of: &highUptime) { Data($0) }
+        await engine.handleIncomingNotification(data: Packet(tag: 0x13, payload: highPayload).encode())
+        #expect(await engine.lastSyncedTimestamp() == 600_000)
+
+        // Real Gen 3 reboot payload: be d2 07 00 = 512,702 (< 600,000) -> cursor resets to 0
+        let rebootPayload = Data([0xBE, 0xD2, 0x07, 0x00])
+        await engine.handleIncomingNotification(data: Packet(tag: 0x13, payload: rebootPayload).encode())
+        #expect(await engine.lastSyncedTimestamp() == 0)
+        #expect(await engine.currentSyncStatus().lastSyncedRingTimestamp == 0)
+
+        let bleLogs = await logger.entries(subsystem: .ble)
+        #expect(bleLogs.contains { $0.message.contains("ringUptime=512702") })
+        #expect(bleLogs.contains { $0.message.contains("Detected ring reboot") })
+    }
+
+    @Test("disconnect cancels active pagination and emits isSyncing = false on syncStatuses")
+    func testDisconnectEmitsSyncStopped() async {
+        let recorder = WriteRecorder()
+        let engine = BLEEngine(authKey: defaultKey, logger: DiagnosticLogger(capacity: 50))
+        await engine.setTestWriteHandler { recorder.record($0) }
+        await engine.setPaginationIdleTimeoutForTesting(nanoseconds: 5_000_000_000)
+
+        let statusesTask = Task<[HistorySyncStatus], Never> {
+            var collected: [HistorySyncStatus] = []
+            for await status in engine.syncStatuses {
+                collected.append(status)
+                if collected.count == 2 {
+                    break
+                }
+            }
+            return collected
+        }
+
+        await engine.requestHistorySync(startTimestamp: 0, maxEventsPerPage: 16)
+        #expect(await engine.currentSyncStatus().isSyncing == true)
+
+        await engine.disconnect()
+        #expect(await engine.currentSyncStatus().isSyncing == false)
+
+        let statuses = await statusesTask.value
+        #expect(statuses.count == 2)
+        #expect(statuses[0].isSyncing == true)
+        #expect(statuses[1].isSyncing == false)
     }
 
     @Test("TimeSync ACK (0x13) logs receipt and hex payload")

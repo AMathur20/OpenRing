@@ -240,18 +240,32 @@ struct MockGeneratorTests {
         #expect(authResultPacket.payload == Data([0x2e, 0x00]))
         #expect(mock.isAuthenticated == true)
         
-        // 6. 0x10 GetEvents now succeeds and yields 190 events + trailing 0x11 summary
-        let streamBytes = try #require(mock.processCommand(OuraProtocolRequests.getEvents(startTimestamp: 0)))
+        // 6. 0x10 GetEvents now respects maxEvents and reports remaining bytesLeft in 0x11 summary
+        let page1Bytes = try #require(mock.processCommand(OuraProtocolRequests.getEvents(startTimestamp: 0, maxEvents: 16)))
         let reassembler = PacketReassemblyEngine()
-        let packets = await reassembler.ingestChunk(streamBytes)
-        let historyPackets = packets.filter { $0.isHistoryEvent }
-        let summaryPacket = try #require(packets.last)
-        #expect(historyPackets.count == 190)
-        #expect(summaryPacket.tag == 0x11)
-        #expect(summaryPacket.payload == Data([190, 0x00, 0x00, 0x00, 0x00, 0x00]))
+        let page1Packets = await reassembler.ingestChunk(page1Bytes)
+        let page1History = page1Packets.filter { $0.isHistoryEvent }
+        let page1Summary = try #require(page1Packets.last)
+        #expect(page1History.count == 16)
+        #expect(page1Summary.tag == 0x11)
+        #expect(page1Summary.payload.count == 6)
+        #expect(page1Summary.payload[0] == 16)
+        let page1BytesLeft = page1Summary.payload.withUnsafeBytes {
+            $0.loadUnaligned(fromByteOffset: 2, as: UInt32.self).littleEndian
+        }
+        #expect(page1BytesLeft > 0)
         
-        // Paginated request past end of synthetic night terminates cleanly with 0x11 summary (0 history events)
-        let nextPageBytes = try #require(mock.processCommand(OuraProtocolRequests.getEvents(startTimestamp: MockDataGenerator.defaultBaseDeciseconds + 83 * 3000)))
+        // Requesting all 190 events in one large page (maxEvents: 255) yields bytesLeft == 0
+        let fullBytes = try #require(mock.processCommand(OuraProtocolRequests.getEvents(startTimestamp: 0, maxEvents: 255)))
+        let fullPackets = await reassembler.ingestChunk(fullBytes)
+        let fullHistory = fullPackets.filter { $0.isHistoryEvent }
+        let fullSummary = try #require(fullPackets.last)
+        #expect(fullHistory.count == 190)
+        #expect(fullSummary.tag == 0x11)
+        #expect(fullSummary.payload == Data([190, 0x00, 0x00, 0x00, 0x00, 0x00]))
+        
+        // Paginated request past end of synthetic night terminates cleanly with 0x11 summary (0 events, 0 bytesLeft)
+        let nextPageBytes = try #require(mock.processCommand(OuraProtocolRequests.getEvents(startTimestamp: MockDataGenerator.defaultBaseDeciseconds + 83 * 3000 + 1)))
         let nextPagePacket = try #require(Packet.parse(from: nextPageBytes))
         #expect(nextPagePacket.tag == 0x11)
         #expect(nextPagePacket.payload == Data([0x00, 0x00, 0x00, 0x00, 0x00, 0x00]))
@@ -297,5 +311,69 @@ struct MockGeneratorTests {
         let telemetry = await engine.currentTelemetry()
         #expect(telemetry.batteryPercent == Int(OuraRingMock.defaultBatteryPercent))
         #expect(telemetry.firmwareVersion == "3.0.1")
+    }
+
+    @Test("BLEEngine drains all 190 events across multi-page 0x10/0x11 bytesLeft sync with OuraRingMock")
+    func testBLEEngineMultiPageSyncWithMock() async throws {
+        let mock = OuraRingMock()
+        let engine = BLEEngine(authKey: mock.activeAuthKey, logger: DiagnosticLogger(capacity: 200))
+
+        // Authenticate mock session first
+        let challenge = try #require(mock.processCommand(OuraProtocolRequests.authNonce()))
+        let challengePkt = try #require(Packet.parse(from: challenge))
+        let nonce = challengePkt.payload.subdata(in: 1..<challengePkt.payload.count)
+        let ciphertext = try OuraAuthCrypto.encryptNonce(nonce, key: mock.activeAuthKey)
+        let authResp = try #require(mock.processCommand(OuraProtocolRequests.authenticate(ciphertext: ciphertext)))
+        await engine.handleIncomingNotification(data: authResp)
+        #expect(mock.isAuthenticated == true)
+
+        // Drive paginated 0x10 requests manually via test write queue
+        final class PendingWrites: @unchecked Sendable {
+            private let lock = NSLock()
+            private var queue: [Data] = []
+            func enqueue(_ d: Data) { lock.lock(); queue.append(d); lock.unlock() }
+            func dequeue() -> Data? { lock.lock(); defer { lock.unlock() }; return queue.isEmpty ? nil : queue.removeFirst() }
+        }
+        let writes = PendingWrites()
+        await engine.setTestWriteHandlerForMockTest { writes.enqueue($0) }
+
+        // Start paginated sync with 16 events per page -> 12 pages total (11 * 16 + 14 = 190)
+        await engine.requestHistorySync(startTimestamp: 0, maxEventsPerPage: 16, maxPages: 32)
+        var pagesProcessed = 0
+        while let req = writes.dequeue() {
+            let resp = try #require(mock.processCommand(req))
+            pagesProcessed += 1
+            await engine.handleIncomingNotification(data: resp)
+        }
+
+        let finalStatus = await engine.currentSyncStatus()
+        #expect(pagesProcessed == 12)
+        #expect(finalStatus.isSyncing == false)
+        #expect(finalStatus.pagesCompleted == 12)
+        #expect(finalStatus.eventsReceived == 190)
+        #expect(finalStatus.bytesRemaining == 0)
+        #expect(finalStatus.lastSyncedRingTimestamp == MockDataGenerator.defaultBaseDeciseconds + 83 * 3000)
+
+        // Follow-up incremental sync (startTimestamp: nil) resumes at lastSynced + 1 and finishes in 1 empty page
+        await engine.requestHistorySync(startTimestamp: nil, maxEventsPerPage: 16, maxPages: 32)
+        var incrementalPages = 0
+        while let req = writes.dequeue() {
+            let resp = try #require(mock.processCommand(req))
+            incrementalPages += 1
+            await engine.handleIncomingNotification(data: resp)
+        }
+
+        let incrementalStatus = await engine.currentSyncStatus()
+        #expect(incrementalPages == 1)
+        #expect(incrementalStatus.isSyncing == false)
+        #expect(incrementalStatus.eventsReceived == 0)
+        #expect(incrementalStatus.bytesRemaining == 0)
+        #expect(incrementalStatus.lastSyncedRingTimestamp == MockDataGenerator.defaultBaseDeciseconds + 83 * 3000)
+    }
+}
+
+private extension BLEEngine {
+    func setTestWriteHandlerForMockTest(_ handler: (@Sendable (Data) -> Void)?) {
+        self.testWriteHandler = handler
     }
 }

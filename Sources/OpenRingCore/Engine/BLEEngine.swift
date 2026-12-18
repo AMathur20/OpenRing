@@ -39,6 +39,29 @@ public struct RingTelemetry: Sendable, Equatable {
     }
 }
 
+/// Live progress and cursor state for paginated Oura Ring history synchronization (`0x10` → `0x11`).
+public struct HistorySyncStatus: Sendable, Equatable {
+    public let isSyncing: Bool
+    public let pagesCompleted: Int
+    public let eventsReceived: Int
+    public let bytesRemaining: UInt32?
+    public let lastSyncedRingTimestamp: UInt32
+
+    public init(
+        isSyncing: Bool,
+        pagesCompleted: Int,
+        eventsReceived: Int,
+        bytesRemaining: UInt32?,
+        lastSyncedRingTimestamp: UInt32
+    ) {
+        self.isSyncing = isSyncing
+        self.pagesCompleted = pagesCompleted
+        self.eventsReceived = eventsReceived
+        self.bytesRemaining = bytesRemaining
+        self.lastSyncedRingTimestamp = lastSyncedRingTimestamp
+    }
+}
+
 /// Errors thrown by `BLEEngine` control and key management APIs.
 public enum BLEEngineError: Error, Sendable, Equatable, LocalizedError {
     case invalidAuthKeyLength(Int)
@@ -63,12 +86,14 @@ public actor BLEEngine {
     private struct HistoryPaginationState {
         var isActive: Bool = false
         var maxEventsPerPage: Int = 16
-        var maxPages: Int = 32
+        var maxPages: Int = 512
         var pagesRequested: Int = 0
+        var pagesCompleted: Int = 0
         var eventsInCurrentPage: Int = 0
         var totalEventsReceived: Int = 0
         var lastEventTimestamp: UInt32 = 0
         var lastPageStartTimestamp: UInt32 = 0
+        var lastBytesRemaining: UInt32? = nil
     }
 
     // MARK: - State & Dependencies
@@ -78,6 +103,8 @@ public actor BLEEngine {
     private var authKey: Data
     private let reassemblyEngine = PacketReassemblyEngine()
     private let logger: DiagnosticLogger
+    private let syncCursorDefaultsKey: String?
+    private var lastSyncedRingTimestamp: UInt32 = 0
 
     // CoreBluetooth Bridge
     private var bridge: BLECentralBridge?
@@ -102,8 +129,9 @@ public actor BLEEngine {
     internal var testWriteHandler: (@Sendable (Data) -> Void)?
     internal var paginationIdleTimeoutNanos: UInt64 = 1_500_000_000
 
-    // Telemetry State
+    // Telemetry & Sync Progress State
     private var latestTelemetry = RingTelemetry()
+    private var latestSyncStatus: HistorySyncStatus
 
     // Async Streams
     private var stateContinuation: AsyncStream<BLEConnectionState>.Continuation?
@@ -118,15 +146,39 @@ public actor BLEEngine {
     private var telemetryContinuation: AsyncStream<RingTelemetry>.Continuation?
     public nonisolated let telemetry: AsyncStream<RingTelemetry>
 
+    private var syncStatusContinuation: AsyncStream<HistorySyncStatus>.Continuation?
+    public nonisolated let syncStatuses: AsyncStream<HistorySyncStatus>
+
     // Handshake Tracker
     public private(set) var pendingChallengeNonce: Data?
 
     // MARK: - Initialization & Teardown
 
-    public init(authKey: Data, logger: DiagnosticLogger = .shared) {
+    public init(
+        authKey: Data,
+        logger: DiagnosticLogger = .shared,
+        syncCursorDefaultsKey: String? = nil
+    ) {
         precondition(authKey.count == 16, "Auth key must be exactly 16 bytes")
         self.authKey = authKey
         self.logger = logger
+        self.syncCursorDefaultsKey = syncCursorDefaultsKey
+
+        let initialCursor: UInt32
+        if let defaultsKey = syncCursorDefaultsKey,
+           let storedNumber = UserDefaults.standard.object(forKey: defaultsKey) as? NSNumber {
+            initialCursor = storedNumber.uint32Value
+        } else {
+            initialCursor = 0
+        }
+        self.lastSyncedRingTimestamp = initialCursor
+        self.latestSyncStatus = HistorySyncStatus(
+            isSyncing: false,
+            pagesCompleted: 0,
+            eventsReceived: 0,
+            bytesRemaining: nil,
+            lastSyncedRingTimestamp: initialCursor
+        )
 
         var sCont: AsyncStream<BLEConnectionState>.Continuation?
         self.states = AsyncStream { sCont = $0 }
@@ -143,6 +195,10 @@ public actor BLEEngine {
         var tCont: AsyncStream<RingTelemetry>.Continuation?
         self.telemetry = AsyncStream { tCont = $0 }
         self.telemetryContinuation = tCont
+
+        var syncCont: AsyncStream<HistorySyncStatus>.Continuation?
+        self.syncStatuses = AsyncStream { syncCont = $0 }
+        self.syncStatusContinuation = syncCont
     }
 
     deinit {
@@ -152,6 +208,7 @@ public actor BLEEngine {
         eventContinuation?.finish()
         discoveryContinuation?.finish()
         telemetryContinuation?.finish()
+        syncStatusContinuation?.finish()
     }
 
     /// Starts the underlying CBCentralManager.
@@ -193,14 +250,36 @@ public actor BLEEngine {
         let request = OuraProtocolRequests.setAuthKey(newKey)
         sendRawData(request)
         self.authKey = newKey
-        await logger.log(.ble, level: .info, "Sent Packet 0x24 key provisioning command and updated active auth key")
+        updateLastSyncedTimestamp(0, emitStatus: true)
+        await logger.log(.ble, level: .info, "Sent Packet 0x24 key provisioning command, updated active auth key, and reset sync cursor")
     }
 
-    // MARK: - Telemetry Accessors
+    // MARK: - Telemetry & Sync Status Accessors
 
     /// Returns the latest known ring battery percentage and firmware version.
     public func currentTelemetry() -> RingTelemetry {
         latestTelemetry
+    }
+
+    /// Returns the latest history synchronization progress and incremental cursor status.
+    public func currentSyncStatus() -> HistorySyncStatus {
+        latestSyncStatus
+    }
+
+    /// Returns the highest ring decisecond timestamp synced so far (0 if never synced or reset).
+    public func lastSyncedTimestamp() -> UInt32 {
+        lastSyncedRingTimestamp
+    }
+
+    /// Updates the incremental ring decisecond sync cursor and emits an updated `HistorySyncStatus`.
+    public func setLastSyncedTimestamp(_ ts: UInt32) {
+        updateLastSyncedTimestamp(ts, emitStatus: true)
+    }
+
+    /// Resets the incremental ring sync cursor to `0` so the next sync drains from the start of the ring buffer.
+    public func resetSyncCursor() {
+        log(.info, "Reset history sync cursor to 0")
+        updateLastSyncedTimestamp(0, emitStatus: true)
     }
 
     // MARK: - Public Control APIs
@@ -257,35 +336,56 @@ public actor BLEEngine {
     }
 
     /// Triggers a paginated history telemetry flash dump (Command `0x10`).
-    /// Continues requesting subsequent pages when full pages arrive until a short page, `0x11` completion,
-    /// `maxPages` limit, or idle timeout occurs.
+    /// When `startTimestamp` is `nil`, resumes incrementally from `lastSyncedRingTimestamp + 1` (or `0` on first sync).
+    /// Ignores duplicate requests while a sync is already in flight.
+    /// Drives pagination off `0x11` `bytesLeft` (or falls back to full-page heuristics on idle timeout / short `0x11`).
     public func requestHistorySync(
-        startTimestamp: UInt32 = 0,
+        startTimestamp: UInt32? = nil,
         maxEventsPerPage: UInt8 = 16,
-        maxPages: Int = 32
+        maxPages: Int = 512
     ) {
+        if paginationState.isActive {
+            log(.info, "Ignoring duplicate history sync request while sync is already in progress")
+            return
+        }
+
         paginationIdleTask?.cancel()
         paginationIdleTask = nil
 
         let clampedEvents = max(1, Int(maxEventsPerPage))
         let clampedPages = max(1, maxPages)
+        let resolvedStart: UInt32
+        if let explicitStart = startTimestamp {
+            resolvedStart = explicitStart
+        } else {
+            resolvedStart = lastSyncedRingTimestamp > 0 ? lastSyncedRingTimestamp &+ 1 : 0
+        }
 
         paginationState = HistoryPaginationState(
             isActive: true,
             maxEventsPerPage: clampedEvents,
             maxPages: clampedPages,
             pagesRequested: 1,
+            pagesCompleted: 0,
             eventsInCurrentPage: 0,
             totalEventsReceived: 0,
-            lastEventTimestamp: startTimestamp,
-            lastPageStartTimestamp: startTimestamp
+            lastEventTimestamp: resolvedStart,
+            lastPageStartTimestamp: resolvedStart,
+            lastBytesRemaining: nil
+        )
+
+        emitSyncStatus(
+            isSyncing: true,
+            pagesCompleted: 0,
+            eventsReceived: 0,
+            bytesRemaining: nil
         )
 
         let request = OuraProtocolRequests.getEvents(
-            startTimestamp: startTimestamp,
+            startTimestamp: resolvedStart,
             maxEvents: UInt8(clamping: clampedEvents)
         )
-        log(.info, "History sync page 1/\(clampedPages) requested (startTs=\(startTimestamp), maxEvents=\(clampedEvents))")
+        log(.info, "History sync page 1/\(clampedPages) requested (startTs=\(resolvedStart), maxEvents=\(clampedEvents))")
         sendRawData(request)
         schedulePaginationIdleTimeout()
     }
@@ -564,30 +664,55 @@ public actor BLEEngine {
         }
 
         // 6. Time Sync Acknowledgment (Tag 0x13, response to 0x12)
+        // Real Gen 3 returns 4-byte LE ring uptime deciseconds at payload[0..<4].
         if packet.tag == 0x13 {
             let payloadHex = packet.payload.isEmpty ? "empty" : OuraAuthCrypto.dataToHexString(packet.payload)
-            await logger.log(.ble, level: .info, "TimeSync ACK (0x13) (\(packet.payload.count)B): \(payloadHex)")
+            if packet.payload.count >= 4 {
+                let ringUptime = packet.payload.withUnsafeBytes {
+                    $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self).littleEndian
+                }
+                await logger.log(
+                    .ble,
+                    level: .info,
+                    "TimeSync ACK (0x13) (\(packet.payload.count)B): ringUptime=\(ringUptime) raw=\(payloadHex)"
+                )
+                if lastSyncedRingTimestamp > ringUptime {
+                    await logger.log(
+                        .ble,
+                        level: .warning,
+                        "Detected ring reboot (lastSyncedTs=\(lastSyncedRingTimestamp) > ringUptime=\(ringUptime)); resetting sync cursor to 0"
+                    )
+                    updateLastSyncedTimestamp(0, emitStatus: true)
+                }
+            } else {
+                await logger.log(.ble, level: .info, "TimeSync ACK (0x13) (\(packet.payload.count)B): \(payloadHex)")
+            }
             return
         }
 
         // 7. History Sync Page Completion / Summary (Tag 0x11, response to 0x10)
         if packet.tag == 0x11 {
-            let eventsReceived = packet.payload.first.map(String.init) ?? "none"
-            let bytesLeft: String
+            let reportedEvents = packet.payload.first
+            let bytesLeft: UInt32?
             if packet.payload.count >= 6 {
-                let remaining = packet.payload.withUnsafeBytes {
+                bytesLeft = packet.payload.withUnsafeBytes {
                     $0.loadUnaligned(fromByteOffset: 2, as: UInt32.self).littleEndian
                 }
-                bytesLeft = "\(remaining)"
             } else {
-                bytesLeft = "n/a"
+                bytesLeft = nil
             }
+            let eventsText = reportedEvents.map(String.init) ?? "none"
+            let bytesText = bytesLeft.map(String.init) ?? "n/a"
             await logger.log(
                 .ble,
                 level: .info,
-                "History sync summary (0x11): eventsReceived=\(eventsReceived), bytesLeft=\(bytesLeft)"
+                "History sync summary (0x11): eventsReceived=\(eventsText), bytesLeft=\(bytesText)"
             )
-            await handleHistoryPageBoundary(reason: "0x11_completion")
+            await handleHistoryPageBoundary(
+                reason: "0x11_completion",
+                reportedEvents: reportedEvents,
+                bytesLeft: bytesLeft
+            )
             return
         }
 
@@ -640,6 +765,38 @@ public actor BLEEngine {
         )
         latestTelemetry = updated
         telemetryContinuation?.yield(updated)
+    }
+
+    private func updateLastSyncedTimestamp(_ ts: UInt32, emitStatus: Bool) {
+        lastSyncedRingTimestamp = ts
+        if let defaultsKey = syncCursorDefaultsKey {
+            UserDefaults.standard.set(NSNumber(value: ts), forKey: defaultsKey)
+        }
+        if emitStatus {
+            emitSyncStatus(
+                isSyncing: latestSyncStatus.isSyncing,
+                pagesCompleted: latestSyncStatus.pagesCompleted,
+                eventsReceived: latestSyncStatus.eventsReceived,
+                bytesRemaining: latestSyncStatus.bytesRemaining
+            )
+        }
+    }
+
+    private func emitSyncStatus(
+        isSyncing: Bool,
+        pagesCompleted: Int,
+        eventsReceived: Int,
+        bytesRemaining: UInt32?
+    ) {
+        let updated = HistorySyncStatus(
+            isSyncing: isSyncing,
+            pagesCompleted: pagesCompleted,
+            eventsReceived: eventsReceived,
+            bytesRemaining: bytesRemaining,
+            lastSyncedRingTimestamp: lastSyncedRingTimestamp
+        )
+        latestSyncStatus = updated
+        syncStatusContinuation?.yield(updated)
     }
 
     private func beginAuthIfReady() {
@@ -698,21 +855,50 @@ public actor BLEEngine {
         }
     }
 
-    private func handleHistoryPageBoundary(reason: String) async {
+    private func handleHistoryPageBoundary(
+        reason: String,
+        reportedEvents: UInt8? = nil,
+        bytesLeft: UInt32? = nil
+    ) async {
         guard paginationState.isActive else { return }
         paginationIdleTask?.cancel()
         paginationIdleTask = nil
 
-        let receivedFullPage = paginationState.eventsInCurrentPage >= paginationState.maxEventsPerPage
+        paginationState.pagesCompleted += 1
+        paginationState.lastBytesRemaining = bytesLeft
+
         let hasRemainingPageBudget = paginationState.pagesRequested < paginationState.maxPages
         let cursorAdvanced = paginationState.lastEventTimestamp > paginationState.lastPageStartTimestamp
 
-        if receivedFullPage && hasRemainingPageBudget && cursorAdvanced {
+        let shouldContinue: Bool
+        if let remaining = bytesLeft {
+            if remaining == 0 {
+                shouldContinue = false
+            } else {
+                let pageProducedEvents = paginationState.eventsInCurrentPage > 0 || (reportedEvents ?? 0) > 0
+                shouldContinue = hasRemainingPageBudget && pageProducedEvents
+            }
+        } else {
+            let receivedFullPage = paginationState.eventsInCurrentPage >= paginationState.maxEventsPerPage
+            shouldContinue = receivedFullPage && hasRemainingPageBudget && cursorAdvanced
+        }
+
+        if shouldContinue {
             let nextPage = paginationState.pagesRequested + 1
-            let nextStart = paginationState.lastEventTimestamp
+            let nextStart: UInt32 = cursorAdvanced
+                ? paginationState.lastEventTimestamp
+                : paginationState.lastPageStartTimestamp &+ 1
+
             paginationState.pagesRequested = nextPage
             paginationState.eventsInCurrentPage = 0
             paginationState.lastPageStartTimestamp = nextStart
+
+            emitSyncStatus(
+                isSyncing: true,
+                pagesCompleted: paginationState.pagesCompleted,
+                eventsReceived: paginationState.totalEventsReceived,
+                bytesRemaining: bytesLeft
+            )
 
             let request = OuraProtocolRequests.getEvents(
                 startTimestamp: nextStart,
@@ -721,18 +907,28 @@ public actor BLEEngine {
             await logger.log(
                 .ble,
                 level: .info,
-                "History sync page \(nextPage)/\(paginationState.maxPages) requested (startTs=\(nextStart), reason=\(reason))"
+                "History sync page \(nextPage)/\(paginationState.maxPages) requested (startTs=\(nextStart), bytesLeft=\(bytesLeft.map(String.init) ?? "n/a"), reason=\(reason))"
             )
             sendRawData(request)
             schedulePaginationIdleTimeout()
         } else {
-            let pages = paginationState.pagesRequested
+            let pages = paginationState.pagesCompleted
             let total = paginationState.totalEventsReceived
             paginationState.isActive = false
+            if total > 0 {
+                let advancedCursor = max(lastSyncedRingTimestamp, paginationState.lastEventTimestamp)
+                updateLastSyncedTimestamp(advancedCursor, emitStatus: false)
+            }
+            emitSyncStatus(
+                isSyncing: false,
+                pagesCompleted: pages,
+                eventsReceived: total,
+                bytesRemaining: bytesLeft
+            )
             await logger.log(
                 .ble,
                 level: .info,
-                "History sync completed (pages=\(pages), totalEvents=\(total), reason=\(reason))"
+                "History sync completed (pages=\(pages), totalEvents=\(total), lastSyncedTs=\(lastSyncedRingTimestamp), reason=\(reason))"
             )
         }
     }
@@ -740,12 +936,18 @@ public actor BLEEngine {
     private func cancelPagination(reason: String) {
         paginationIdleTask?.cancel()
         paginationIdleTask = nil
+        let pages = paginationState.pagesCompleted
+        let total = paginationState.totalEventsReceived
         if paginationState.isActive {
-            let pages = paginationState.pagesRequested
-            let total = paginationState.totalEventsReceived
             paginationState.isActive = false
             log(.info, "History sync cancelled (pages=\(pages), totalEvents=\(total), reason=\(reason))")
         }
+        emitSyncStatus(
+            isSyncing: false,
+            pagesCompleted: pages,
+            eventsReceived: total,
+            bytesRemaining: nil
+        )
     }
 
     private func parseFirmwareResponse(from payload: Data) -> (firmwareVersion: String, logSummary: String)? {

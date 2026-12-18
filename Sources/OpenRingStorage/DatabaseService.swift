@@ -1067,14 +1067,22 @@ public actor DatabaseService {
 
     // MARK: - Database Diagnostics & Sovereignty Statistics
 
-    public struct DatabaseStats: Sendable {
+    public struct DatabaseStats: Sendable, Equatable {
         public let biometricCount: Int
+        public let temperatureCount: Int
         public let sleepCount: Int
         public let evalCount: Int
         public let sizeKB: Int
 
-        public init(biometricCount: Int, sleepCount: Int, evalCount: Int, sizeKB: Int) {
+        public init(
+            biometricCount: Int,
+            temperatureCount: Int = 0,
+            sleepCount: Int,
+            evalCount: Int,
+            sizeKB: Int
+        ) {
             self.biometricCount = biometricCount
+            self.temperatureCount = temperatureCount
             self.sleepCount = sleepCount
             self.evalCount = evalCount
             self.sizeKB = sizeKB
@@ -1083,6 +1091,7 @@ public actor DatabaseService {
 
     public func fetchDatabaseStats() throws -> DatabaseStats {
         let biometrics = try countRows(table: BiometricSampleRecord.databaseTableName)
+        let temperatures = try countRows(table: TemperatureTelemetryRecord.databaseTableName)
         let sleeps = try countRows(table: SleepEpisodeRecord.databaseTableName)
         let evals = try countRows(table: DailyEvaluationRecord.databaseTableName)
 
@@ -1098,7 +1107,13 @@ public actor DatabaseService {
             }
             sizeKB = Int(totalBytes / 1024)
         }
-        return DatabaseStats(biometricCount: biometrics, sleepCount: sleeps, evalCount: evals, sizeKB: sizeKB)
+        return DatabaseStats(
+            biometricCount: biometrics,
+            temperatureCount: temperatures,
+            sleepCount: sleeps,
+            evalCount: evals,
+            sizeKB: sizeKB
+        )
     }
 
     public func fetchAllDailyEvaluations() throws -> [DailyEvaluationRecord] {

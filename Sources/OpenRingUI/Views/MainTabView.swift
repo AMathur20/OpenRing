@@ -91,9 +91,11 @@ public struct MainTabView: View {
 
         let initialState = await engine.state
         let initialTelemetry = await engine.currentTelemetry()
+        let initialSyncStatus = await engine.currentSyncStatus()
         dashboardVM.updateBLEState(initialState, battery: initialTelemetry.batteryPercent)
         settingsVM.updateBLEState(initialState)
         settingsVM.updateTelemetry(initialTelemetry)
+        settingsVM.updateSyncStatus(initialSyncStatus)
 
         await withTaskGroup(of: Void.self) { group in
             group.addTask { [dashboardVM, settingsVM] in
@@ -119,6 +121,14 @@ public struct MainTabView: View {
                     guard !Task.isCancelled else { break }
                     await MainActor.run {
                         settingsVM.recordDiscoveredRing(ring)
+                    }
+                }
+            }
+            group.addTask { [settingsVM] in
+                for await syncStatus in engine.syncStatuses {
+                    guard !Task.isCancelled else { break }
+                    await MainActor.run {
+                        settingsVM.updateSyncStatus(syncStatus)
                     }
                 }
             }

@@ -649,4 +649,188 @@ struct DatabaseServiceTests {
         let persistedNap = try await dbService.fetchSleepEpisode(sessionId: "sleep_nap_20")
         #expect(persistedNap != nil)
     }
+
+    // MARK: - Daytime 0x80 IBI Ingestion, DatabaseStats.temperatureCount & Gen 3 Raw Tag Labels
+
+    @Test("Real captured 0x80 green_ibi_quality payload ingests into biometric_samples via batch and streaming sync and fires syncCompletions")
+    func testGreenIBI0x80IngestionBatchAndStreaming() async throws {
+        // Real captured Oura Gen 3 0x80 payload body: IBIs = [854, 829, 871, 879, 916, 877, 890] ms, quality = [1, 1, 1, 1, 1, 1, 1]
+        let capturedIBIBody = Data([0x6a, 0x0e, 0x67, 0x0d, 0x6c, 0x0f, 0x6d, 0x0f, 0x72, 0x0c, 0x6d, 0x0d, 0x6f, 0x0a])
+        let ringTs: UInt32 = 500_000
+        let anchorUnix = UInt32(Self.utcTimestampMs(year: 2026, month: 12, day: 18, hour: 10) / 1000)
+
+        var rawPacketPayload = Data(count: 4)
+        rawPacketPayload.withUnsafeMutableBytes { ptr in
+            ptr.storeBytes(of: ringTs.littleEndian, as: UInt32.self)
+        }
+        rawPacketPayload.append(capturedIBIBody)
+
+        let ibiEvent = RingEvent.from(packet: Packet(tag: 0x80, payload: rawPacketPayload))
+        #expect(ibiEvent.tag == 0x80)
+        if case .interBeatIntervals(let ibis, let qualities) = ibiEvent.payload {
+            #expect(ibis == [854, 829, 871, 879, 916, 877, 890])
+            #expect(qualities == [1, 1, 1, 1, 1, 1, 1])
+        } else {
+            Issue.record("Expected .interBeatIntervals payload for 0x80 packet")
+        }
+
+        let timeSyncEvent = RingEvent(
+            tag: 0x42,
+            name: "time_sync",
+            timestampDeciseconds: ringTs,
+            rawBody: Data(count: 4),
+            payload: .timeSync(unixSeconds: anchorUnix)
+        )
+
+        // 1. Batch ingestion (processEvents)
+        let batchDb = try DatabaseService(inMemory: true)
+        let batchCoord = SyncCoordinator(database: batchDb)
+
+        let batchCompletionTask = Task<SyncCompletionEvent?, Never> {
+            for await event in batchCoord.syncCompletions {
+                return event
+            }
+            return nil
+        }
+
+        try await batchCoord.processEvents([timeSyncEvent, ibiEvent])
+        let batchCompletion = await batchCompletionTask.value
+        #expect(batchCompletion != nil)
+        #expect(batchCompletion?.eventsProcessed == 2)
+
+        let batchSamples = try await batchDb.fetchBiometrics(from: 0, to: Int64.max)
+        #expect(batchSamples.count == 1)
+        #expect(batchSamples[0].timestamp == Int64(anchorUnix) * 1000)
+        #expect(batchSamples[0].heartRateBpm == 68.7) // 60_000 / (6116 / 7) = 68.67 -> 68.7 bpm
+        #expect(batchSamples[0].rmssdMs == 30.3)      // sqrt(5512 / 6) = 30.31 -> 30.3 ms
+        #expect(abs(batchSamples[0].ppgSignalQuality - (1.0 / 3.0)) < 0.001)
+        #expect(batchSamples[0].motionIntensity == 0.0)
+
+        // 2. Streaming ingestion (startSync) — must emit syncCompletions even with NO sleep episode
+        let streamDb = try DatabaseService(inMemory: true)
+        let streamCoord = SyncCoordinator(
+            database: streamDb,
+            streamFlushDebounceNanoseconds: 60_000_000
+        )
+
+        let (eventStream, eventContinuation) = AsyncStream.makeStream(of: RingEvent.self)
+        await streamCoord.startSync(from: eventStream)
+
+        let streamCompletionTask = Task<SyncCompletionEvent?, Never> {
+            for await event in streamCoord.syncCompletions {
+                return event
+            }
+            return nil
+        }
+
+        eventContinuation.yield(timeSyncEvent)
+        eventContinuation.yield(ibiEvent)
+
+        let streamCompletion = await streamCompletionTask.value
+        #expect(streamCompletion != nil)
+        #expect(streamCompletion?.eventsProcessed == 2)
+        #expect(streamCompletion?.evaluationDate == nil)
+
+        let streamSamples = try await streamDb.fetchBiometrics(from: 0, to: Int64.max)
+        #expect(streamSamples.count == 1)
+        #expect(streamSamples[0].heartRateBpm == 68.7)
+        #expect(streamSamples[0].rmssdMs == 30.3)
+        #expect(abs(streamSamples[0].ppgSignalQuality - (1.0 / 3.0)) < 0.001)
+
+        eventContinuation.finish()
+        await streamCoord.stopSync()
+    }
+
+    @Test("0x80 IBI outlier filtering does not create false adjacent diffs across dropped beats")
+    func testGreenIBIOutlierFilteringAdjacency() async throws {
+        // Case A: Only a dropped outlier separates two valid beats -> 0 adjacent valid pairs -> rmssdMs = 0.0
+        let sampleSeparated = SyncCoordinator.makeBiometricSampleFromIBI(
+            baseTimestampMs: 1_000_000,
+            ibiMs: [800, 150, 1000],
+            quality: [3, 0, 3]
+        )
+        #expect(sampleSeparated != nil)
+        #expect(sampleSeparated?.heartRateBpm == 66.7) // 60_000 / 900 = 66.67 -> 66.7
+        #expect(sampleSeparated?.rmssdMs == 0.0)       // Must NOT diff 1000 - 800 across dropped 150!
+        #expect(sampleSeparated?.ppgSignalQuality == 1.0)
+
+        // Case B: Two valid adjacent pairs separated by an outlier (>2000 ms)
+        // Valid pairs: (800, 820) diff=20 (sq=400), (900, 930) diff=30 (sq=900)
+        // Must NOT include (820, 900) diff=80!
+        // Expected rMSSD = sqrt((400 + 900) / 2) = sqrt(650) = 25.495 -> 25.5 ms
+        let sampleWithGap = SyncCoordinator.makeBiometricSampleFromIBI(
+            baseTimestampMs: 2_000_000,
+            ibiMs: [800, 820, 2500, 900, 930],
+            quality: []
+        )
+        #expect(sampleWithGap != nil)
+        #expect(sampleWithGap?.rmssdMs == 25.5)
+        #expect(sampleWithGap?.ppgSignalQuality == 1.0) // Empty quality defaults to 1.0
+
+        // Case C: All outliers -> returns nil (nothing persisted)
+        let dbService = try DatabaseService(inMemory: true)
+        let coordinator = SyncCoordinator(database: dbService)
+        let allOutlierEvent = RingEvent(
+            tag: 0x80,
+            name: "green_ibi_quality",
+            timestampDeciseconds: 100_000,
+            rawBody: Data(),
+            payload: .interBeatIntervals(ibiMs: [0, 250, 2001, 4000], quality: [0, 0, 0, 0])
+        )
+        try await coordinator.processEvents([allOutlierEvent])
+        let samples = try await dbService.fetchBiometrics(from: 0, to: Int64.max)
+        #expect(samples.isEmpty)
+    }
+
+    @Test("fetchDatabaseStats accurately reports temperatureCount for 0x46 temperature events")
+    func testDatabaseStatsTemperatureCount() async throws {
+        let dbService = try DatabaseService(inMemory: true)
+        let coordinator = SyncCoordinator(database: dbService)
+
+        let initialStats = try await dbService.fetchDatabaseStats()
+        #expect(initialStats.temperatureCount == 0)
+        #expect(initialStats.biometricCount == 0)
+
+        let anchorUnix = UInt32(Self.utcTimestampMs(year: 2026, month: 12, day: 18, hour: 11) / 1000)
+        let timeSync = RingEvent(
+            tag: 0x42,
+            name: "time_sync",
+            timestampDeciseconds: 600_000,
+            rawBody: Data(count: 4),
+            payload: .timeSync(unixSeconds: anchorUnix)
+        )
+
+        // Encode 3 temperatures (33.50 C, 33.75 C, 34.00 C) as Int16 LE centi-Celsius in a 0x46 packet
+        var tempPayload = Data(count: 4)
+        tempPayload.withUnsafeMutableBytes { ptr in
+            ptr.storeBytes(of: UInt32(600_000).littleEndian, as: UInt32.self)
+        }
+        for centi: Int16 in [3350, 3375, 3400] {
+            var le = centi.littleEndian
+            withUnsafeBytes(of: &le) { tempPayload.append(contentsOf: $0) }
+        }
+        let tempEvent = RingEvent.from(packet: Packet(tag: 0x46, payload: tempPayload))
+
+        try await coordinator.processEvents([timeSync, tempEvent])
+
+        let stats = try await dbService.fetchDatabaseStats()
+        #expect(stats.temperatureCount == 3)
+        #expect(stats.biometricCount == 0)
+    }
+
+    @Test("RawTagSummary.tagMetadata labels real Gen 3 debug and BLE raw tags")
+    func testGen3RawTagMetadataLabels() {
+        let expected: [(UInt8, String)] = [
+            (0x43, "debug_log (raw)"),
+            (0x45, "debug_state (raw)"),
+            (0x5B, "ble_connection (raw)"),
+            (0x61, "debug_data (raw)")
+        ]
+
+        for (tag, expectedName) in expected {
+            let meta = RawTagSummary.tagMetadata(for: tag)
+            #expect(meta.name == expectedName)
+            #expect(meta.isRecognized == false)
+        }
+    }
 }

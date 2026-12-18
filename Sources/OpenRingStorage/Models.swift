@@ -105,8 +105,12 @@ public struct RawTagSummary: Sendable, Identifiable, Equatable {
         case 0x80: return ("green_ibi_quality", true)
 
         // Known Oura Gen 3 tags currently captured as `.raw` (triage targets for Phase 8)
+        case 0x43: return ("debug_log (raw)", false)
         case 0x44: return ("ibi_event (raw)", false)
+        case 0x45: return ("debug_state (raw)", false)
+        case 0x5B: return ("ble_connection (raw)", false)
         case 0x60: return ("ibi_and_amplitude (raw)", false)
+        case 0x61: return ("debug_data (raw)", false)
         case 0x6F: return ("spo2_event (raw)", false)
         case 0x70: return ("spo2_event_alt (raw)", false)
         case 0x49: return ("sleep_summary_1 (raw)", false)

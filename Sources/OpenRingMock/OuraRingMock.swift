@@ -45,11 +45,21 @@ public final class OuraRingMock: NSObject, CBPeripheralManagerDelegate, @uncheck
     private var _firmwareVersion: [UInt8]
     private var _onLog: (@Sendable (String) -> Void)?
     
+    private struct MockHistoryEntry {
+        let timestamp: UInt32
+        let encoded: Data
+    }
+    
     // MTU-safe notification FIFO queue state
     private var _pendingNotificationQueue: [Data] = []
     private var _subscribedCentralMTUs: [UUID: Int] = [:]
     private var _negotiatedMTU: Int = 20
     private var _isWaitingForSubscribers: Bool = false
+    
+    // Paginated 0x10 history stream state
+    private var _cachedHistoryEntries: [MockHistoryEntry] = []
+    private var _nextHistoryIndex: Int = 0
+    private var _lastPageEndTimestamp: UInt32? = nil
     
     /// Whether the virtual peripheral is currently advertising over BLE.
     public var isAdvertising: Bool {
@@ -156,6 +166,9 @@ public final class OuraRingMock: NSObject, CBPeripheralManagerDelegate, @uncheck
             self._subscribedCentralMTUs.removeAll()
             self._negotiatedMTU = 20
             self._isWaitingForSubscribers = false
+            self._cachedHistoryEntries.removeAll()
+            self._nextHistoryIndex = 0
+            self._lastPageEndTimestamp = nil
             self.lock.unlock()
         }
     }
@@ -167,6 +180,9 @@ public final class OuraRingMock: NSObject, CBPeripheralManagerDelegate, @uncheck
         _pendingChallengeNonce = nil
         _pendingNotificationQueue.removeAll()
         _isWaitingForSubscribers = false
+        _cachedHistoryEntries.removeAll()
+        _nextHistoryIndex = 0
+        _lastPageEndTimestamp = nil
         lock.unlock()
     }
     
@@ -308,7 +324,7 @@ public final class OuraRingMock: NSObject, CBPeripheralManagerDelegate, @uncheck
             return Packet(tag: 0x09, payload: responsePayload).encode()
         }
         
-        // 7. Get Events (History Sync): Tag 0x10 -> events + Tag 0x11 summary — gated on authentication
+        // 7. Get Events (History Sync): Tag 0x10 -> paginated events + Tag 0x11 summary — gated on authentication
         if packet.tag == 0x10 {
             lock.lock()
             let authed = _isAuthenticated
@@ -319,24 +335,72 @@ public final class OuraRingMock: NSObject, CBPeripheralManagerDelegate, @uncheck
                 return nil
             }
             
-            // Inspect optional 4-byte LE startTimestamp so paginated sync requests past the end of mock data terminate cleanly
             let requestedStart: UInt32
             if packet.payload.count >= 4 {
-                requestedStart = packet.payload.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self).littleEndian }
+                requestedStart = packet.payload.withUnsafeBytes {
+                    $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self).littleEndian
+                }
             } else {
                 requestedStart = 0
             }
             
-            let mockEndDeciseconds = MockDataGenerator.defaultBaseDeciseconds + UInt32(83 * 3000)
-            if requestedStart > 0 && requestedStart >= mockEndDeciseconds {
-                log("GetEvents (0x10) startTimestamp=\(requestedStart): end of synthetic history reached; sending 0x11 summary.")
-                return Packet(tag: 0x11, payload: Data([0x00, 0x00, 0x00, 0x00, 0x00, 0x00])).encode()
+            let maxEvents: Int
+            if packet.payload.count >= 5 {
+                maxEvents = max(1, Int(packet.payload[packet.payload.startIndex + 4]))
+            } else {
+                maxEvents = 16
             }
             
-            var stream = generator.generateFullNightStream()
-            // Trailing 0x11 summary: [eventsReceived=190, sleepProgress=0, bytesLeft=0 (4B LE)]
-            stream.append(Packet(tag: 0x11, payload: Data([190, 0x00, 0x00, 0x00, 0x00, 0x00])).encode())
-            log("Received GetEvents (0x10) from authenticated central (startTimestamp=\(requestedStart)). Streaming \(stream.count) bytes in MTU-safe chunks...")
+            lock.lock()
+            if _cachedHistoryEntries.isEmpty {
+                let rawStream = generator.generateFullNightStream()
+                let parsedPackets = Packet.parseMany(from: rawStream)
+                _cachedHistoryEntries = parsedPackets.map { pkt in
+                    let ts: UInt32
+                    if pkt.payload.count >= 4 {
+                        ts = pkt.payload.withUnsafeBytes {
+                            $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self).littleEndian
+                        }
+                    } else {
+                        ts = 0
+                    }
+                    return MockHistoryEntry(timestamp: ts, encoded: pkt.encode())
+                }
+            }
+            
+            let entries = _cachedHistoryEntries
+            let startIndex: Int
+            if requestedStart == 0 {
+                startIndex = 0
+            } else if let lastEndTs = _lastPageEndTimestamp, requestedStart == lastEndTs {
+                startIndex = min(_nextHistoryIndex, entries.count)
+            } else {
+                startIndex = entries.firstIndex(where: { $0.timestamp >= requestedStart }) ?? entries.count
+            }
+            
+            let endIndex = min(entries.count, startIndex + maxEvents)
+            let pageSlice = entries[startIndex..<endIndex]
+            let remainingBytesCount = entries[endIndex..<entries.count].reduce(0) { $0 + $1.encoded.count }
+            let bytesLeft = UInt32(clamping: remainingBytesCount)
+            
+            _nextHistoryIndex = endIndex
+            _lastPageEndTimestamp = pageSlice.last?.timestamp ?? _lastPageEndTimestamp
+            lock.unlock()
+            
+            var stream = Data()
+            for entry in pageSlice {
+                stream.append(entry.encoded)
+            }
+            
+            // Trailing 0x11 summary: [eventsReceived(1B), sleepProgress=0(1B), bytesLeft(4B LE)]
+            var summaryPayload = Data(capacity: 6)
+            summaryPayload.append(UInt8(clamping: pageSlice.count))
+            summaryPayload.append(0x00)
+            var leBytesLeft = bytesLeft.littleEndian
+            withUnsafeBytes(of: &leBytesLeft) { summaryPayload.append(contentsOf: $0) }
+            stream.append(Packet(tag: 0x11, payload: summaryPayload).encode())
+            
+            log("Received GetEvents (0x10) (startTs=\(requestedStart), maxEvents=\(maxEvents)): returning \(pageSlice.count) events, bytesLeft=\(bytesLeft) (\(stream.count)B total)")
             return stream
         }
         
@@ -437,6 +501,9 @@ public final class OuraRingMock: NSObject, CBPeripheralManagerDelegate, @uncheck
         if _subscribedCentralMTUs.isEmpty {
             _pendingNotificationQueue.removeAll()
             _isWaitingForSubscribers = false
+            _cachedHistoryEntries.removeAll()
+            _nextHistoryIndex = 0
+            _lastPageEndTimestamp = nil
         }
         lock.unlock()
         

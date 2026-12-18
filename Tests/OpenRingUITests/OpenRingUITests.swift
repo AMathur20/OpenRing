@@ -337,4 +337,72 @@ struct OpenRingUITests {
         #expect(vm.discoveredRings[0].id == id1)
         #expect(vm.discoveredRings[0].rssi == -48)
     }
+
+    @Test("SettingsViewModel.updateSyncStatus toggles isSyncing and formats syncProgressText")
+    @MainActor
+    func testSettingsSyncStatusUpdates() async throws {
+        let db = try DatabaseService(inMemory: true, logger: DiagnosticLogger(capacity: 50))
+        let vm = SettingsViewModel(database: db)
+
+        #expect(vm.isSyncing == false)
+        #expect(vm.syncProgressText == nil)
+
+        vm.updateSyncStatus(
+            HistorySyncStatus(
+                isSyncing: true,
+                pagesCompleted: 3,
+                eventsReceived: 48,
+                bytesRemaining: 2_560,
+                lastSyncedRingTimestamp: 120_000
+            )
+        )
+        #expect(vm.isSyncing == true)
+        #expect(vm.syncProgressText == "Page 3 • 48 events • 2.5 KB left")
+
+        vm.updateSyncStatus(
+            HistorySyncStatus(
+                isSyncing: true,
+                pagesCompleted: 4,
+                eventsReceived: 64,
+                bytesRemaining: nil,
+                lastSyncedRingTimestamp: 140_000
+            )
+        )
+        #expect(vm.isSyncing == true)
+        #expect(vm.syncProgressText == "Page 4 • 64 events")
+
+        vm.updateSyncStatus(
+            HistorySyncStatus(
+                isSyncing: false,
+                pagesCompleted: 4,
+                eventsReceived: 64,
+                bytesRemaining: 0,
+                lastSyncedRingTimestamp: 140_000
+            )
+        )
+        #expect(vm.isSyncing == false)
+        #expect(vm.syncProgressText == nil)
+    }
+
+    @Test("SettingsViewModel.refreshDatabaseStats populates totalTemperatureSamples and totalBiometricSamples")
+    @MainActor
+    func testSettingsRefreshDatabaseStatsPopulatesTemperatureCount() async throws {
+        let db = try DatabaseService(inMemory: true, logger: DiagnosticLogger(capacity: 50))
+        let vm = SettingsViewModel(database: db)
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        try await db.saveBiometricSamples([
+            BiometricSampleRecord(timestamp: nowMs, heartRateBpm: 62.0, rmssdMs: 48.0, motionIntensity: 0.0, ppgSignalQuality: 0.9)
+        ])
+        try await db.saveTemperatureRecords([
+            TemperatureTelemetryRecord(timestamp: nowMs, rawCelsius: 36.4, baselineOffsetCelsius: 0.1),
+            TemperatureTelemetryRecord(timestamp: nowMs + 60_000, rawCelsius: 36.5, baselineOffsetCelsius: 0.2),
+            TemperatureTelemetryRecord(timestamp: nowMs + 120_000, rawCelsius: 36.3, baselineOffsetCelsius: 0.0)
+        ])
+
+        await vm.refreshDatabaseStats()
+
+        #expect(vm.totalBiometricSamples == 1)
+        #expect(vm.totalTemperatureSamples == 3)
+    }
 }

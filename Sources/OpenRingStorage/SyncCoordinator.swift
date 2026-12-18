@@ -245,6 +245,15 @@ public actor SyncCoordinator {
                 try await database.saveBiometricSamples(biometricRecords)
             }
 
+        case .interBeatIntervals(let ibiMs, let quality):
+            if let sample = Self.makeBiometricSampleFromIBI(
+                baseTimestampMs: baseTimestampMs,
+                ibiMs: ibiMs,
+                quality: quality
+            ) {
+                try await database.saveBiometricSamples([sample])
+            }
+
         case .temperature(let temps):
             var tempRecords: [TemperatureTelemetryRecord] = []
             tempRecords.reserveCapacity(temps.count)
@@ -363,6 +372,16 @@ public actor SyncCoordinator {
                         motionIntensity: 0.0,
                         ppgSignalQuality: 1.0
                     ))
+                }
+
+            case .interBeatIntervals(let ibiMs, let quality):
+                recognizedCount += 1
+                if let sample = Self.makeBiometricSampleFromIBI(
+                    baseTimestampMs: baseTimestampMs,
+                    ibiMs: ibiMs,
+                    quality: quality
+                ) {
+                    biometrics.append(sample)
                 }
 
             case .temperature(let temps):
@@ -519,6 +538,75 @@ public actor SyncCoordinator {
         return event.anchoredTimestampMs(
             anchorRingDeciseconds: fallbackAnchorRingDeciseconds!,
             anchorUnixSeconds: fallbackAnchorUnixSeconds!
+        )
+    }
+
+    // MARK: - Daytime IBI (0x80) Conversion
+
+    /// Converts raw inter-beat intervals (`0x80` green_ibi_quality) into a single physiological `BiometricSampleRecord`.
+    /// Filters out non-physiological beats outside `300...2000` ms (30–200 bpm) and computes rMSSD strictly across
+    /// originally adjacent valid beat pairs so dropped outliers do not create artificial differences.
+    internal static func makeBiometricSampleFromIBI(
+        baseTimestampMs: Int64,
+        ibiMs: [UInt16],
+        quality: [UInt8]
+    ) -> BiometricSampleRecord? {
+        let validRange: ClosedRange<UInt16> = 300...2000
+
+        var validIbiSum: Double = 0.0
+        var validCount: Int = 0
+        var qualitySum: Double = 0.0
+        var qualityCount: Int = 0
+
+        for (index, ibi) in ibiMs.enumerated() {
+            guard validRange.contains(ibi) else { continue }
+            validIbiSum += Double(ibi)
+            validCount += 1
+            if index < quality.count {
+                let normalized = min(1.0, max(0.0, Double(quality[index]) / 3.0))
+                qualitySum += normalized
+                qualityCount += 1
+            }
+        }
+
+        guard validCount > 0 else { return nil }
+
+        let meanIbi = validIbiSum / Double(validCount)
+        let heartRateBpm = round((60_000.0 / meanIbi) * 10.0) / 10.0
+
+        var squaredDiffSum: Double = 0.0
+        var adjacentPairCount: Int = 0
+        if ibiMs.count >= 2 {
+            for index in 0..<(ibiMs.count - 1) {
+                let current = ibiMs[index]
+                let next = ibiMs[index + 1]
+                guard validRange.contains(current), validRange.contains(next) else { continue }
+                let diff = Double(next) - Double(current)
+                squaredDiffSum += diff * diff
+                adjacentPairCount += 1
+            }
+        }
+
+        let rmssdMs: Double
+        if adjacentPairCount > 0 {
+            rmssdMs = round(sqrt(squaredDiffSum / Double(adjacentPairCount)) * 10.0) / 10.0
+        } else {
+            rmssdMs = 0.0
+        }
+
+        let signalQuality: Double
+        if qualityCount > 0 {
+            signalQuality = min(1.0, max(0.0, qualitySum / Double(qualityCount)))
+        } else {
+            signalQuality = 1.0
+        }
+
+        return BiometricSampleRecord(
+            timestamp: baseTimestampMs,
+            heartRateBpm: heartRateBpm,
+            rmssdMs: rmssdMs,
+            motionIntensity: 0.0,
+            ppgSignalQuality: signalQuality
         )
     }
 }
