@@ -201,6 +201,47 @@ public actor DailyEvaluationEngine {
         return eval
     }
 
+    /// Recomputes `DailyEvaluationRecord`s and cascading 14-day RHR/HRV/temperature EMA baselines chronologically
+    /// from `startDate` (`'YYYY-MM-DD'`) onward across all primary sleep episodes (`>= minimumPrimarySleepSeconds`).
+    /// Preserves each day's existing `aiSynthesisMarkdown` and `aiModelTag`.
+    @discardableResult
+    public func recomputeEvaluations(
+        from startDate: String,
+        timeZone: TimeZone = .current
+    ) async throws -> [DailyEvaluationRecord] {
+        let allEpisodes = try await database.fetchAllSleepEpisodes()
+        let primaryEpisodes = allEpisodes.filter { $0.durationSeconds >= Self.minimumPrimarySleepSeconds }
+
+        // Select the single longest primary sleep episode per wake-up calendar date >= startDate
+        var primaryByDate: [String: SleepEpisodeRecord] = [:]
+        for episode in primaryEpisodes {
+            let evalDate = Self.calculateWakeDate(forEndTimeMs: episode.endTime, timeZone: timeZone)
+            guard evalDate >= startDate else { continue }
+            if let existing = primaryByDate[evalDate] {
+                if episode.durationSeconds > existing.durationSeconds ||
+                    (episode.durationSeconds == existing.durationSeconds && episode.endTime > existing.endTime) {
+                    primaryByDate[evalDate] = episode
+                }
+            } else {
+                primaryByDate[evalDate] = episode
+            }
+        }
+
+        let sortedDates = primaryByDate.keys.sorted()
+        var recomputed: [DailyEvaluationRecord] = []
+        recomputed.reserveCapacity(sortedDates.count)
+
+        for date in sortedDates {
+            guard let episode = primaryByDate[date] else { continue }
+            let (eval, _) = try await evaluateSleepSession(episode, timeZone: timeZone)
+            if let eval = eval {
+                recomputed.append(eval)
+            }
+        }
+
+        return recomputed
+    }
+
     /// Derives the evaluation calendar date ('YYYY-MM-DD') for a sleep session's end time (DEC-016).
     public static func calculateWakeDate(forEndTimeMs endTimeMs: Int64, timeZone: TimeZone = .current) -> String {
         let date = Date(timeIntervalSince1970: Double(endTimeMs) / 1000.0)

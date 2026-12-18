@@ -1,9 +1,46 @@
+import Foundation
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
 #elseif canImport(AppKit)
 import AppKit
 #endif
+
+/// User-selectable display unit for skin temperature readings and nocturnal deviations (defaults to US °F).
+public enum TemperatureUnit: String, CaseIterable, Sendable, Equatable {
+    case fahrenheit = "F"
+    case celsius = "C"
+
+    public static let defaultsKey = "org.openring.preferences.temperatureUnit"
+
+    public static var current: TemperatureUnit {
+        guard let raw = UserDefaults.standard.string(forKey: defaultsKey),
+              let unit = TemperatureUnit(rawValue: raw) else {
+            return .fahrenheit
+        }
+        return unit
+    }
+
+    public var symbol: String { self == .fahrenheit ? "°F" : "°C" }
+    public var displayName: String { self == .fahrenheit ? "°F" : "°C" }
+    public var baselineZeroLabel: String { self == .fahrenheit ? "Baseline: 0.00 °F" : "Baseline: 0.00 °C" }
+
+    public func convertAbsolute(_ celsius: Double) -> Double {
+        self == .fahrenheit ? (celsius * 9.0 / 5.0) + 32.0 : celsius
+    }
+
+    public func convertDelta(_ deltaCelsius: Double) -> Double {
+        self == .fahrenheit ? deltaCelsius * 9.0 / 5.0 : deltaCelsius
+    }
+
+    public func formatAbsolute(_ celsius: Double) -> String {
+        String(format: "%.1f %@", convertAbsolute(celsius), symbol)
+    }
+
+    public func formatDelta(_ deltaCelsius: Double) -> String {
+        String(format: "%+.2f %@", convertDelta(deltaCelsius), symbol)
+    }
+}
 
 /// Semantic styling tokens, physiological recovery color hierarchy, and adaptive surfaces (DEC-018).
 public enum Theme {

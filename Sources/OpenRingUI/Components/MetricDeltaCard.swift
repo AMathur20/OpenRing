@@ -82,6 +82,9 @@ public struct MetricDeltaCard: View {
             RoundedRectangle(cornerRadius: 14)
                 .stroke(Theme.cardBorder, lineWidth: 1)
         )
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(title)
+        .accessibilityValue("\(valueString), \(deltaString), \(baselineString)")
     }
 }
 

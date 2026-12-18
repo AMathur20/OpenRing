@@ -4,9 +4,16 @@ import OpenRingStorage
 import OpenRingAI
 
 /// MainActor-isolated ViewModel coordinating Settings, BLE controls, Dual Auth Keys,
-/// Diagnostics, and Data Sovereignty (Tab 4, DEC-018).
+/// Diagnostics, Database Maintenance, and File-Based Data Exports (Tab 4, DEC-018, DEC-021).
 @MainActor
 public final class SettingsViewModel: ObservableObject {
+
+    // MARK: - Preview Limits
+
+    /// Maximum lines rendered inside the SwiftUI export preview sheet to prevent UI freezes on large exports.
+    public static let maxExportPreviewLines: Int = 200
+    /// Maximum UTF-8 bytes rendered inside the SwiftUI export preview sheet.
+    public static let maxExportPreviewBytes: Int = 16_384
 
     // MARK: - Published Properties
 
@@ -43,7 +50,9 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var totalTemperatureSamples: Int = 0
     @Published public private(set) var totalSleepEpisodes: Int = 0
     @Published public private(set) var totalDailyEvaluations: Int = 0
+    @Published public var totalRawPackets: Int = 0
     @Published public private(set) var databaseSizeKB: Int = 0
+    @Published public private(set) var lastDatabaseError: String?
     @Published public private(set) var zeroNetworkVerified: Bool = false
     @Published public private(set) var networkPostureHeadline: String = "Offline-First Architecture"
     @Published public private(set) var networkPostureDetail: String = "Offline-First Architecture (No Network APIs in Code; Sandbox Audit Pending Phase 8)"
@@ -65,7 +74,12 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var showingKeyImportSheet: Bool = false
     @Published public var showingExportSheet: Bool = false
     @Published public var showingDiagnosticsSheet: Bool = false
+    @Published public var showingOnboardingSheet: Bool = false
     @Published public private(set) var exportedDataString: String?
+    @Published public private(set) var exportFileURL: URL?
+    @Published public private(set) var exportPreviewText: String = ""
+    @Published public private(set) var exportTitle: String = "Export"
+    @Published public private(set) var exportIsTruncated: Bool = false
     @Published public private(set) var isExporting: Bool = false
     @Published public private(set) var exportFormat: String = "CSV"
 
@@ -77,8 +91,7 @@ public final class SettingsViewModel: ObservableObject {
 
     private let database: DatabaseService
     private let bleEngine: BLEEngine?
-    private let keyStore: KeychainAuthKeyStore
-    private let syncCoordinator: SyncCoordinator?
+    private let keyStore: any AuthKeyStoring
     private let inferenceService: LLMInferenceService?
     private let diagnosticLogger: DiagnosticLogger
     private var bleObservationTasks: [Task<Void, Never>] = []
@@ -88,7 +101,7 @@ public final class SettingsViewModel: ObservableObject {
     public init(
         database: DatabaseService,
         bleEngine: BLEEngine? = nil,
-        keyStore: KeychainAuthKeyStore = KeychainAuthKeyStore(),
+        keyStore: any AuthKeyStoring = KeychainAuthKeyStore(),
         syncCoordinator: SyncCoordinator? = nil,
         inferenceService: LLMInferenceService? = nil,
         diagnosticLogger: DiagnosticLogger = .shared
@@ -96,7 +109,7 @@ public final class SettingsViewModel: ObservableObject {
         self.database = database
         self.bleEngine = bleEngine
         self.keyStore = keyStore
-        self.syncCoordinator = syncCoordinator
+        _ = syncCoordinator
         self.inferenceService = inferenceService
         self.diagnosticLogger = diagnosticLogger
     }
@@ -122,9 +135,13 @@ public final class SettingsViewModel: ObservableObject {
             self.totalTemperatureSamples = stats.temperatureCount
             self.totalSleepEpisodes = stats.sleepCount
             self.totalDailyEvaluations = stats.evalCount
+            self.totalRawPackets = stats.rawPacketCount
             self.databaseSizeKB = stats.sizeKB
+            self.lastDatabaseError = nil
         } catch {
-            // Keep existing stats on failure
+            let message = "Failed to refresh database statistics: \(error.localizedDescription)"
+            self.lastDatabaseError = message
+            await diagnosticLogger.log(.database, level: .error, message)
         }
     }
 
@@ -138,8 +155,18 @@ public final class SettingsViewModel: ObservableObject {
         if let engine = bleEngine {
             let keyData = await engine.currentAuthKey()
             self.currentKeyHex = OuraAuthCrypto.dataToHexString(keyData)
-        } else if let persisted = try? keyStore.loadKey() {
-            self.currentKeyHex = OuraAuthCrypto.dataToHexString(persisted)
+        } else {
+            do {
+                if let persisted = try keyStore.loadKey() {
+                    self.currentKeyHex = OuraAuthCrypto.dataToHexString(persisted)
+                }
+            } catch {
+                await diagnosticLogger.log(
+                    .app,
+                    level: .warning,
+                    "Failed to load persisted auth key from key store: \(error.localizedDescription)"
+                )
+            }
         }
     }
 
@@ -150,6 +177,31 @@ public final class SettingsViewModel: ObservableObject {
         self.aiBackendDisplayName = status.displayName
         self.aiIsSimulated = status.isSimulated
         self.aiIsLoaded = status.isLoaded
+    }
+
+    /// Prunes raw BLE packets older than `olderThanDays`, refreshes DB stats, and reports the result.
+    @discardableResult
+    public func pruneOldRawPackets(olderThanDays: Int = 30) async -> Int {
+        do {
+            let deleted = try await database.pruneRawPackets(olderThanDays: olderThanDays)
+            await refreshDatabaseStats()
+            await loadDiagnostics()
+            let message: String
+            if deleted > 0 {
+                message = "Pruned \(deleted) raw packet\(deleted == 1 ? "" : "s") older than \(olderThanDays) days."
+            } else {
+                message = "No raw packets older than \(olderThanDays) days found to prune."
+            }
+            await diagnosticLogger.log(.database, level: .info, message)
+            presentAlert(message)
+            return deleted
+        } catch {
+            let message = "Failed to prune raw packets: \(error.localizedDescription)"
+            self.lastDatabaseError = message
+            await diagnosticLogger.log(.database, level: .error, message)
+            presentAlert(message)
+            return 0
+        }
     }
 
     // MARK: - BLE Observation
@@ -345,7 +397,7 @@ public final class SettingsViewModel: ObservableObject {
 
     // MARK: - Dual AES-128 Key Flows with Keychain Persistence
 
-    /// Validates 32 hex chars, updates `BLEEngine`, and persists to Keychain.
+    /// Validates 32 hex chars, updates `BLEEngine`, and persists to the active key store.
     @discardableResult
     public func importSecretKey() async -> Bool {
         let cleanHex = importKeyInput
@@ -380,7 +432,7 @@ public final class SettingsViewModel: ObservableObject {
         return true
     }
 
-    /// Generates a new random 16-byte key, updates `BLEEngine`, and persists to Keychain.
+    /// Generates a new random 16-byte key, updates `BLEEngine`, and persists to the active key store.
     @discardableResult
     public func generateRandomKey() async -> Bool {
         do {
@@ -403,7 +455,7 @@ public final class SettingsViewModel: ObservableObject {
     }
 
     /// Factory-Reset Provisioning Flow (`Packet 0x24`): writes a 16-byte AES-128 key to a connected ring
-    /// and saves it to Keychain on success.
+    /// and saves it to the active key store on success.
     @discardableResult
     public func provisionKeyToRing(generateNew: Bool = false) async -> Bool {
         guard let engine = bleEngine else {
@@ -465,8 +517,20 @@ public final class SettingsViewModel: ObservableObject {
     public func loadDiagnostics() async {
         self.diagnosticEntries = await diagnosticLogger.entries(subsystem: selectedLogSubsystem)
         self.diagnosticExportText = await diagnosticLogger.exportText(subsystem: selectedLogSubsystem)
-        self.rawTagSummaries = (try? await database.fetchRawTagSummaries()) ?? []
-        self.recentRawEvents = (try? await database.fetchRecentRawEvents(limit: 50)) ?? []
+
+        do {
+            self.rawTagSummaries = try await database.fetchRawTagSummaries()
+        } catch {
+            self.rawTagSummaries = []
+            await diagnosticLogger.log(.database, level: .error, "Failed to load raw tag summaries: \(error.localizedDescription)")
+        }
+
+        do {
+            self.recentRawEvents = try await database.fetchRecentRawEvents(limit: 50)
+        } catch {
+            self.recentRawEvents = []
+            await diagnosticLogger.log(.database, level: .error, "Failed to load recent raw events: \(error.localizedDescription)")
+        }
     }
 
     public func clearDiagnostics() async {
@@ -481,23 +545,101 @@ public final class SettingsViewModel: ObservableObject {
         self.diagnosticExportText = await diagnosticLogger.exportText(subsystem: subsystem)
     }
 
-    // MARK: - Data Export Serialization
+    // MARK: - File-Based Data Export Serialization
 
     public func exportBiometricsToCSV() async -> String {
         isExporting = true
         defer { isExporting = false }
 
+        let header = "timestamp_ms,heart_rate_bpm,rmssd_ms,motion_intensity,signal_quality\n"
         do {
             let samples = try await database.fetchBiometrics(from: 0, to: Int64.max)
-            var csv = "timestamp_ms,heart_rate_bpm,rmssd_ms,motion_intensity,signal_quality\n"
+            var csv = header
             for s in samples {
                 csv.append("\(s.timestamp),\(s.heartRateBpm),\(s.rmssdMs),\(s.motionIntensity),\(s.ppgSignalQuality)\n")
             }
-            self.exportedDataString = csv
-            self.exportFormat = "CSV"
+            await finalizeExport(
+                content: csv,
+                filename: "openring-biometrics.csv",
+                format: "CSV",
+                title: "Biometric Samples (CSV)"
+            )
             return csv
         } catch {
-            return "timestamp_ms,heart_rate_bpm,rmssd_ms,motion_intensity,signal_quality\n"
+            let message = "Failed to export biometrics CSV: \(error.localizedDescription)"
+            await diagnosticLogger.log(.database, level: .error, message)
+            await finalizeExport(
+                content: header,
+                filename: "openring-biometrics.csv",
+                format: "CSV",
+                title: "Biometric Samples (CSV)"
+            )
+            return header
+        }
+    }
+
+    public func exportTemperatureToCSV() async -> String {
+        isExporting = true
+        defer { isExporting = false }
+
+        let header = "timestamp_ms,raw_celsius,baseline_offset_celsius\n"
+        do {
+            let records = try await database.fetchAllTemperatureRecords()
+            var csv = header
+            for r in records {
+                csv.append("\(r.timestamp),\(r.rawCelsius),\(r.baselineOffsetCelsius)\n")
+            }
+            await finalizeExport(
+                content: csv,
+                filename: "openring-temperature.csv",
+                format: "CSV",
+                title: "Temperature Telemetry (CSV)"
+            )
+            return csv
+        } catch {
+            let message = "Failed to export temperature CSV: \(error.localizedDescription)"
+            await diagnosticLogger.log(.database, level: .error, message)
+            await finalizeExport(
+                content: header,
+                filename: "openring-temperature.csv",
+                format: "CSV",
+                title: "Temperature Telemetry (CSV)"
+            )
+            return header
+        }
+    }
+
+    public func exportSleepEpisodesToJSON() async -> String {
+        isExporting = true
+        defer { isExporting = false }
+
+        do {
+            let episodes = try await database.fetchAllSleepEpisodes()
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let jsonString: String
+            if let data = try? encoder.encode(episodes), let encoded = String(data: data, encoding: .utf8) {
+                jsonString = encoded
+            } else {
+                jsonString = "[]"
+            }
+            await finalizeExport(
+                content: jsonString,
+                filename: "openring-sleep-episodes.json",
+                format: "JSON",
+                title: "Sleep Episodes (JSON)"
+            )
+            return jsonString
+        } catch {
+            let message = "Failed to export sleep episodes JSON: \(error.localizedDescription)"
+            await diagnosticLogger.log(.database, level: .error, message)
+            await finalizeExport(
+                content: "[]",
+                filename: "openring-sleep-episodes.json",
+                format: "JSON",
+                title: "Sleep Episodes (JSON)"
+            )
+            return "[]"
         }
     }
 
@@ -509,15 +651,104 @@ public final class SettingsViewModel: ObservableObject {
             let evals = try await database.fetchAllDailyEvaluations()
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            if let data = try? encoder.encode(evals), let jsonString = String(data: data, encoding: .utf8) {
-                self.exportedDataString = jsonString
-                self.exportFormat = "JSON"
-                return jsonString
+            let jsonString: String
+            if let data = try? encoder.encode(evals), let encoded = String(data: data, encoding: .utf8) {
+                jsonString = encoded
+            } else {
+                jsonString = "[]"
             }
-            return "[]"
+            await finalizeExport(
+                content: jsonString,
+                filename: "openring-evaluations.json",
+                format: "JSON",
+                title: "Daily Evaluations (JSON)"
+            )
+            return jsonString
         } catch {
+            let message = "Failed to export daily evaluations JSON: \(error.localizedDescription)"
+            await diagnosticLogger.log(.database, level: .error, message)
+            await finalizeExport(
+                content: "[]",
+                filename: "openring-evaluations.json",
+                format: "JSON",
+                title: "Daily Evaluations (JSON)"
+            )
             return "[]"
         }
+    }
+
+    private func finalizeExport(content: String, filename: String, format: String, title: String) async {
+        self.exportedDataString = content
+        self.exportFormat = format
+        self.exportTitle = title
+
+        let (preview, truncated) = Self.cappedPreview(
+            for: content,
+            format: format,
+            maxLines: Self.maxExportPreviewLines,
+            maxBytes: Self.maxExportPreviewBytes
+        )
+        self.exportPreviewText = preview
+        self.exportIsTruncated = truncated
+
+        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(filename)
+        do {
+            try content.write(to: tempURL, atomically: true, encoding: .utf8)
+            self.exportFileURL = tempURL
+        } catch {
+            self.exportFileURL = nil
+            await diagnosticLogger.log(
+                .app,
+                level: .error,
+                "Failed to write export temp file '\(filename)': \(error.localizedDescription)"
+            )
+        }
+    }
+
+    internal static func cappedPreview(
+        for content: String,
+        format: String,
+        maxLines: Int = maxExportPreviewLines,
+        maxBytes: Int = maxExportPreviewBytes
+    ) -> (preview: String, isTruncated: Bool) {
+        guard !content.isEmpty else { return ("", false) }
+
+        var lineCount = 0
+        var byteCount = 0
+        var cutIndex = content.endIndex
+        var isTruncated = false
+
+        var idx = content.startIndex
+        while idx < content.endIndex {
+            let ch = content[idx]
+            let chBytes = ch.utf8.count
+            if byteCount + chBytes > maxBytes {
+                cutIndex = idx
+                isTruncated = true
+                break
+            }
+            byteCount += chBytes
+            if ch == "\n" {
+                lineCount += 1
+                if lineCount >= maxLines {
+                    let nextIdx = content.index(after: idx)
+                    if nextIdx < content.endIndex {
+                        cutIndex = nextIdx
+                        isTruncated = true
+                    }
+                    break
+                }
+            }
+            idx = content.index(after: idx)
+        }
+
+        if !isTruncated {
+            return (content, false)
+        }
+
+        let prefixText = String(content[..<cutIndex]).trimmingCharacters(in: .newlines)
+        let notice = "\n\n… (Preview truncated to first \(maxLines) lines / \(maxBytes / 1024) KB — full \(format) file will be shared)"
+        return (prefixText + notice, true)
     }
 
     private func presentAlert(_ message: String) {

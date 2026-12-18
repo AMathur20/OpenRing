@@ -18,6 +18,78 @@ struct OpenRingUITests {
         return Int64(date.timeIntervalSince1970 * 1000)
     }
 
+    // MARK: - Theme & Presentation Helpers (Ported from TestRunner)
+
+    @Test("Theme physiological recovery tier titles and HypnogramEpoch stage mapping")
+    func testThemeTierTitlesAndHypnogramEpochMapping() {
+        #expect(Theme.scoreTierTitle(for: 95) == "Optimal Recovery")
+        #expect(Theme.scoreTierTitle(for: 85) == "Optimal Recovery")
+        #expect(Theme.scoreTierTitle(for: 80) == "Good Recovery")
+        #expect(Theme.scoreTierTitle(for: 70) == "Good Recovery")
+        #expect(Theme.scoreTierTitle(for: 65) == "Moderate Strain")
+        #expect(Theme.scoreTierTitle(for: 55) == "Moderate Strain")
+        #expect(Theme.scoreTierTitle(for: 50) == "Critical Recovery")
+        #expect(Theme.scoreTierTitle(for: 20) == "Critical Recovery")
+
+        #expect(Theme.sleepTierTitle(for: 90) == "Optimal Sleep")
+        #expect(Theme.sleepTierTitle(for: 75) == "Good Rest")
+        #expect(Theme.sleepTierTitle(for: 60) == "Fair Rest")
+        #expect(Theme.sleepTierTitle(for: 40) == "Fragmented Sleep")
+
+        let now = Date()
+        let deepEpoch = HypnogramEpoch(timestamp: now, stage: .deep)
+        let lightEpoch = HypnogramEpoch(timestamp: now, stage: .light)
+        let remEpoch = HypnogramEpoch(timestamp: now, stage: .rem)
+        let awakeEpoch = HypnogramEpoch(timestamp: now, stage: .awake)
+
+        #expect(deepEpoch.stageIndex == 0)
+        #expect(lightEpoch.stageIndex == 1)
+        #expect(remEpoch.stageIndex == 2)
+        #expect(awakeEpoch.stageIndex == 3)
+        #expect(deepEpoch.stageTitle == "Deep Sleep")
+        #expect(lightEpoch.stageTitle == "Light Sleep")
+        #expect(remEpoch.stageTitle == "REM Sleep")
+        #expect(awakeEpoch.stageTitle == "Awake")
+    }
+
+    @Test("TemperatureUnit defaults to US Fahrenheit and converts absolute & delta values accurately")
+    func testTemperatureUnitDefaultsAndConversions() {
+        let previous = UserDefaults.standard.string(forKey: TemperatureUnit.defaultsKey)
+        defer {
+            if let previous {
+                UserDefaults.standard.set(previous, forKey: TemperatureUnit.defaultsKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: TemperatureUnit.defaultsKey)
+            }
+        }
+
+        // Default when unset is US Fahrenheit
+        UserDefaults.standard.removeObject(forKey: TemperatureUnit.defaultsKey)
+        #expect(TemperatureUnit.current == .fahrenheit)
+
+        // Absolute temperature formatting (32.0 °C == 89.6 °F)
+        #expect(TemperatureUnit.fahrenheit.formatAbsolute(32.0) == "89.6 °F")
+        #expect(TemperatureUnit.celsius.formatAbsolute(32.0) == "32.0 °C")
+
+        // Signed delta formatting must scale by 9/5 WITHOUT adding 32 (+0.50 °C == +0.90 °F)
+        #expect(TemperatureUnit.fahrenheit.formatDelta(0.50) == "+0.90 °F")
+        #expect(TemperatureUnit.celsius.formatDelta(0.50) == "+0.50 °C")
+        #expect(TemperatureUnit.fahrenheit.formatDelta(-0.25) == "-0.45 °F")
+        #expect(TemperatureUnit.celsius.formatDelta(-0.25) == "-0.25 °C")
+
+        // Labels & symbols
+        #expect(TemperatureUnit.fahrenheit.symbol == "°F")
+        #expect(TemperatureUnit.celsius.symbol == "°C")
+        #expect(TemperatureUnit.fahrenheit.displayName == "°F")
+        #expect(TemperatureUnit.celsius.displayName == "°C")
+        #expect(TemperatureUnit.fahrenheit.baselineZeroLabel == "Baseline: 0.00 °F")
+        #expect(TemperatureUnit.celsius.baselineZeroLabel == "Baseline: 0.00 °C")
+
+        // UserDefaults switching
+        UserDefaults.standard.set(TemperatureUnit.celsius.rawValue, forKey: TemperatureUnit.defaultsKey)
+        #expect(TemperatureUnit.current == .celsius)
+    }
+
     // MARK: - DashboardViewModel Tests
 
     @Test("DashboardViewModel.refresh(for:) loads real non-zero vitals from SleepEpisodeRecord + DailyEvaluationRecord")
@@ -94,6 +166,97 @@ struct OpenRingUITests {
         #expect(vm.bleState == .connected(authenticated: true))
         #expect(vm.ringBattery == 83)
         #expect(vm.batteryPercent == 83)
+    }
+
+    @Test("DashboardViewModel loads daytimeSummary, trendEvaluations, and navigates historical dates")
+    @MainActor
+    func testDashboardDaytimeSummaryTrendsAndDateNavigation() async throws {
+        let db = try DatabaseService(inMemory: true, logger: DiagnosticLogger(capacity: 50))
+        let vm = DashboardViewModel(database: db)
+
+        let dates = ["2026-06-10", "2026-06-11", "2026-06-12"]
+        for (idx, dateStr) in dates.enumerated() {
+            let wakeMs = try wakeTimestampMs(forDate: dateStr, hour: 7, minute: 0)
+            let startMs = wakeMs - Int64(7 * 3600 * 1000)
+
+            try await db.saveSleepEpisode(SleepEpisodeRecord(
+                sessionId: "ep_\(dateStr)",
+                startTime: startMs,
+                endTime: wakeMs,
+                durationSeconds: 25_200,
+                efficiencyRatio: 0.88,
+                deepSleepSeconds: 5_400,
+                remSleepSeconds: 5_400,
+                lightSleepSeconds: 12_600,
+                awakeSeconds: 1_800,
+                lowestHeartRate: 50 + idx,
+                averageHeartRate: 54.0 + Double(idx),
+                averageRmssd: 68.0 - Double(idx * 2),
+                temperatureDeviation: 0.05 * Double(idx)
+            ))
+
+            try await db.saveDailyEvaluation(DailyEvaluationRecord(
+                evaluationDate: dateStr,
+                readinessScore: 80 + idx * 4,
+                sleepScore: 82 + idx * 2,
+                rhrBaseline: 51.0,
+                hrvBaseline: 65.0,
+                temperatureBaseline: 36.2,
+                generatedAt: wakeMs
+            ))
+        }
+
+        // Seed daytime biometric & temperature samples on 2026-06-12 (outside sleep window 00:00–07:00)
+        let noonMs = try wakeTimestampMs(forDate: "2026-06-12", hour: 12, minute: 0)
+        let afternoonMs = try wakeTimestampMs(forDate: "2026-06-12", hour: 15, minute: 0)
+        try await db.saveBiometricSamples([
+            BiometricSampleRecord(timestamp: noonMs, heartRateBpm: 68.0, rmssdMs: 42.0, motionIntensity: 0.2, ppgSignalQuality: 0.95),
+            BiometricSampleRecord(timestamp: afternoonMs, heartRateBpm: 74.0, rmssdMs: 38.0, motionIntensity: 0.3, ppgSignalQuality: 0.92)
+        ])
+        try await db.saveTemperatureRecords([
+            TemperatureTelemetryRecord(timestamp: afternoonMs, rawCelsius: 36.6, baselineOffsetCelsius: 0.15)
+        ])
+
+        // Refresh latest day (2026-06-12)
+        await vm.refresh(for: "2026-06-12")
+        #expect(vm.availableDates == dates)
+        #expect(vm.selectedDateString == "2026-06-12")
+        #expect(vm.readinessScore == 88)
+        #expect(vm.canSelectPreviousDay == true)
+        #expect(vm.canSelectNextDay == false)
+        #expect(vm.trendEvaluations.count == 3)
+
+        // Verify daytimeSummary loaded for 2026-06-12
+        let daytime = try #require(vm.daytimeSummary)
+        #expect(vm.hasDaytimeTelemetry == true)
+        #expect(daytime.dateString == "2026-06-12")
+        #expect(daytime.sampleCount == 2)
+        #expect(daytime.latestHeartRateBpm == 74.0)
+        #expect(daytime.minHeartRateBpm == 68.0)
+        #expect(daytime.maxHeartRateBpm == 74.0)
+        #expect(daytime.temperatureSampleCount == 1)
+        #expect(daytime.latestTemperatureCelsius == 36.6)
+
+        // Navigate backward to 2026-06-11
+        await vm.selectPreviousDay()
+        #expect(vm.selectedDateString == "2026-06-11")
+        #expect(vm.readinessScore == 84)
+        #expect(vm.canSelectPreviousDay == true)
+        #expect(vm.canSelectNextDay == true)
+
+        // Navigate backward to 2026-06-10
+        await vm.selectPreviousDay()
+        #expect(vm.selectedDateString == "2026-06-10")
+        #expect(vm.readinessScore == 80)
+        #expect(vm.canSelectPreviousDay == false)
+        #expect(vm.canSelectNextDay == true)
+
+        // Navigate forward to 2026-06-11 and test trend range switching
+        await vm.selectNextDay()
+        #expect(vm.selectedDateString == "2026-06-11")
+        await vm.setTrendRange(.sevenDays)
+        #expect(vm.selectedTrendRange == .sevenDays)
+        #expect(vm.trendEvaluations.count == 2)
     }
 
     // MARK: - SleepViewModel Tests
@@ -223,45 +386,52 @@ struct OpenRingUITests {
         #expect(persisted.aiModelTag == "simulated-mock-v0.1")
     }
 
-    // MARK: - SettingsViewModel Tests
+    // MARK: - SettingsViewModel Tests (Hermetic InMemoryAuthKeyStore — Zero Host Keychain Calls)
 
-    @Test("SettingsViewModel validates/imports 16-byte hex key into BLEEngine and rejects malformed hex")
+    @Test("SettingsViewModel validates/imports/generates 16-byte hex key into BLEEngine using InMemoryAuthKeyStore")
     @MainActor
     func testSettingsKeyImportValidationAndBLEEngineUpdate() async throws {
         let db = try DatabaseService(inMemory: true, logger: DiagnosticLogger(capacity: 50))
         let logger = DiagnosticLogger(capacity: 50)
         let initialKey = Data(repeating: 0xAA, count: 16)
         let bleEngine = BLEEngine(authKey: initialKey, logger: logger)
-        let testKeyStore = KeychainAuthKeyStore(
-            service: "org.openring.auth.uitests.\(UUID().uuidString)",
-            account: "test_key"
-        )
-        defer { try? testKeyStore.deleteKey() }
+        let keyStore = InMemoryAuthKeyStore()
 
         let vm = SettingsViewModel(
             database: db,
             bleEngine: bleEngine,
-            keyStore: testKeyStore,
+            keyStore: keyStore,
             diagnosticLogger: logger
         )
 
         await vm.loadCurrentAuthKey()
         #expect(vm.currentKeyHex == OuraAuthCrypto.dataToHexString(initialKey))
 
+        // Generate random 16-byte key and verify persistence into InMemoryAuthKeyStore
+        let generatedOk = await vm.generateRandomKey()
+        #expect(generatedOk == true)
+        #expect(vm.currentKeyHex.count == 32)
+        #expect(vm.keyStatusMessage?.contains("pairing key") == true)
+        #expect(vm.showAlert == true)
+        let persistedGenerated = try #require(try keyStore.loadKey())
+        #expect(OuraAuthCrypto.dataToHexString(persistedGenerated) == vm.currentKeyHex)
+
         // Reject malformed hex without mutating BLEEngine
+        let keyBeforeBadImport = await bleEngine.currentAuthKey()
         vm.importKeyInput = "not-valid-hex"
         let badResult = await vm.importSecretKey()
         #expect(badResult == false)
         #expect(vm.keyStatusMessage?.contains("Invalid key") == true)
-        #expect(await bleEngine.currentAuthKey() == initialKey)
+        #expect(await bleEngine.currentAuthKey() == keyBeforeBadImport)
 
-        // Accept valid 32-char hex and update BLEEngine
+        // Accept valid 32-char hex and update BLEEngine + InMemoryAuthKeyStore
         let validHex = "0102030405060708090a0b0c0d0e0f10"
         vm.importKeyInput = validHex
         let okResult = await vm.importSecretKey()
         #expect(okResult == true)
         #expect(vm.currentKeyHex == validHex)
         #expect(await bleEngine.currentAuthKey() == OuraAuthCrypto.hexStringToData(validHex))
+        #expect(try keyStore.loadKey() == OuraAuthCrypto.hexStringToData(validHex))
 
         // Provision 0x24 while disconnected fails cleanly with informative message
         let provisionResult = await vm.provisionKeyToRing(generateNew: false)
@@ -279,6 +449,7 @@ struct OpenRingUITests {
 
         let vm = SettingsViewModel(
             database: db,
+            keyStore: InMemoryAuthKeyStore(),
             inferenceService: inferenceService,
             diagnosticLogger: logger
         )
@@ -304,7 +475,8 @@ struct OpenRingUITests {
         #expect(vm.zeroNetworkVerified == false)
         #expect(vm.networkPostureDetail.contains("Sandbox Audit Pending Phase 8"))
 
-        // Raw Event Tag Inspector checks
+        // Raw Event Tag Inspector & raw packet count checks
+        #expect(vm.totalRawPackets == 4)
         #expect(vm.rawTagSummaries.count == 3)
         let hrvSummary = try #require(vm.rawTagSummaries.first(where: { $0.tag == 0x5D }))
         #expect(hrvSummary.count == 2)
@@ -342,7 +514,7 @@ struct OpenRingUITests {
     @MainActor
     func testSettingsSyncStatusUpdates() async throws {
         let db = try DatabaseService(inMemory: true, logger: DiagnosticLogger(capacity: 50))
-        let vm = SettingsViewModel(database: db)
+        let vm = SettingsViewModel(database: db, keyStore: InMemoryAuthKeyStore())
 
         #expect(vm.isSyncing == false)
         #expect(vm.syncProgressText == nil)
@@ -384,13 +556,15 @@ struct OpenRingUITests {
         #expect(vm.syncProgressText == nil)
     }
 
-    @Test("SettingsViewModel.refreshDatabaseStats populates totalTemperatureSamples and totalBiometricSamples")
+    @Test("SettingsViewModel.refreshDatabaseStats and pruneOldRawPackets update counts cleanly")
     @MainActor
-    func testSettingsRefreshDatabaseStatsPopulatesTemperatureCount() async throws {
+    func testSettingsRefreshDatabaseStatsAndPruneRawPackets() async throws {
         let db = try DatabaseService(inMemory: true, logger: DiagnosticLogger(capacity: 50))
-        let vm = SettingsViewModel(database: db)
+        let vm = SettingsViewModel(database: db, keyStore: InMemoryAuthKeyStore())
 
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let fortyDaysAgoMs = nowMs - Int64(40 * 86_400_000)
+
         try await db.saveBiometricSamples([
             BiometricSampleRecord(timestamp: nowMs, heartRateBpm: 62.0, rmssdMs: 48.0, motionIntensity: 0.0, ppgSignalQuality: 0.9)
         ])
@@ -399,11 +573,116 @@ struct OpenRingUITests {
             TemperatureTelemetryRecord(timestamp: nowMs + 60_000, rawCelsius: 36.5, baselineOffsetCelsius: 0.2),
             TemperatureTelemetryRecord(timestamp: nowMs + 120_000, rawCelsius: 36.3, baselineOffsetCelsius: 0.0)
         ])
+        try await db.saveRawPackets([
+            RawIngestionRecord(receivedTimestamp: fortyDaysAgoMs, packetType: 0x5D, sequenceId: 1, framePayload: Data([0x01, 0x02])),
+            RawIngestionRecord(receivedTimestamp: fortyDaysAgoMs + 1000, packetType: 0x46, sequenceId: 2, framePayload: Data([0x03, 0x04])),
+            RawIngestionRecord(receivedTimestamp: nowMs, packetType: 0x5D, sequenceId: 3, framePayload: Data([0x05, 0x06]))
+        ])
 
         await vm.refreshDatabaseStats()
-
         #expect(vm.totalBiometricSamples == 1)
         #expect(vm.totalTemperatureSamples == 3)
+        #expect(vm.totalRawPackets == 3)
+
+        let deleted = await vm.pruneOldRawPackets(olderThanDays: 30)
+        #expect(deleted == 2)
+        #expect(vm.totalRawPackets == 1)
+        #expect(vm.showAlert == true)
+        #expect(vm.alertMessage?.contains("Pruned 2") == true)
+    }
+
+    @Test("SettingsViewModel file-based CSV/JSON exports write temp URLs and cap large previews")
+    @MainActor
+    func testSettingsFileBasedExportsAndPreviewCapping() async throws {
+        let db = try DatabaseService(inMemory: true, logger: DiagnosticLogger(capacity: 50))
+        let vm = SettingsViewModel(database: db, keyStore: InMemoryAuthKeyStore())
+
+        // Seed 260 biometric samples (> 200 lines) to exercise preview truncation while full temp file stays complete
+        let baseTs: Int64 = 1_715_000_000_000
+        let samples = (0..<260).map { i in
+            BiometricSampleRecord(
+                timestamp: baseTs + Int64(i * 60_000),
+                heartRateBpm: 58.0 + Double(i % 5),
+                rmssdMs: 62.0,
+                motionIntensity: 0.05,
+                ppgSignalQuality: 0.99
+            )
+        }
+        try await db.saveBiometricSamples(samples)
+
+        try await db.saveTemperatureRecords([
+            TemperatureTelemetryRecord(timestamp: baseTs, rawCelsius: 36.45, baselineOffsetCelsius: -0.05),
+            TemperatureTelemetryRecord(timestamp: baseTs + 60_000, rawCelsius: 36.55, baselineOffsetCelsius: 0.05)
+        ])
+
+        try await db.saveSleepEpisode(SleepEpisodeRecord(
+            sessionId: "export_sleep_1",
+            startTime: baseTs,
+            endTime: baseTs + 28_800_000,
+            durationSeconds: 28_800,
+            efficiencyRatio: 0.92,
+            deepSleepSeconds: 7_200,
+            remSleepSeconds: 5_400,
+            lightSleepSeconds: 14_400,
+            awakeSeconds: 1_800,
+            lowestHeartRate: 48,
+            averageHeartRate: 52.5,
+            averageRmssd: 71.0,
+            temperatureDeviation: -0.05,
+            sleepStages: [.light, .deep, .rem]
+        ))
+
+        try await db.saveDailyEvaluation(DailyEvaluationRecord(
+            evaluationDate: "2026-05-15",
+            readinessScore: 84,
+            sleepScore: 88,
+            rhrBaseline: 52.0,
+            hrvBaseline: 60.0,
+            aiSynthesisMarkdown: "Great recovery status.",
+            aiModelTag: "simulated-mock-v0.1",
+            generatedAt: baseTs
+        ))
+
+        // 1. Biometrics CSV export (verifies preview cap + complete temp file)
+        let bioCSV = await vm.exportBiometricsToCSV()
+        #expect(bioCSV.contains("timestamp_ms,heart_rate_bpm,rmssd_ms,motion_intensity,signal_quality"))
+        #expect(bioCSV.contains("\(baseTs),58.0,62.0,0.05,0.99"))
+        #expect(vm.exportFormat == "CSV")
+        #expect(vm.exportIsTruncated == true)
+        #expect(vm.exportPreviewText.contains("Preview truncated"))
+        let bioURL = try #require(vm.exportFileURL)
+        #expect(bioURL.lastPathComponent == "openring-biometrics.csv")
+        let bioFileContents = try String(contentsOf: bioURL, encoding: .utf8)
+        #expect(bioFileContents == bioCSV)
+
+        // 2. Temperature CSV export
+        let tempCSV = await vm.exportTemperatureToCSV()
+        #expect(tempCSV.contains("timestamp_ms,raw_celsius,baseline_offset_celsius"))
+        #expect(tempCSV.contains("\(baseTs),36.45,-0.05"))
+        #expect(vm.exportFormat == "CSV")
+        #expect(vm.exportIsTruncated == false)
+        let tempURL = try #require(vm.exportFileURL)
+        #expect(tempURL.lastPathComponent == "openring-temperature.csv")
+        #expect(try String(contentsOf: tempURL, encoding: .utf8) == tempCSV)
+
+        // 3. Sleep Episodes JSON export
+        let sleepJSON = await vm.exportSleepEpisodesToJSON()
+        #expect(sleepJSON.contains("\"sessionId\" : \"export_sleep_1\""))
+        #expect(sleepJSON.contains("\"lowestHeartRate\" : 48"))
+        #expect(vm.exportFormat == "JSON")
+        let sleepURL = try #require(vm.exportFileURL)
+        #expect(sleepURL.lastPathComponent == "openring-sleep-episodes.json")
+        #expect(try String(contentsOf: sleepURL, encoding: .utf8) == sleepJSON)
+
+        // 4. Daily Evaluations JSON export
+        let evalJSON = await vm.exportEvaluationsToJSON()
+        #expect(evalJSON.contains("\"evaluationDate\" : \"2026-05-15\""))
+        #expect(evalJSON.contains("\"readinessScore\" : 84"))
+        #expect(evalJSON.contains("\"aiModelTag\" : \"simulated-mock-v0.1\""))
+        #expect(vm.exportFormat == "JSON")
+        let evalURL = try #require(vm.exportFileURL)
+        #expect(evalURL.lastPathComponent == "openring-evaluations.json")
+        #expect(try String(contentsOf: evalURL, encoding: .utf8) == evalJSON)
     }
 
     // MARK: - TypewriterTextCard Markdown Tests

@@ -25,20 +25,77 @@ public final class SleepViewModel: ObservableObject {
     @Published public private(set) var averageRmssd: Double = 0.0
     @Published public private(set) var temperatureDeviation: Double = 0.0
 
+    /// Raw signed nocturnal temperature offset in degrees Celsius when a sleep session is loaded.
+    public var temperatureOffsetCelsius: Double? { hasSleepSession ? temperatureDeviation : nil }
+
+    /// Formats the nocturnal temperature offset in the specified user unit.
+    public func formattedTemperatureOffset(unit: TemperatureUnit) -> String {
+        unit.formatDelta(temperatureDeviation)
+    }
+
     @Published public private(set) var hypnogramEpochs: [HypnogramEpoch] = []
     @Published public private(set) var isUsingHardwareStages: Bool = false
     @Published public var selectedEpoch: HypnogramEpoch? = nil
     @Published public private(set) var isLoading: Bool = false
     @Published public private(set) var hasSleepSession: Bool = false
+    @Published public var lastErrorMessage: String? = nil
+
+    // Historical Date Navigation
+    @Published public var selectedDate: Date = Date()
+    @Published public private(set) var selectedDateString: String
+    @Published public private(set) var availableDates: [String] = []
+
+    public var canSelectPreviousDay: Bool {
+        guard let idx = availableDates.firstIndex(of: selectedDateString) else {
+            return availableDates.contains { $0 < selectedDateString }
+        }
+        return idx > 0
+    }
+
+    public var canSelectNextDay: Bool {
+        guard let idx = availableDates.firstIndex(of: selectedDateString) else {
+            return availableDates.contains { $0 > selectedDateString }
+        }
+        return idx < availableDates.count - 1
+    }
 
     // MARK: - Dependencies
 
     private let database: DatabaseService
+    private let diagnosticLogger: DiagnosticLogger
 
     // MARK: - Initialization
 
-    public init(database: DatabaseService) {
+    public init(database: DatabaseService, diagnosticLogger: DiagnosticLogger = .shared) {
         self.database = database
+        self.diagnosticLogger = diagnosticLogger
+        self.selectedDateString = Self.formatDateString(Date())
+    }
+
+    // MARK: - Date Navigation
+
+    public func selectDate(_ dateString: String) async {
+        self.selectedDateString = dateString
+        if let parsed = Self.parseDateString(dateString) {
+            self.selectedDate = parsed
+        }
+        await loadSleep(forDate: dateString)
+    }
+
+    public func selectPreviousDay() async {
+        if let idx = availableDates.firstIndex(of: selectedDateString), idx > 0 {
+            await selectDate(availableDates[idx - 1])
+        } else if let prev = availableDates.last(where: { $0 < selectedDateString }) {
+            await selectDate(prev)
+        }
+    }
+
+    public func selectNextDay() async {
+        if let idx = availableDates.firstIndex(of: selectedDateString), idx + 1 < availableDates.count {
+            await selectDate(availableDates[idx + 1])
+        } else if let next = availableDates.first(where: { $0 > selectedDateString }) {
+            await selectDate(next)
+        }
     }
 
     // MARK: - Data Loading
@@ -49,11 +106,34 @@ public final class SleepViewModel: ObservableObject {
     }
 
     public func loadLatestSleep() async {
+        await loadSleep(forDate: nil)
+    }
+
+    public func loadSleep(forDate dateString: String?) async {
         isLoading = true
         defer { isLoading = false }
+        lastErrorMessage = nil
 
         do {
-            if let episode = try await database.fetchLatestSleepEpisode() {
+            let allEpisodes = try await database.fetchAllSleepEpisodes()
+            let uniqueDates = Set(allEpisodes.map { episode -> String in
+                let wakeDate = Date(timeIntervalSince1970: Double(episode.endTime) / 1000.0)
+                return Self.formatDateString(wakeDate)
+            })
+            self.availableDates = uniqueDates.sorted()
+
+            let resolvedEpisode: SleepEpisodeRecord?
+            if let dateString {
+                resolvedEpisode = try await database.fetchSleepEpisode(forDate: dateString)
+            } else {
+                resolvedEpisode = try await database.fetchLatestSleepEpisode()
+            }
+
+            if let episode = resolvedEpisode {
+                let wakeDate = Date(timeIntervalSince1970: Double(episode.endTime) / 1000.0)
+                let wakeDateStr = dateString ?? Self.formatDateString(wakeDate)
+                self.selectedDateString = wakeDateStr
+                self.selectedDate = Self.parseDateString(wakeDateStr) ?? wakeDate
                 applyEpisode(episode)
                 hasSleepSession = true
                 await loadHypnogramData(for: episode)
@@ -66,6 +146,8 @@ public final class SleepViewModel: ObservableObject {
             }
         } catch {
             hasSleepSession = false
+            lastErrorMessage = "Failed to load sleep data: \(error.localizedDescription)"
+            diagnosticLogger.logAsync(.app, level: .error, "SleepViewModel.loadSleep failed: \(error.localizedDescription)")
         }
     }
 
@@ -134,11 +216,26 @@ public final class SleepViewModel: ObservableObject {
             self.hypnogramEpochs = epochs
         } catch {
             self.hypnogramEpochs = []
+            diagnosticLogger.logAsync(.app, level: .warning, "SleepViewModel.loadHypnogramData fallback query failed: \(error.localizedDescription)")
         }
     }
 
     public func setDirectEpochs(_ epochs: [HypnogramEpoch], isHardware: Bool = false) {
         self.hypnogramEpochs = epochs
         self.isUsingHardwareStages = isHardware
+    }
+
+    private static func formatDateString(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        formatter.timeZone = .current
+        return formatter.string(from: date)
+    }
+
+    private static func parseDateString(_ string: String) -> Date? {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        formatter.timeZone = .current
+        return formatter.date(from: string)
     }
 }

@@ -80,5 +80,141 @@ struct DspMathTests {
         #expect(strainedScore < 75)
         #expect(strainedScore >= 0)
     }
+
+    @Test("Sleep score mathematical bounds and component weights (DEC-016)")
+    func testSleepScoreBoundsAndWeights() {
+        // Optimal 8-hour sleep session with full deep and REM stages
+        let perfectScore = SignalProcessor.computeSleepScore(
+            durationSeconds: 28_800, // 8 hours -> 35 pts
+            efficiencyRatio: 0.92,   // 92% (>=85%) -> 30 pts
+            deepSleepSeconds: 6_000, // 100 min (>=90m) -> 20 pts
+            remSleepSeconds: 6_000   // 100 min (>=90m) -> 15 pts
+        )
+        #expect(perfectScore == 100)
+
+        // Short sleep session (4 hours) with standard efficiency and full deep/REM
+        let shortSleepScore = SignalProcessor.computeSleepScore(
+            durationSeconds: 14_400, // 4 hours -> (4/7)*35 = 20 pts
+            efficiencyRatio: 0.85,   // 85% -> 30 pts
+            deepSleepSeconds: 5_400, // 90 min -> 20 pts
+            remSleepSeconds: 5_400   // 90 min -> 15 pts
+        )
+        #expect(shortSleepScore == 85)
+
+        // Poor sleep efficiency (60%)
+        let restlessScore = SignalProcessor.computeSleepScore(
+            durationSeconds: 25_200, // 7 hours -> 35 pts
+            efficiencyRatio: 0.60,   // (0.60/0.85)*30 = 21.18 pts
+            deepSleepSeconds: 5_400, // 20 pts
+            remSleepSeconds: 5_400   // 15 pts
+        )
+        #expect(restlessScore == 91)
+
+        // Zero sleep edge case
+        let zeroScore = SignalProcessor.computeSleepScore(
+            durationSeconds: 0,
+            efficiencyRatio: 0.0,
+            deepSleepSeconds: 0,
+            remSleepSeconds: 0
+        )
+        #expect(zeroScore == 0)
+    }
+
+    @Test("Open heuristic sleep stage fallback classifier single and batch (DEC-011)")
+    func testHeuristicSleepStageFallback() {
+        let baselineRhr = 55.0
+
+        // High motion (>0.30) -> Awake
+        #expect(SignalProcessor.classifySleepStageHeuristic(
+            heartRateBpm: 54.0,
+            baselineRhr: baselineRhr,
+            motionIntensity: 0.45
+        ) == .awake)
+
+        // Low motion (<0.05) and bradycardia (<= 95% of baseline) -> Deep
+        #expect(SignalProcessor.classifySleepStageHeuristic(
+            heartRateBpm: 50.0,
+            baselineRhr: baselineRhr,
+            motionIntensity: 0.02
+        ) == .deep)
+
+        // Mild motion (<0.15) and sympathetic activation (> 105% of baseline) -> REM
+        #expect(SignalProcessor.classifySleepStageHeuristic(
+            heartRateBpm: 60.0,
+            baselineRhr: baselineRhr,
+            motionIntensity: 0.08
+        ) == .rem)
+
+        // Standard resting -> Light
+        #expect(SignalProcessor.classifySleepStageHeuristic(
+            heartRateBpm: 54.0,
+            baselineRhr: baselineRhr,
+            motionIntensity: 0.10
+        ) == .light)
+
+        // Multi-epoch batch classifier
+        let epochSamples: [(heartRateBpm: Double, motionIntensity: Double)] = [
+            (50.0, 0.01), // deep
+            (54.0, 0.10), // light
+            (62.0, 0.09), // rem
+            (70.0, 0.50)  // awake
+        ]
+        let batchStages = SignalProcessor.classifySleepStagesHeuristic(
+            samples: epochSamples,
+            baselineRhr: baselineRhr
+        )
+        #expect(batchStages == [.deep, .light, .rem, .awake])
+    }
+
+    @Test("14-day EMA multi-day convergence progression")
+    func testFourteenDayEmaConvergence() {
+        var baseline: Double? = nil
+
+        // Day 1 initialization
+        baseline = SignalProcessor.updateExponentialMovingAverage(currentBaseline: baseline, newDailyValue: 50.0)
+        #expect(baseline == 50.0)
+
+        // 14 days of sustained 65.0 bpm
+        let alpha = 2.0 / 15.0
+        var expected = 50.0
+        for _ in 1...14 {
+            baseline = SignalProcessor.updateExponentialMovingAverage(currentBaseline: baseline, newDailyValue: 65.0)
+            expected = (65.0 * alpha) + (expected * (1.0 - alpha))
+            #expect(abs((baseline ?? 0) - expected) < 0.0001)
+        }
+
+        // After 14 days of +15 bpm, baseline smoothly transitions to ~62.9 bpm
+        let finalBaseline = baseline ?? 0
+        #expect(finalBaseline > 62.0 && finalBaseline < 64.0)
+    }
+
+    @Test("InMemoryAuthKeyStore CRUD, validation, and loadOrCreateKey isolation")
+    func testInMemoryAuthKeyStore() throws {
+        let store: any AuthKeyStoring = InMemoryAuthKeyStore()
+        #expect(try store.loadKey() == nil)
+
+        // Reject invalid key length
+        #expect(throws: KeychainAuthKeyError.invalidKeyLength(4)) {
+            try store.saveKey(Data([0x01, 0x02, 0x03, 0x04]))
+        }
+        #expect(try store.loadKey() == nil)
+
+        // loadOrCreateKey generates a 16-byte key once, then reuses it
+        let first = try store.loadOrCreateKey()
+        #expect(first.key.count == 16)
+        #expect(first.isNewlyGenerated == true)
+
+        let second = try store.loadOrCreateKey()
+        #expect(second.key == first.key)
+        #expect(second.isNewlyGenerated == false)
+
+        // Overwrite with explicit key & delete cleanly
+        let customKey = Data((0x10...0x1F).map { UInt8($0) })
+        try store.saveKey(customKey)
+        #expect(try store.loadKey() == customKey)
+
+        try store.deleteKey()
+        #expect(try store.loadKey() == nil)
+    }
 }
 

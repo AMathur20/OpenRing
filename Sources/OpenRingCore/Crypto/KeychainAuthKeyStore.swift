@@ -1,7 +1,7 @@
 import Foundation
 import Security
 
-/// Errors raised when loading, saving, or deleting the Oura Ring AES-128 key in Keychain.
+/// Errors raised when loading, saving, or deleting the Oura Ring AES-128 key.
 public enum KeychainError: Error, Sendable, Equatable, LocalizedError {
     case invalidKeyLength(Int)
     case osStatus(OSStatus)
@@ -16,8 +16,19 @@ public enum KeychainError: Error, Sendable, Equatable, LocalizedError {
     }
 }
 
+/// Alias for `KeychainError` for semantic clarity across `AuthKeyStoring` implementations.
+public typealias KeychainAuthKeyError = KeychainError
+
+/// Abstraction for local storage of the 16-byte Oura Ring AES-128 authentication key.
+public protocol AuthKeyStoring: Sendable {
+    func loadKey() throws -> Data?
+    func saveKey(_ key: Data) throws
+    func deleteKey() throws
+    func loadOrCreateKey() throws -> (key: Data, isNewlyGenerated: Bool)
+}
+
 /// Persistent local Keychain store for the 16-byte Oura Ring AES-128 authentication key.
-public struct KeychainAuthKeyStore: Sendable {
+public struct KeychainAuthKeyStore: AuthKeyStoring, Sendable {
     public let service: String
     public let account: String
 
@@ -102,6 +113,52 @@ public struct KeychainAuthKeyStore: Sendable {
         }
         let generated = try OuraAuthCrypto.generateRandomKey()
         try saveKey(generated)
+        return (generated, true)
+    }
+}
+
+/// Thread-safe, in-memory `AuthKeyStoring` implementation for hermetic unit tests without touching host Keychain.
+public final class InMemoryAuthKeyStore: AuthKeyStoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedKey: Data?
+
+    public init(initialKey: Data? = nil) {
+        if let key = initialKey, key.count == 16 {
+            self.storedKey = key
+        } else {
+            self.storedKey = nil
+        }
+    }
+
+    public func loadKey() throws -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedKey
+    }
+
+    public func saveKey(_ key: Data) throws {
+        guard key.count == 16 else {
+            throw KeychainAuthKeyError.invalidKeyLength(key.count)
+        }
+        lock.lock()
+        storedKey = key
+        lock.unlock()
+    }
+
+    public func deleteKey() throws {
+        lock.lock()
+        storedKey = nil
+        lock.unlock()
+    }
+
+    public func loadOrCreateKey() throws -> (key: Data, isNewlyGenerated: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = storedKey {
+            return (existing, false)
+        }
+        let generated = try OuraAuthCrypto.generateRandomKey()
+        storedKey = generated
         return (generated, true)
     }
 }

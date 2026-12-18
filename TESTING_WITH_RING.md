@@ -1,6 +1,6 @@
-# OpenRing Physical Ring Testing Protocol (`v0.2-testable`)
+# OpenRing Physical Ring Testing Protocol (`v0.3`)
 
-This document provides a step-by-step engineering runbook for deploying **OpenRing `v0.2-testable`** to a physical iPhone and verifying real-world Bluetooth Low Energy (BLE) discovery, AES-128 cryptographic authentication, Keychain persistence, odd Gen 3 response tags, fast incremental history synchronization, daytime `0x80` IBI & `0x46` temperature ingestion, foreground auto-reconnect, deterministic scoring, local diagnostic inspection, and simulated offline Edge AI streaming with an actual **Oura Ring Gen 3** (Horizon or Heritage).
+This document provides a step-by-step engineering runbook for deploying **OpenRing** (`v0.2-testable` + Phase A/B `v0.3` updates) to a physical iPhone and verifying real-world Bluetooth Low Energy (BLE) discovery, AES-128 cryptographic authentication, Keychain persistence, odd Gen 3 response tags, fast incremental history synchronization, daytime `0x80` IBI & `0x46` temperature ingestion, Live Daytime Vitals, foreground auto-reconnect, deterministic scoring, local diagnostic inspection, and simulated offline Edge AI streaming with an actual **Oura Ring Gen 3** (Horizon or Heritage).
 
 > [!TIP]
 > **Full Structured Test-Case Suite (`T5`):** For the complete numbered validation matrix (macOS Swift 6 tests, `openring-mock` virtual ring checks, physical iPhone + Gen 3 triage cases, and raw firmware tag capture templates), see [**`TEST_VALIDATION_GUIDE.md`**](TEST_VALIDATION_GUIDE.md).
@@ -64,13 +64,13 @@ Oura Ring Gen 3 uses a single-bonded BLE stack: it only authenticates a central 
 
 1. **Place the Ring on the Charger**:
    - Place the ring on its USB-powered charging dock and confirm the charger LED pulses gently (white or light green), keeping the ring in continuous BLE advertising mode.
-2. **Scan & Connect in OpenRing**:
-   - Switch to **Tab 4: Settings** (`SettingsView`).
-   - Under **Ring Hardware & Connectivity**, tap **"Scan for Oura Ring"** (toggles to **"Stop Scanning"** with a 15-second scan timeout).
+2. **Scan & Connect in OpenRing (via Guided Onboarding or Settings)**:
+   - On first launch (or anytime via **Tab 4: Settings → My Oura Ring → Pairing & Setup Guide...**), you can walk through the 3-step **`PairingOnboardingSheet`** wizard, OR configure manually in **Tab 4: Settings**:
+   - Under **My Oura Ring**, tap **"Scan for Oura Ring"** (toggles to **"Stop Scanning"** with a 15-second scan timeout).
    - Watch the discovered ring list populate with your ring's name (e.g., `Oura Ring Gen3 <XXXX>`) and signal strength (`RSSI: -XX dBm`).
    - Tap **"Connect"** next to your ring.
 3. **Provision a New AES-128 Key (`Packet 0x24`)**:
-   - Under **Cryptographic Handshake (AES-128)**, tap **"Factory-Reset: Generate & Provision Key (0x24)"** (or tap **"Provision Key to Ring (0x24)"** to provision the currently active key shown under **Active 16-Byte Secret Key**).
+   - Navigate to **Settings → Advanced Options → Cryptographic Handshake (AES-128)** (or Step 3 of **Pairing & Setup Guide...**), and tap **"Factory-Reset: Generate & Provision Key (0x24)"** (or tap **"Provision Key to Ring (0x24)"** to provision the currently active key shown under **Active 16-Byte Secret Key**).
    - OpenRing writes `Packet 0x24` with the 16-byte key, persists it in the iOS Keychain (`KeychainAuthKeyStore`), receives the ring's `0x25` provisioning ACK (`status=0x00`), and **automatically re-triggers the `0x2F/0x2B` auth handshake** without requiring a manual disconnect/reconnect.
    - Confirm **Status** transitions directly to **`Connected (Authenticated)`**, and verify the key and ring UUID persist across a full force-quit and relaunch of OpenRing (automatic reconnect on launch).
 
@@ -85,33 +85,37 @@ Oura Ring Gen 3 uses a single-bonded BLE stack: it only authenticates a central 
    - Follow **Scenario A** above.
 2. **Option B2: Retaining an Existing 16-Byte Secret Key (No Reset)**:
    - If you already extracted the 16-byte hex key (or are testing against the macOS `openring-mock` peripheral with default key `0102030405060708090a0b0c0d0e0f10`):
-   - In OpenRing **Tab 4: Settings**, under **Cryptographic Handshake (AES-128)**, tap **"Import 16-Byte Hex Key..."**.
+   - In OpenRing **Tab 4: Settings → Advanced Options → Cryptographic Handshake (AES-128)** (or Step 3 of **Pairing & Setup Guide...**), tap **"Import 16-Byte Hex Key..."**.
    - Enter the 32-character hexadecimal key and tap **"Save Key to BLE Engine & Keychain"**.
    - Disable Bluetooth on any other device running the official Oura app to avoid GATT connection contention.
-   - Tap **"Scan for Oura Ring"**, locate your ring (with RSSI), and tap **"Connect"**. OpenRing executes the AES-128-ECB-PKCS#7 handshake automatically.
+   - Return to **Settings → My Oura Ring**, tap **"Scan for Oura Ring"**, locate your ring (with RSSI), and tap **"Connect"**. OpenRing executes the AES-128-ECB-PKCS#7 handshake automatically.
 
 ---
 
 ## Step 3: Verification of Handshake, Telemetry & Local Posture
 
-In **Tab 4: Settings**, verify the following controls and indicators:
+In **Tab 4: Settings** (and **Settings → Advanced Options**), verify the following controls and indicators:
 
-1. **Ring Hardware & Connectivity**:
+1. **My Oura Ring** (Main Settings):
    - **Status**: `Connected (Authenticated)`.
    - **Selected Ring**: Shows the connected peripheral name.
    - Tap **"Read Battery (0x0C) & Firmware (0x08)"** → OpenRing sends `0x0C` and `0x08` spaced by `150 ms` so back-to-back GATT writes do not collide on Gen 3 Nordic firmware. Confirm **Ring Battery** (e.g., `88%`, decoded from odd response tag **`0x0D`** with optional charging status byte) and **Firmware** (e.g., `2.10.4`, extracted from `bytes[3..<6]` of the 18-byte odd response tag **`0x09`**) populate cleanly. *(Standard GATT `0x180F`/`0x2A19` and `0x180A`/`0x2A26` remain fallbacks for non-Gen-3 peripherals.)*
-   - Confirm **"Disconnect Ring"** cleanly transitions status back to `Disconnected` when tested.
+   - Confirm **"Disconnect Ring"** cleanly transitions status back to `Disconnected` when tested, and **"Pairing & Setup Guide..."** opens the 3-step `PairingOnboardingSheet`.
    - **Clean Idle Disconnect & Foreground Auto-Reconnect**: If you background OpenRing long enough for the ring's idle BLE link to time out (`CBError.connectionTimeout` / `.peripheralDisconnected`), status returns cleanly to `Disconnected` (no red error banner). Returning to the foreground automatically invokes `BLEEngine.reconnectLastRing()` using the persisted ring UUID (`retrievePeripherals(withIdentifiers:)`) without needing a manual scan — unless you explicitly tapped **Disconnect Ring**.
-2. **Cryptographic Handshake (AES-128)**:
-   - **Active 16-Byte Secret Key**: Displays the active 32-char hex key stored in Keychain (survives force-quit + relaunch).
-3. **Data Sovereignty & Local Storage**:
-   - **Offline Posture Banner**: Displays **`Offline-First Architecture`** with detail **`Offline-First Architecture (No Network APIs in Code; Sandbox Audit Pending Phase 8)`**.
-   - **Local Database Engine**: `SQLite 3 (WAL Mode)`.
-   - **Counters & Size**: Shows live counts for **Biometric Samples Stored**, **Temperature Samples Stored**, **Sleep Episodes Stored**, **Daily Evaluations Stored**, and **Database File Size** (`KB`).
-4. **Edge AI Engine Status**:
+2. **Edge AI Engine** (Main Settings):
    - **Backend Mode**: `Simulated (Mock)`.
    - **Active Model Tag**: `simulated-mock-v0.1`.
    - **Runtime Details**: `Simulated AI (Mock Backend — On-Device llama.cpp Deferred)`.
+3. **Preferences** (Main Settings):
+   - **Temperature Units**: Segmented `°F` / `°C` toggle (defaults to **`°F`**) updating temperature readouts across Readiness, Sleep, and Trend Charts immediately.
+4. **Advanced Options** (**Settings → Advanced Options**):
+   - **Cryptographic Handshake (AES-128)**: Displays **Active 16-Byte Secret Key** stored in Keychain (survives force-quit + relaunch), Import/Generate controls, and `0x24` Provisioning buttons (enabled when connected).
+   - **Data Export**: 4 file-based temp-URL exports (`Export Biometric Samples (CSV)`, `Export Temperature Telemetry (CSV)`, `Export Sleep Episodes (JSON)`, `Export Daily Evaluations (JSON)`).
+   - **Sync Maintenance**: **Full Re-Sync from Start (0x10)**.
+   - **Diagnostics & Hardware Triage**: **View Local Diagnostic Logs & Raw Packets**.
+   - **Local Database (SQLite WAL)**: Shows `SQLite 3 (WAL Mode)` and live counts for **Biometric Samples Stored**, **Temperature Samples Stored**, **Sleep Episodes Stored**, **Daily Evaluations Stored**, **Raw Packets Stored**, **Database File Size (`KB`)**, plus **Prune Raw Packets (> 30 Days)**.
+5. **About OpenRing** (Main Settings):
+   - Displays the **`Offline-First Architecture`** posture, GPLv3 credits, GitHub link, and Roadmap summary.
 
 ---
 
@@ -132,15 +136,16 @@ In **Tab 4: Settings**, verify the following controls and indicators:
      - **Tags `0x4B` / `0x4E` / `0x5A`**: Decodes 4-stage-per-byte on-device sleep hypnograms (Deep, Light, REM, Awake).
      - **All Frames (including unrecognized tags)**: Losslessly archived into SQLite `raw_ingestion_log` before evaluation.
    - `SyncCoordinator` buffers streamed frames in **64-event micro-batches** (plus idle debounce / stream-close flush) and commits atomically via `saveSyncBatch` in SQLite WAL, runs `DailyEvaluationEngine` when sleep sessions update, updates **Last Sync**, and triggers automatic refresh across all 4 tabs.
-   - To replay the ring's entire stored history from timestamp `0` (ignoring the saved incremental cursor), tap **"Full Re-Sync from Start (0x10)"**.
+   - To replay the ring's entire stored history from timestamp `0` (ignoring the saved incremental cursor), go to **Settings → Advanced Options → Sync Maintenance** and tap **"Full Re-Sync from Start (0x10)"** (note: `v3_storage_hardening` deduplicates identical raw packets automatically so re-syncing does not bloat `raw_ingestion_log`).
 
 ---
 
 ## Step 5: End-to-End Verification Across All 4 Tabs
 
 ### Tab 1: Readiness (`ReadinessDashboardView`)
-* **Top BLE Status Bar**: Shows live connection state and battery percentage.
-* **Evaluation Date**: Displays `Evaluation Date: YYYY-MM-DD` matching today's wake-up date (never `1970` or `1975`).
+* **Top BLE Status Bar**: Shows live connection state, battery percentage, and a **1-tap Sync** button (with live `syncProgressText` while syncing).
+* **Live Daytime Vitals Card**: Even before an overnight sleep session exists, daytime wear immediately displays **Latest HR**, **Avg HR** (with min–max range), **Skin Temp** (respecting `°F` / `°C` preference), and a daytime HR Swift Chart *(daytime HRV is intentionally excluded; HRV is evaluated nocturnally)*.
+* **Historical Date Stepper & Trends (`TrendChartsView`)**: Displays `Evaluation Date: YYYY-MM-DD` matching today's wake-up date (never `1970` or `1975`), date navigation arrows when multiple days are synced, and interactive **`7d` / `14d` / `30d`** trend charts once $\ge 2$ daily evaluations exist.
 * **Circular Readiness Gauge ($0–100$)**: Adapts color and tier title from `Theme.swift`:
   - **`Optimal Recovery`** ($\ge 85$): Emerald Green.
   - **`Good Recovery`** ($70–84$): Sky Blue.
@@ -149,13 +154,13 @@ In **Tab 4: Settings**, verify the following controls and indicators:
 * **2×2 Biometric Comparison Grid**:
   - **`Resting HR`**: Nightly lowest RHR (fallback to average HR) vs `14d Base` with delta badge (non-zero once synced).
   - **`HRV (rMSSD)`**: Nightly parasympathetic rMSSD vs `14d Base`.
-  - **`Temperature`**: Deviation in `±X.XX °C` against the persisted rolling 14-day `temperatureBaseline` (flags elevation $> +0.50^\circ\text{C}$).
-  - **`Sleep Efficiency`**: Percentage against `Target: >= 85%`.
+  - **`Temperature`**: Deviation formatted in your selected unit (`°F` default or `°C`) against the persisted rolling 14-day `temperatureBaseline` with a status label (`Normal` / `Elevated`, flagging $> +0.50^\circ\text{C}$ / $+0.90^\circ\text{F}$).
+  - **`Sleep Efficiency`**: Percentage against `Target: >= 85%` with status label (`Target ≥ 85%` / `Below Target`).
 
 ### Tab 2: Sleep (`SleepArchitectureView`)
 * **Circular Sleep Score Gauge ($0–100$, `DEC-016`)**: Tier titles `Optimal Sleep` ($\ge 85$), `Good Rest` ($70–84$), `Fair Rest` ($55–69$), and `Fragmented Sleep` ($< 55$).
 * **Interactive 60 FPS Hypnogram (`HypnogramChartView`)**:
-  - Touch and drag across the chart to scrub individual 5-minute epochs across Awake, REM, Light, and Deep stages.
+  - Touch and drag across the floating 5-minute `RectangleMark` stage bands to scrub individual epochs across Awake, REM, Light, and Deep stages.
   - Confirm the source badge underneath the chart reads **`Hardware Hypnogram (Ring Firmware 0x4B/0x4E/0x5A)`** when hardware stages were synced, or **`Heuristic Sleep Staging (Biometric Fallback)`** (`DEC-011`) when hardware stage epochs are absent.
 * **Stage Breakdown**: Confirms durations for **`Deep Sleep`** (`Target: >= 1h 30m`), **`REM Sleep`** (`Target: >= 1h 30m`), **`Light Sleep`**, and **`Awake / Latency`**.
 
@@ -164,14 +169,14 @@ In **Tab 4: Settings**, verify the following controls and indicators:
   - Confirm the amber banner explicitly states: **`Simulated AI (Mock Backend — On-Device llama.cpp Deferred)`**, and the engine header shows **`Simulated Recovery Engine`** / **`Mock Backend`** / **`Model Tag: simulated-mock-v0.1`**.
 * **Offline Simulated Token Streaming**:
   - Tap **`Synthesize Morning Recovery`** (button updates to **`Synthesizing Offline...`** while streaming, and **`Regenerate Coaching`** after completion).
-  - Verify live typewriter streaming completes in 3 structured paragraphs under 140 words with the FDA SaMD non-diagnostic disclaimer footer, persists to SQLite for the current evaluation date, and works in **Airplane Mode** (Wi-Fi and Cellular OFF, Bluetooth ON).
+  - Verify live typewriter streaming renders inline Markdown (`**bold**`, `*italic*`) with an inline cursor, completes in 3 structured paragraphs under 140 words with the FDA SaMD non-diagnostic disclaimer footer, persists to SQLite for the current evaluation date, and works in **Airplane Mode** (Wi-Fi and Cellular OFF, Bluetooth ON).
   - *(Note: Real on-device `llama.cpp` + Metal GPU inference is deferred to Phase 6B.)*
 
-### Tab 4: Settings (`SettingsView`)
-* **Data Portability & Raw Export**:
-  - Tap **`Export Biometric Samples (CSV)`** → opens preview sheet + iOS `ShareLink` (`Share / Save CSV`).
-  - Tap **`Export Daily Evaluations (JSON)`** → opens preview sheet + iOS `ShareLink` (`Share / Save JSON`).
-* **Diagnostics & Hardware Triage**:
+### Tab 4: Settings (`SettingsView` & `AdvancedSettingsView`)
+* **Preferences**: Switch **Temperature Units** between **`°F`** (default) and **`°C`** and verify Readiness/Sleep/Trends update immediately.
+* **Advanced Options → Data Export**:
+  - Tap **`Export Biometric Samples (CSV)`**, **`Export Temperature Telemetry (CSV)`**, **`Export Sleep Episodes (JSON)`**, or **`Export Daily Evaluations (JSON)`** → opens capped preview sheet + iOS `ShareLink` sharing a real `.csv`/`.json` temp file.
+* **Advanced Options → Diagnostics & Hardware Triage**:
   - Tap **`View Local Diagnostic Logs & Raw Packets`** (see Step 7 below).
 
 ---
@@ -193,7 +198,7 @@ In **Tab 4: Settings**, verify the following controls and indicators:
 
 OpenRing includes an offline ring-buffered diagnostic logger (`DiagnosticLogger`) and a live SQLite raw packet inspector for hardware triage:
 
-1. In **Tab 4: Settings**, under **Diagnostics & Hardware Triage**, tap **`View Local Diagnostic Logs & Raw Packets`**.
+1. In **Tab 4: Settings → Advanced Options**, under **Diagnostics & Hardware Triage**, tap **`View Local Diagnostic Logs & Raw Packets`**.
 2. Use the segmented control at the top of the **Local Diagnostics** sheet to switch between:
    - **`Subsystem Logs`**: Filter by `All` or any of the 5 subsystems — **`BLEEngine`**, **`SyncCoordinator`**, **`DatabaseService`**, **`LLMInferenceService`**, and **`OpenRingApp`** — with **Copy Logs**, **Share**, **Refresh**, and **Clear** actions.
    - **`Raw Event Tag Inspector`**: Inspects `raw_ingestion_log` directly:

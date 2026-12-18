@@ -6,15 +6,25 @@ import OpenRingAI
 /// Tab 3: On-Device Edge AI Recovery Coach View (DEC-004, DEC-005, DEC-012, DEC-018).
 public struct RecoveryCoachView: View {
     @ObservedObject public var viewModel: CoachViewModel
+    private let onNavigateToSettings: (() -> Void)?
 
-    public init(viewModel: CoachViewModel) {
+    public init(
+        viewModel: CoachViewModel,
+        onNavigateToSettings: (() -> Void)? = nil
+    ) {
         self.viewModel = viewModel
+        self.onNavigateToSettings = onNavigateToSettings
     }
 
     public var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 20) {
+                    // Historical Date Stepper when multiple evaluations exist
+                    if viewModel.availableDates.count > 1 {
+                        dateNavigationHeader
+                    }
+
                     // Honest Simulated Backend Banner when running MockInferenceBackend
                     if viewModel.isSimulated {
                         simulatedBackendBanner
@@ -67,24 +77,43 @@ public struct RecoveryCoachView: View {
                         .padding(.vertical, 14)
                         .foregroundColor(.white)
                         .background(
-                            viewModel.isGenerating ? Theme.nominal.opacity(0.6) : Theme.nominal
+                            viewModel.isGenerating || !viewModel.hasEvaluation ? Theme.nominal.opacity(0.55) : Theme.nominal
                         )
                         .cornerRadius(14)
                     }
                     .disabled(viewModel.isGenerating || !viewModel.hasEvaluation)
 
                     if !viewModel.hasEvaluation {
-                        Text("Sync nightly telemetry to enable AI recovery synthesis.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
+                        VStack(spacing: 10) {
+                            Text("Sync nightly telemetry to enable AI recovery synthesis.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+
+                            if let onNavigateToSettings {
+                                Button {
+                                    onNavigateToSettings()
+                                } label: {
+                                    Label("Open Ring Settings", systemImage: "gearshape.fill")
+                                        .font(.caption)
+                                        .fontWeight(.semibold)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 8)
+                                        .background(Theme.secondaryBackground)
+                                        .foregroundColor(Theme.nominal)
+                                        .cornerRadius(8)
+                                }
+                            }
+                        }
                     }
                 }
-                .padding(16)
+                .padding(.horizontal, 16)
+                .padding(.top, 16)
+                .padding(.bottom, 32)
             }
             .background(Theme.background.ignoresSafeArea())
             .navigationTitle("Recovery")
             .refreshable {
-                await viewModel.refresh()
+                await viewModel.refresh(for: viewModel.availableDates.isEmpty ? nil : viewModel.selectedDateString)
             }
             .task {
                 await viewModel.refresh()
@@ -93,6 +122,48 @@ public struct RecoveryCoachView: View {
     }
 
     // MARK: - Subviews
+
+    private var dateNavigationHeader: some View {
+        HStack {
+            Button {
+                Task { await viewModel.selectPreviousDay() }
+            } label: {
+                Image(systemName: "chevron.left.circle.fill")
+                    .font(.title3)
+                    .foregroundColor(viewModel.canSelectPreviousDay ? Theme.nominal : .secondary.opacity(0.35))
+            }
+            .disabled(!viewModel.canSelectPreviousDay)
+            .accessibilityLabel("Previous evaluation day")
+
+            Spacer()
+
+            HStack(spacing: 6) {
+                Image(systemName: "calendar")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                Text(viewModel.selectedDateString)
+                    .font(.subheadline)
+                    .fontWeight(.semibold)
+                    .foregroundColor(.primary)
+            }
+
+            Spacer()
+
+            Button {
+                Task { await viewModel.selectNextDay() }
+            } label: {
+                Image(systemName: "chevron.right.circle.fill")
+                    .font(.title3)
+                    .foregroundColor(viewModel.canSelectNextDay ? Theme.nominal : .secondary.opacity(0.35))
+            }
+            .disabled(!viewModel.canSelectNextDay)
+            .accessibilityLabel("Next evaluation day")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Theme.secondaryBackground)
+        .cornerRadius(10)
+    }
 
     private var simulatedBackendBanner: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -108,7 +179,7 @@ public struct RecoveryCoachView: View {
                     .foregroundColor(Theme.strain)
                     .fixedSize(horizontal: false, vertical: true)
 
-                Text("Responses are generated offline by the deterministic mock backend during v0.1-testable hardware triage. Real on-device llama.cpp + Metal GPU inference is deferred to Phase 6B.")
+                Text("Responses are generated offline by the deterministic mock backend during hardware triage. Real on-device llama.cpp + Metal GPU inference is deferred to Phase 6B.")
                     .font(.caption2)
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

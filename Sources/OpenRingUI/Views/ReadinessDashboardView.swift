@@ -1,28 +1,53 @@
 import SwiftUI
+import Charts
 import OpenRingCore
 import OpenRingStorage
 
 /// Tab 1: Daily Readiness Dashboard View (DEC-018).
 public struct ReadinessDashboardView: View {
     @ObservedObject public var viewModel: DashboardViewModel
+    @AppStorage(TemperatureUnit.defaultsKey) private var temperatureUnitRaw: String = TemperatureUnit.fahrenheit.rawValue
     private let observeBLE: Bool
+    private let onNavigateToSettings: (() -> Void)?
 
-    public init(viewModel: DashboardViewModel, observeBLE: Bool = true) {
+    private var temperatureUnit: TemperatureUnit {
+        TemperatureUnit(rawValue: temperatureUnitRaw) ?? .fahrenheit
+    }
+
+    public init(
+        viewModel: DashboardViewModel,
+        observeBLE: Bool = true,
+        onNavigateToSettings: (() -> Void)? = nil
+    ) {
         self.viewModel = viewModel
         self.observeBLE = observeBLE
+        self.onNavigateToSettings = onNavigateToSettings
     }
 
     public var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 20) {
-                    // Top BLE Ring Status Banner
+                    // Top BLE Ring Status, Quick Sync & Battery Banner
                     bleStatusBar
 
+                    // Non-fatal database error banner
+                    if let errorText = viewModel.lastErrorMessage {
+                        errorBanner(errorText)
+                    }
+
+                    // Historical Date Stepper when multiple days exist
+                    if viewModel.availableDates.count > 1 {
+                        dateNavigationHeader
+                    }
+
                     if !viewModel.hasEvaluation {
+                        if viewModel.hasDaytimeTelemetry, let summary = viewModel.daytimeSummary {
+                            daytimeVitalsCard(summary)
+                        }
                         emptyStateCard
                     } else {
-                        if let evalDate = viewModel.evaluationDate {
+                        if let evalDate = viewModel.evaluationDate, viewModel.availableDates.count <= 1 {
                             HStack(spacing: 6) {
                                 Image(systemName: "calendar")
                                     .font(.caption2)
@@ -66,9 +91,9 @@ public struct ReadinessDashboardView: View {
                             MetricDeltaCard(
                                 title: "Temperature",
                                 iconName: "thermometer.medium",
-                                valueString: String(format: "%+.2f °C", viewModel.tempDeviation),
-                                baselineString: "Baseline: 0.00 °C",
-                                deltaString: viewModel.tempDeltaString,
+                                valueString: viewModel.formattedTemperatureDelta(unit: temperatureUnit),
+                                baselineString: temperatureUnit.baselineZeroLabel,
+                                deltaString: viewModel.tempStatusLabel,
                                 status: viewModel.tempStatus
                             )
 
@@ -76,22 +101,41 @@ public struct ReadinessDashboardView: View {
                                 title: "Sleep Efficiency",
                                 iconName: "bed.double.fill",
                                 valueString: "\(viewModel.sleepEfficiencyPct)%",
-                                baselineString: "Target: >= 85%",
-                                deltaString: "\(viewModel.sleepEfficiencyPct)%",
+                                baselineString: "Target: ≥ 85%",
+                                deltaString: viewModel.sleepEfficiencyDeltaLabel,
                                 status: viewModel.sleepEfficiencyStatus
                             )
                         }
 
-                        // Autonomic Load Summary Card
+                        // Driver-Aware Autonomic Load Summary Card
                         autonomicSummaryCard
+
+                        // Live Daytime Vitals (0x80 IBI & 0x46 Temp)
+                        if viewModel.hasDaytimeTelemetry, let summary = viewModel.daytimeSummary {
+                            daytimeVitalsCard(summary)
+                        }
+
+                        // Multi-Day Rolling Trend Charts (7d / 14d / 30d)
+                        if viewModel.trendEvaluations.count >= 2 {
+                            TrendChartsView(
+                                evaluations: viewModel.trendEvaluations,
+                                selectedRange: $viewModel.selectedTrendRange,
+                                temperatureUnit: temperatureUnit,
+                                onRangeChanged: { newRange in
+                                    Task { await viewModel.setTrendRange(newRange) }
+                                }
+                            )
+                        }
                     }
                 }
-                .padding(16)
+                .padding(.horizontal, 16)
+                .padding(.top, 16)
+                .padding(.bottom, 32)
             }
             .background(Theme.background.ignoresSafeArea())
             .navigationTitle("Readiness")
             .refreshable {
-                await viewModel.refresh()
+                await viewModel.refresh(for: viewModel.selectedDateString)
             }
             .task {
                 if observeBLE {
@@ -105,36 +149,245 @@ public struct ReadinessDashboardView: View {
     // MARK: - Subviews
 
     private var bleStatusBar: some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(bleStatusColor)
-                .frame(width: 8, height: 8)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(bleStatusColor)
+                    .frame(width: 8, height: 8)
 
-            Text(bleStatusTitle)
-                .font(.caption)
-                .fontWeight(.medium)
-                .foregroundColor(.primary)
+                Text(bleStatusTitle)
+                    .font(.caption)
+                    .fontWeight(.medium)
+                    .foregroundColor(.primary)
 
-            Spacer()
+                Spacer()
 
-            if let battery = viewModel.batteryPercent {
-                HStack(spacing: 4) {
-                    Image(systemName: batteryIcon(for: battery))
-                        .font(.caption)
-                        .foregroundColor(battery > 20 ? .secondary : Theme.critical)
-                    Text("\(battery)%")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                if viewModel.isConnected {
+                    Button {
+                        Task { await viewModel.triggerSync() }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if viewModel.isSyncing {
+                                ProgressView()
+                                    .scaleEffect(0.65)
+                                Text("Syncing")
+                            } else {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                Text("Sync")
+                            }
+                        }
+                        .font(.caption2)
+                        .fontWeight(.semibold)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Theme.nominal.opacity(0.14))
+                        .foregroundColor(Theme.nominal)
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(viewModel.isSyncing)
+                    .accessibilityLabel("Sync ring history")
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(Theme.secondaryBackground)
-                .cornerRadius(6)
+
+                if let battery = viewModel.batteryPercent {
+                    HStack(spacing: 4) {
+                        Image(systemName: batteryIcon(for: battery))
+                            .font(.caption)
+                            .foregroundColor(battery > 20 ? .secondary : Theme.critical)
+                        Text("\(battery)%")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Theme.tertiaryBackground)
+                    .cornerRadius(6)
+                }
+            }
+
+            if let progressText = viewModel.syncProgressText {
+                Text(progressText)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(Theme.secondaryBackground)
+        .cornerRadius(10)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Ring connection status")
+        .accessibilityValue(bleAccessibilityValue)
+    }
+
+    private var dateNavigationHeader: some View {
+        HStack {
+            Button {
+                Task { await viewModel.selectPreviousDay() }
+            } label: {
+                Image(systemName: "chevron.left.circle.fill")
+                    .font(.title3)
+                    .foregroundColor(viewModel.canSelectPreviousDay ? Theme.nominal : .secondary.opacity(0.35))
+            }
+            .disabled(!viewModel.canSelectPreviousDay)
+            .accessibilityLabel("Previous day")
+
+            Spacer()
+
+            HStack(spacing: 6) {
+                Image(systemName: "calendar")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                Text(viewModel.selectedDateString)
+                    .font(.subheadline)
+                    .fontWeight(.semibold)
+                    .foregroundColor(.primary)
+            }
+
+            Spacer()
+
+            Button {
+                Task { await viewModel.selectNextDay() }
+            } label: {
+                Image(systemName: "chevron.right.circle.fill")
+                    .font(.title3)
+                    .foregroundColor(viewModel.canSelectNextDay ? Theme.nominal : .secondary.opacity(0.35))
+            }
+            .disabled(!viewModel.canSelectNextDay)
+            .accessibilityLabel("Next day")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Theme.secondaryBackground)
+        .cornerRadius(10)
+    }
+
+    private func daytimeVitalsCard(_ summary: DaytimeBiometricsSummary) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Image(systemName: "sun.max.fill")
+                    .foregroundColor(Theme.strain)
+                Text("Live Daytime Vitals")
+                    .font(.headline)
+                    .foregroundColor(.primary)
+                Spacer()
+                Text(summary.dateString)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+
+            HStack(spacing: 12) {
+                if let latestHR = summary.latestHeartRateBpm {
+                    daytimeMetricTile(
+                        title: "Latest HR",
+                        value: "\(Int(round(latestHR))) bpm",
+                        subtitle: "\(summary.sampleCount) samples"
+                    )
+                }
+
+                if let avgHR = summary.averageHeartRateBpm {
+                    daytimeMetricTile(
+                        title: "Avg HR",
+                        value: "\(Int(round(avgHR))) bpm",
+                        subtitle: hrRangeSubtitle(summary)
+                    )
+                }
+
+                if let temp = summary.latestTemperatureCelsius {
+                    daytimeMetricTile(
+                        title: "Skin Temp",
+                        value: temperatureUnit.formatAbsolute(temp),
+                        subtitle: "\(summary.temperatureSampleCount) readings"
+                    )
+                }
+            }
+
+            let sortedSamples = summary.samples.sorted { $0.timestamp < $1.timestamp }
+            if sortedSamples.count >= 2 {
+                Chart(sortedSamples) { sample in
+                    let sampleDate = Date(timeIntervalSince1970: Double(sample.timestamp) / 1000.0)
+                    LineMark(
+                        x: .value("Time", sampleDate),
+                        y: .value("HR", sample.heartRateBpm)
+                    )
+                    .foregroundStyle(Theme.critical)
+                    .interpolationMethod(.monotone)
+
+                    AreaMark(
+                        x: .value("Time", sampleDate),
+                        y: .value("HR", sample.heartRateBpm)
+                    )
+                    .foregroundStyle(Theme.critical.opacity(0.12))
+                    .interpolationMethod(.monotone)
+                }
+                .chartYScale(domain: .automatic(includesZero: false))
+                .chartXAxis {
+                    AxisMarks(values: .automatic(desiredCount: 4)) { value in
+                        AxisValueLabel {
+                            if let date = value.as(Date.self) {
+                                Text(date, format: .dateTime.hour().minute())
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                }
+                .frame(height: 95)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Daytime heart rate timeline")
+                .accessibilityValue("\(summary.sampleCount) heart rate samples")
+            }
+        }
+        .padding(16)
+        .background(Theme.secondaryBackground)
+        .cornerRadius(16)
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(Theme.cardBorder, lineWidth: 1)
+        )
+    }
+
+    private func daytimeMetricTile(title: String, value: String, subtitle: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.caption2)
+                .foregroundColor(.secondary)
+            Text(value)
+                .font(.subheadline)
+                .fontWeight(.bold)
+                .foregroundColor(.primary)
+            Text(subtitle)
+                .font(.caption2)
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(Theme.tertiaryBackground)
+        .cornerRadius(10)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(title)
+        .accessibilityValue("\(value), \(subtitle)")
+    }
+
+    private func hrRangeSubtitle(_ summary: DaytimeBiometricsSummary) -> String {
+        if let minHR = summary.minHeartRateBpm, let maxHR = summary.maxHeartRateBpm {
+            return "\(Int(round(minHR)))–\(Int(round(maxHR))) bpm"
+        }
+        return "\(summary.sampleCount) samples"
+    }
+
+    private func errorBanner(_ message: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundColor(Theme.critical)
+            Text(message)
+                .font(.footnote)
+                .foregroundColor(Theme.critical)
+            Spacer()
+        }
+        .padding(12)
+        .background(Theme.critical.opacity(0.12))
         .cornerRadius(10)
     }
 
@@ -144,17 +397,57 @@ public struct ReadinessDashboardView: View {
                 .font(.system(size: 44))
                 .foregroundColor(.secondary)
 
-            Text("No Telemetry Synced Yet")
+            Text(viewModel.hasDaytimeTelemetry ? "Overnight Sleep Pending" : "No Telemetry Synced Yet")
                 .font(.headline)
                 .foregroundColor(.primary)
 
-            Text("Connect your Oura Ring in the Settings tab to sync nocturnal biometrics and compute today's readiness score.")
+            Text(emptyStateDescription)
                 .font(.subheadline)
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 16)
+
+            if viewModel.isConnected {
+                Button {
+                    Task { await viewModel.triggerSync() }
+                } label: {
+                    HStack(spacing: 8) {
+                        if viewModel.isSyncing {
+                            ProgressView()
+                                .tint(.white)
+                            Text("Syncing...")
+                        } else {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                            Text("Sync Latest Data")
+                        }
+                    }
+                    .font(.subheadline)
+                    .fontWeight(.semibold)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(viewModel.isSyncing ? Theme.nominal.opacity(0.6) : Theme.nominal)
+                    .foregroundColor(.white)
+                    .cornerRadius(10)
+                }
+                .disabled(viewModel.isSyncing)
+                .padding(.top, 4)
+            } else if let onNavigateToSettings {
+                Button {
+                    onNavigateToSettings()
+                } label: {
+                    Label("Connect Ring in Settings", systemImage: "gearshape.fill")
+                        .font(.subheadline)
+                        .fontWeight(.semibold)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(Theme.nominal)
+                        .foregroundColor(.white)
+                        .cornerRadius(10)
+                }
+                .padding(.top, 4)
+            }
         }
-        .frame(maxWidth: .infinity, minHeight: 280)
+        .frame(maxWidth: .infinity, minHeight: 240)
         .padding(20)
         .background(Theme.secondaryBackground)
         .cornerRadius(16)
@@ -162,6 +455,16 @@ public struct ReadinessDashboardView: View {
             RoundedRectangle(cornerRadius: 16)
                 .stroke(Theme.cardBorder, lineWidth: 1)
         )
+    }
+
+    private var emptyStateDescription: String {
+        if viewModel.hasDaytimeTelemetry {
+            return "Daytime vitals are syncing above. Wear your Oura Ring overnight (≥ 3 hours) to compute your Readiness score and 14-day baselines."
+        }
+        if viewModel.isConnected {
+            return "Your Oura Ring is connected. Sync your ring history to load biometrics and compute your Readiness score."
+        }
+        return "Connect your Oura Ring in Settings to sync biometrics and compute your Readiness score."
     }
 
     private var autonomicSummaryCard: some View {
@@ -175,7 +478,7 @@ public struct ReadinessDashboardView: View {
                     .foregroundColor(.primary)
             }
 
-            Text(autonomicDescription)
+            Text(viewModel.autonomicSummaryText(unit: temperatureUnit))
                 .font(.footnote)
                 .foregroundColor(.secondary)
                 .lineSpacing(3)
@@ -216,25 +519,23 @@ public struct ReadinessDashboardView: View {
         }
     }
 
+    private var bleAccessibilityValue: String {
+        var parts = [bleStatusTitle]
+        if let battery = viewModel.batteryPercent {
+            parts.append("Battery \(battery) percent")
+        }
+        if let progress = viewModel.syncProgressText {
+            parts.append(progress)
+        }
+        return parts.joined(separator: ", ")
+    }
+
     private func batteryIcon(for level: Int) -> String {
         switch level {
         case 75...100: return "battery.100"
         case 50..<75: return "battery.75"
         case 25..<50: return "battery.50"
         default: return "battery.25"
-        }
-    }
-
-    private var autonomicDescription: String {
-        switch viewModel.readinessScore {
-        case 85...100:
-            return "Parasympathetic tone is dominant with stable resting heart rate and strong HRV rMSSD relative to your 14-day baseline. Your body is primed for full training capacity."
-        case 70...84:
-            return "Physiological recovery is nominal. Mild baseline deviations are well within expected autonomic equilibrium for standard daily activity."
-        case 55...69:
-            return "Moderate sympathetic dominance detected. Elevated resting heart rate or HRV suppression suggests accumulated systemic fatigue or thermal strain."
-        default:
-            return "Marked autonomic strain observed. Prioritize passive recovery, hydration, and sleep hygiene to facilitate cardiovascular and cellular restoration."
         }
     }
 }

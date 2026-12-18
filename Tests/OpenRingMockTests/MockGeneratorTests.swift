@@ -72,13 +72,23 @@ struct MockGeneratorTests {
         #expect(decodedMulti.payload == .sleepPhases(stages: eightStages))
     }
     
-    @Test("Full night stream has realistic 7-hour stages and today's morning wake window anchor")
-    func testFullNightStreamStagesAndTodayAnchor() async {
+    @Test("Full night stream has realistic 7-hour stages and deterministic 07:00 wake window anchor")
+    func testFullNightStreamStagesAndTodayAnchor() async throws {
         let generator = MockDataGenerator()
         let expectedStages = generator.generateRealisticNightSleepStages()
         #expect(expectedStages.count == 84)
         
-        let stream = generator.generateFullNightStream()
+        // Pin a deterministic reference date & UTC calendar so the test never flakes near midnight or across timezones
+        var utcCalendar = Calendar(identifier: .gregorian)
+        utcCalendar.timeZone = try #require(TimeZone(secondsFromGMT: 0))
+        let fixedReferenceDate = try #require(
+            utcCalendar.date(from: DateComponents(year: 2026, month: 10, day: 15, hour: 12, minute: 0, second: 0))
+        )
+        
+        let stream = generator.generateFullNightStream(
+            referenceDate: fixedReferenceDate,
+            calendar: utcCalendar
+        )
         #expect(!stream.isEmpty)
         
         let engine = PacketReassemblyEngine()
@@ -96,7 +106,7 @@ struct MockGeneratorTests {
         #expect(sleepEvents.count == 21)
         #expect(events.count == 190)
         
-        // Verify 0x42 anchor resolves to today's morning wake window (not 1975)
+        // Verify 0x42 anchor resolves to the pinned 00:00–07:00 UTC morning wake window (not 1975)
         let timeSync = timeSyncEvents[0]
         guard case .timeSync(let anchorUnix) = timeSync.payload else {
             Issue.record("Missing .timeSync payload on 0x42 packet")
@@ -107,10 +117,9 @@ struct MockGeneratorTests {
         
         let sessionEndUnix = Double(anchorUnix) + (7.0 * 3600.0)
         let wakeDate = Date(timeIntervalSince1970: sessionEndUnix)
-        let calendar = Calendar.current
-        #expect(calendar.isDateInToday(wakeDate))
-        let wakeHour = calendar.component(.hour, from: wakeDate)
-        #expect(wakeHour >= 4 && wakeHour <= 14)
+        #expect(utcCalendar.isDate(wakeDate, inSameDayAs: fixedReferenceDate))
+        let wakeHour = utcCalendar.component(.hour, from: wakeDate)
+        #expect(wakeHour == 7)
         
         // Verify all 21 sleep packets unpack cleanly to the exact 84-epoch hypnogram with all 4 stages represented
         var decodedStages: [SleepStage] = []

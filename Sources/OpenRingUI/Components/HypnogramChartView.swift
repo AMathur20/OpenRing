@@ -105,14 +105,18 @@ public struct HypnogramChartView: View {
                 .background(Theme.secondaryBackground)
                 .cornerRadius(12)
             } else {
-                // Interactive Chart
+                // Interactive Chart: floating 5-minute stage bands (300s width)
                 Chart {
                     ForEach(epochs) { epoch in
-                        BarMark(
-                            x: .value("Time", epoch.timestamp, unit: .minute),
-                            y: .value("Stage", epoch.stageIndex + 1)
+                        let stageCenter = Double(epoch.stageIndex + 1)
+                        RectangleMark(
+                            xStart: .value("Start", epoch.timestamp),
+                            xEnd: .value("End", epoch.timestamp.addingTimeInterval(300)),
+                            yStart: .value("StageLow", stageCenter - 0.34),
+                            yEnd: .value("StageHigh", stageCenter + 0.34)
                         )
                         .foregroundStyle(epoch.color)
+                        .cornerRadius(2)
                     }
                     
                     if let selected = selectedEpoch {
@@ -121,7 +125,7 @@ public struct HypnogramChartView: View {
                             .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [4, 4]))
                     }
                 }
-                .chartYScale(domain: 0...4)
+                .chartYScale(domain: 0.3...4.7)
                 .chartYAxis {
                     AxisMarks(values: [1, 2, 3, 4]) { value in
                         AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 2]))
@@ -171,6 +175,9 @@ public struct HypnogramChartView: View {
                             )
                     }
                 }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Sleep architecture hypnogram")
+                .accessibilityValue(accessibilitySummary)
                 
                 // Hypnogram Legend
                 HStack(spacing: 12) {
@@ -212,6 +219,15 @@ public struct HypnogramChartView: View {
         }
     }
     
+    private var accessibilitySummary: String {
+        guard !epochs.isEmpty else { return "No sleep stages recorded" }
+        let deepCount = epochs.filter { $0.stage == .deep }.count
+        let remCount = epochs.filter { $0.stage == .rem }.count
+        let lightCount = epochs.filter { $0.stage == .light }.count
+        let awakeCount = epochs.filter { $0.stage == .awake || $0.stage == .unknown }.count
+        return "\(epochs.count) five-minute epochs: \(deepCount * 5) minutes deep, \(remCount * 5) minutes REM, \(lightCount * 5) minutes light, \(awakeCount * 5) minutes awake."
+    }
+
     private func findNearestEpoch(to date: Date) -> HypnogramEpoch? {
         guard !epochs.isEmpty else { return nil }
         return epochs.min(by: {

@@ -9,9 +9,11 @@ public final class MockDataGenerator: Sendable {
     public static let defaultBaseDeciseconds: UInt32 = 1_000_000
     
     /// Computes the default Unix start timestamp (seconds) for a 7-hour sleep session
-    /// ending at today's 07:00 local morning wake window (00:00–07:00 local time).
-    public static func defaultNightStartUnixSeconds(referenceDate: Date = Date()) -> UInt32 {
-        let calendar = Calendar.current
+    /// ending at today's 07:00 morning wake window (00:00–07:00 in `calendar`).
+    public static func defaultNightStartUnixSeconds(
+        referenceDate: Date = Date(),
+        calendar: Calendar = .current
+    ) -> UInt32 {
         let wakeDate = calendar.date(bySettingHour: 7, minute: 0, second: 0, of: referenceDate) ?? referenceDate
         let startDate = wakeDate.addingTimeInterval(-7 * 3600)
         return UInt32(max(0, Int64(startDate.timeIntervalSince1970)))
@@ -147,10 +149,15 @@ public final class MockDataGenerator: Sendable {
     /// - 21 `0x4B` sleep-phase packets, each packing 4 real 5-minute stages per byte (84 epochs total).
     public func generateFullNightStream(
         baseTimestamp: UInt32 = MockDataGenerator.defaultBaseDeciseconds,
-        anchorUnixSeconds: UInt32? = nil
+        anchorUnixSeconds: UInt32? = nil,
+        referenceDate: Date = Date(),
+        calendar: Calendar = .current
     ) -> Data {
         var streamData = Data()
-        let startUnixSeconds = anchorUnixSeconds ?? Self.defaultNightStartUnixSeconds()
+        let startUnixSeconds = anchorUnixSeconds ?? Self.defaultNightStartUnixSeconds(
+            referenceDate: referenceDate,
+            calendar: calendar
+        )
         
         // 1. Time sync anchor event (8-byte payload: ring deciseconds + Unix seconds)
         let timeSyncPacket = generateTimeSyncPacket(

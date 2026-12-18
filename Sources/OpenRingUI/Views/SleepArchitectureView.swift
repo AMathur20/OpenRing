@@ -5,15 +5,43 @@ import OpenRingStorage
 /// Tab 2: Sleep Architecture and 60 FPS Hypnogram View (DEC-018).
 public struct SleepArchitectureView: View {
     @ObservedObject public var viewModel: SleepViewModel
+    @AppStorage(TemperatureUnit.defaultsKey) private var temperatureUnitRaw: String = TemperatureUnit.fahrenheit.rawValue
+    private let onNavigateToSettings: (() -> Void)?
 
-    public init(viewModel: SleepViewModel) {
+    private var temperatureUnit: TemperatureUnit {
+        TemperatureUnit(rawValue: temperatureUnitRaw) ?? .fahrenheit
+    }
+
+    public init(
+        viewModel: SleepViewModel,
+        onNavigateToSettings: (() -> Void)? = nil
+    ) {
         self.viewModel = viewModel
+        self.onNavigateToSettings = onNavigateToSettings
     }
 
     public var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 20) {
+                    if let errorText = viewModel.lastErrorMessage {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundColor(Theme.critical)
+                            Text(errorText)
+                                .font(.footnote)
+                                .foregroundColor(Theme.critical)
+                            Spacer()
+                        }
+                        .padding(12)
+                        .background(Theme.critical.opacity(0.12))
+                        .cornerRadius(10)
+                    }
+
+                    if viewModel.availableDates.count > 1 {
+                        dateNavigationHeader
+                    }
+
                     if !viewModel.hasSleepSession {
                         emptyStateCard
                     } else {
@@ -57,12 +85,14 @@ public struct SleepArchitectureView: View {
                         nocturnalVitalsCard
                     }
                 }
-                .padding(16)
+                .padding(.horizontal, 16)
+                .padding(.top, 16)
+                .padding(.bottom, 32)
             }
             .background(Theme.background.ignoresSafeArea())
             .navigationTitle("Sleep")
             .refreshable {
-                await viewModel.refresh()
+                await viewModel.loadSleep(forDate: viewModel.availableDates.isEmpty ? nil : viewModel.selectedDateString)
             }
             .task {
                 await viewModel.refresh()
@@ -71,6 +101,48 @@ public struct SleepArchitectureView: View {
     }
 
     // MARK: - Subviews
+
+    private var dateNavigationHeader: some View {
+        HStack {
+            Button {
+                Task { await viewModel.selectPreviousDay() }
+            } label: {
+                Image(systemName: "chevron.left.circle.fill")
+                    .font(.title3)
+                    .foregroundColor(viewModel.canSelectPreviousDay ? Theme.nominal : .secondary.opacity(0.35))
+            }
+            .disabled(!viewModel.canSelectPreviousDay)
+            .accessibilityLabel("Previous sleep night")
+
+            Spacer()
+
+            HStack(spacing: 6) {
+                Image(systemName: "calendar")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                Text(viewModel.selectedDateString)
+                    .font(.subheadline)
+                    .fontWeight(.semibold)
+                    .foregroundColor(.primary)
+            }
+
+            Spacer()
+
+            Button {
+                Task { await viewModel.selectNextDay() }
+            } label: {
+                Image(systemName: "chevron.right.circle.fill")
+                    .font(.title3)
+                    .foregroundColor(viewModel.canSelectNextDay ? Theme.nominal : .secondary.opacity(0.35))
+            }
+            .disabled(!viewModel.canSelectNextDay)
+            .accessibilityLabel("Next sleep night")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Theme.secondaryBackground)
+        .cornerRadius(10)
+    }
 
     private var stageBreakdownCard: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -92,14 +164,14 @@ public struct SleepArchitectureView: View {
                     title: "Deep Sleep",
                     durationSec: viewModel.deepSleepSeconds,
                     color: Theme.deepSleep,
-                    targetText: "Target: >= 1h 30m"
+                    targetText: "Target: ≥ 1h 30m"
                 )
 
                 stageProgressRow(
                     title: "REM Sleep",
                     durationSec: viewModel.remSleepSeconds,
                     color: Theme.remSleep,
-                    targetText: "Target: >= 1h 30m"
+                    targetText: "Target: ≥ 1h 30m"
                 )
 
                 stageProgressRow(
@@ -177,6 +249,9 @@ public struct SleepArchitectureView: View {
                 Spacer()
             }
         }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(title)
+        .accessibilityValue("\(timeStr), \(pct) percent")
     }
 
     private var nocturnalVitalsCard: some View {
@@ -218,7 +293,7 @@ public struct SleepArchitectureView: View {
 
                 vitalMetricItem(
                     title: "Temp Offset",
-                    value: String(format: "%+.2f °C", viewModel.temperatureDeviation),
+                    value: viewModel.formattedTemperatureOffset(unit: temperatureUnit),
                     icon: "thermometer.medium",
                     color: viewModel.temperatureDeviation >= 0.5 ? Theme.strain : Theme.optimal
                 )
@@ -251,6 +326,9 @@ public struct SleepArchitectureView: View {
                 .fontWeight(.bold)
                 .foregroundColor(.primary)
         }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(title)
+        .accessibilityValue(value)
     }
 
     private var emptyStateCard: some View {
@@ -268,6 +346,22 @@ public struct SleepArchitectureView: View {
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 16)
+
+            if let onNavigateToSettings {
+                Button {
+                    onNavigateToSettings()
+                } label: {
+                    Label("Open Ring Settings", systemImage: "gearshape.fill")
+                        .font(.subheadline)
+                        .fontWeight(.semibold)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(Theme.nominal)
+                        .foregroundColor(.white)
+                        .cornerRadius(10)
+                }
+                .padding(.top, 4)
+            }
         }
         .frame(maxWidth: .infinity, minHeight: 280)
         .padding(20)

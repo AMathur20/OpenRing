@@ -85,5 +85,8 @@ public struct ScoreGaugeView: View {
                     .clipShape(Capsule())
             }
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(title) score")
+        .accessibilityValue("\(clampedScore) out of 100\(subtitle.map { ", \($0)" } ?? "")")
     }
 }

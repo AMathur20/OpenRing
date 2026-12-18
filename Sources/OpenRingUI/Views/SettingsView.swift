@@ -1,16 +1,12 @@
 import SwiftUI
 import OpenRingCore
 import OpenRingStorage
-#if canImport(UIKit)
-import UIKit
-#elseif canImport(AppKit)
-import AppKit
-#endif
 
-/// Tab 4: Unified Settings, Interactive BLE Controls, Dual Key Provisioning,
-/// Local Diagnostics, and Data Sovereignty View (DEC-006, DEC-014, DEC-018).
+/// Tab 4: Decluttered Settings view (DEC-021) with calm top-level sections:
+/// My Oura Ring, Edge AI Engine, Preferences, About OpenRing, and Advanced Options.
 public struct SettingsView: View {
     @ObservedObject public var viewModel: SettingsViewModel
+    @AppStorage(TemperatureUnit.defaultsKey) private var temperatureUnitRaw: String = TemperatureUnit.fahrenheit.rawValue
     private let observeBLE: Bool
 
     public init(viewModel: SettingsViewModel, observeBLE: Bool = true) {
@@ -21,8 +17,8 @@ public struct SettingsView: View {
     public var body: some View {
         NavigationStack {
             List {
-                // Section 1: Ring Hardware & Interactive BLE Connectivity
-                Section("Ring Hardware & Connectivity") {
+                // Section 1: My Oura Ring
+                Section("My Oura Ring") {
                     HStack {
                         Image(systemName: "dot.radiowaves.left.and.right")
                             .foregroundColor(bleStatusColor)
@@ -153,16 +149,9 @@ public struct SettingsView: View {
                     .disabled(!viewModel.isConnected || viewModel.isSyncing)
 
                     Button {
-                        Task { await viewModel.requestFullHistoryResync() }
-                    } label: {
-                        Label("Full Re-Sync from Start (0x10)", systemImage: "arrow.counterclockwise.circle")
-                    }
-                    .disabled(!viewModel.isConnected || viewModel.isSyncing)
-
-                    Button {
                         Task { await viewModel.readBatteryAndFirmware() }
                     } label: {
-                        Label("Read Battery (0x0C) & Firmware (0x08)", systemImage: "battery.100.bolt")
+                        Label("Read Battery & Firmware", systemImage: "battery.100.bolt")
                     }
                     .disabled(!viewModel.isConnected)
 
@@ -172,195 +161,16 @@ public struct SettingsView: View {
                         Label("Disconnect Ring", systemImage: "xmark.circle")
                     }
                     .disabled(viewModel.bleState == .disconnected)
-                }
-
-                // Section 2: Cryptographic Security & Dual Auth Key Flows (Keychain Persisted)
-                Section("Cryptographic Handshake (AES-128)") {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Active 16-Byte Secret Key")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-
-                        Text(viewModel.currentKeyHex)
-                            .font(.system(.footnote, design: .monospaced))
-                            .foregroundColor(.primary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.75)
-                            .textSelection(.enabled)
-
-                        if let status = viewModel.keyStatusMessage {
-                            Text(status)
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    .padding(.vertical, 2)
 
                     Button {
-                        viewModel.showingKeyImportSheet = true
+                        viewModel.showingOnboardingSheet = true
                     } label: {
-                        Label("Import 16-Byte Hex Key...", systemImage: "key.fill")
-                    }
-
-                    Button {
-                        Task { _ = await viewModel.generateRandomKey() }
-                    } label: {
-                        Label("Generate Random 16-Byte Key", systemImage: "dice")
-                    }
-
-                    Button {
-                        Task { _ = await viewModel.provisionKeyToRing(generateNew: false) }
-                    } label: {
-                        HStack {
-                            Label("Provision Key to Ring (0x24)", systemImage: "antenna.radiowaves.left.and.right")
-                            Spacer()
-                            if viewModel.isProvisioningKey {
-                                ProgressView().scaleEffect(0.75)
-                            }
-                        }
-                    }
-                    .disabled(viewModel.isProvisioningKey)
-
-                    Button {
-                        Task { _ = await viewModel.provisionKeyToRing(generateNew: true) }
-                    } label: {
-                        Label("Factory-Reset: Generate & Provision Key (0x24)", systemImage: "key.radiowaves.forward")
-                    }
-                    .disabled(viewModel.isProvisioningKey)
-                }
-
-                // Section 3: Local Diagnostics & Raw Event Tag Inspector
-                Section("Diagnostics & Hardware Triage") {
-                    Button {
-                        Task {
-                            await viewModel.loadDiagnostics()
-                            viewModel.showingDiagnosticsSheet = true
-                        }
-                    } label: {
-                        HStack {
-                            Image(systemName: "waveform.path.ecg.rectangle")
-                                .foregroundColor(Theme.nominal)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("View Local Diagnostic Logs & Raw Packets")
-                                    .foregroundColor(.primary)
-                                Text("Subsystem logs & raw_ingestion_log tag inspector")
-                                    .font(.caption2)
-                                    .foregroundColor(.secondary)
-                            }
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
+                        Label("Pairing & Setup Guide...", systemImage: "sparkles.rectangle.stack")
                     }
                 }
 
-                // Section 4: Data Sovereignty & Honest Offline Architecture Posture
-                Section("Data Sovereignty & Local Storage") {
-                    HStack(alignment: .top, spacing: 12) {
-                        Image(systemName: "shield.lefthalf.filled")
-                            .font(.title2)
-                            .foregroundColor(Theme.nominal)
-
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(viewModel.networkPostureHeadline)
-                                .font(.subheadline)
-                                .fontWeight(.semibold)
-                                .foregroundColor(.primary)
-                            Text(viewModel.networkPostureDetail)
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    .padding(.vertical, 4)
-
-                    HStack {
-                        Text("Local Database Engine")
-                        Spacer()
-                        Text("SQLite 3 (WAL Mode)")
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                    }
-
-                    HStack {
-                        Text("Biometric Samples Stored")
-                        Spacer()
-                        Text("\(viewModel.totalBiometricSamples)")
-                            .fontWeight(.medium)
-                            .foregroundColor(.secondary)
-                    }
-
-                    HStack {
-                        Text("Temperature Samples Stored")
-                        Spacer()
-                        Text("\(viewModel.totalTemperatureSamples)")
-                            .fontWeight(.medium)
-                            .foregroundColor(.secondary)
-                    }
-
-                    HStack {
-                        Text("Sleep Episodes Stored")
-                        Spacer()
-                        Text("\(viewModel.totalSleepEpisodes)")
-                            .fontWeight(.medium)
-                            .foregroundColor(.secondary)
-                    }
-
-                    HStack {
-                        Text("Daily Evaluations Stored")
-                        Spacer()
-                        Text("\(viewModel.totalDailyEvaluations)")
-                            .fontWeight(.medium)
-                            .foregroundColor(.secondary)
-                    }
-
-                    HStack {
-                        Text("Database File Size")
-                        Spacer()
-                        Text("\(viewModel.databaseSizeKB) KB")
-                            .fontWeight(.medium)
-                            .foregroundColor(.secondary)
-                    }
-                }
-
-                // Section 5: Data Portability & Export
-                Section("Data Portability & Raw Export") {
-                    Button {
-                        Task {
-                            _ = await viewModel.exportBiometricsToCSV()
-                            viewModel.showingExportSheet = true
-                        }
-                    } label: {
-                        HStack {
-                            Image(systemName: "tablecells")
-                            Text("Export Biometric Samples (CSV)")
-                            Spacer()
-                            Image(systemName: "square.and.arrow.up")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-
-                    Button {
-                        Task {
-                            _ = await viewModel.exportEvaluationsToJSON()
-                            viewModel.showingExportSheet = true
-                        }
-                    } label: {
-                        HStack {
-                            Image(systemName: "doc.text")
-                            Text("Export Daily Evaluations (JSON)")
-                            Spacer()
-                            Image(systemName: "square.and.arrow.up")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                }
-
-                // Section 6: Honest Edge AI Backend Configuration
-                Section("Edge AI Engine Status") {
+                // Section 2: Edge AI Engine
+                Section("Edge AI Engine") {
                     HStack {
                         Text("Backend Mode")
                         Spacer()
@@ -390,8 +200,43 @@ public struct SettingsView: View {
                     .padding(.vertical, 2)
                 }
 
-                // Section 7: About, Licenses & Credits
-                Section("Open Source & Legal") {
+                // Section 3: Preferences
+                Section("Preferences") {
+                    HStack(spacing: 12) {
+                        Label("Temperature Units", systemImage: "thermometer.medium")
+                            .lineLimit(1)
+                        Spacer()
+                        Picker("Temperature Units", selection: $temperatureUnitRaw) {
+                            ForEach(TemperatureUnit.allCases, id: \.rawValue) { unit in
+                                Text(unit.displayName).tag(unit.rawValue)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 110)
+                    }
+                }
+
+                // Section 4: About OpenRing
+                Section("About OpenRing") {
+                    HStack(alignment: .top, spacing: 12) {
+                        Image(systemName: "shield.lefthalf.filled")
+                            .font(.title2)
+                            .foregroundColor(Theme.nominal)
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(viewModel.networkPostureHeadline)
+                                .font(.subheadline)
+                                .fontWeight(.semibold)
+                                .foregroundColor(.primary)
+                            Text(viewModel.networkPostureDetail)
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(.vertical, 4)
+
                     HStack {
                         Text("License")
                         Spacer()
@@ -404,25 +249,45 @@ public struct SettingsView: View {
                         creditsView
                     }
 
-                    NavigationLink("Roadmap: v2 Workout Tracking") {
-                        workoutRoadmapView
+                    NavigationLink {
+                        roadmapView
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Product Roadmap (v1.0 & v2.0)")
+                                .foregroundColor(.primary)
+                            Text("Milestones to v1.0 & future v2.0")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+
+                // Section 5: Advanced Options
+                Section("Advanced Options") {
+                    NavigationLink {
+                        AdvancedSettingsView(viewModel: viewModel)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "wrench.and.screwdriver")
+                                .foregroundColor(Theme.nominal)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Advanced Options")
+                                    .foregroundColor(.primary)
+                                Text("Keys, Data Export, Raw Diagnostics, Full Re-Sync & Database")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        .padding(.vertical, 2)
                     }
                 }
             }
             .navigationTitle("Settings")
-            .sheet(isPresented: $viewModel.showingKeyImportSheet) {
-                keyImportSheet
-            }
-            .sheet(isPresented: $viewModel.showingExportSheet) {
-                exportDataSheet
-            }
-            .sheet(isPresented: $viewModel.showingDiagnosticsSheet) {
-                DiagnosticsInspectorSheet(viewModel: viewModel)
-            }
-            .alert("OpenRing", isPresented: $viewModel.showAlert) {
-                Button("OK", role: .cancel) {}
-            } message: {
-                Text(viewModel.alertMessage ?? "")
+            .sheet(isPresented: $viewModel.showingOnboardingSheet) {
+                PairingOnboardingSheet(viewModel: viewModel) {
+                    viewModel.showingOnboardingSheet = false
+                }
             }
             .task {
                 if observeBLE {
@@ -431,85 +296,50 @@ public struct SettingsView: View {
                 await viewModel.refresh()
             }
         }
-    }
-
-    // MARK: - Sheets & Detail Views
-
-    private var keyImportSheet: some View {
-        NavigationStack {
-            Form {
-                Section("Enter 16-Byte Hexadecimal Key") {
-                    TextField("32 hex characters (e.g. 01020304...)", text: $viewModel.importKeyInput)
-                        .font(.system(.body, design: .monospaced))
-                        .autocorrectionDisabled()
-                        #if canImport(UIKit)
-                        .textInputAutocapitalization(.never)
-                        #endif
-                }
-
-                Section {
-                    Button("Save Key to BLE Engine & Keychain") {
-                        Task {
-                            let ok = await viewModel.importSecretKey()
-                            if ok {
-                                viewModel.showingKeyImportSheet = false
-                            }
-                        }
-                    }
-                    .disabled(viewModel.importKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            }
-            .navigationTitle("Import Key")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { viewModel.showingKeyImportSheet = false }
-                }
-            }
+        .alert("OpenRing", isPresented: $viewModel.showAlert) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(viewModel.alertMessage ?? "")
         }
     }
 
-    private var exportDataSheet: some View {
-        NavigationStack {
-            VStack(spacing: 16) {
-                Text("Exported \(viewModel.exportFormat) Telemetry")
-                    .font(.headline)
-
-                ScrollView {
-                    Text(viewModel.exportedDataString ?? "")
-                        .font(.system(.caption, design: .monospaced))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(12)
-                        .background(Theme.secondaryBackground)
-                        .cornerRadius(8)
-                }
-
-                if let exportText = viewModel.exportedDataString {
-                    ShareLink(item: exportText) {
-                        Label("Share / Save \(viewModel.exportFormat)", systemImage: "square.and.arrow.up")
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .background(Theme.nominal)
-                            .foregroundColor(.white)
-                            .cornerRadius(10)
-                    }
-                }
-            }
-            .padding(16)
-            .navigationTitle("Export Data")
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { viewModel.showingExportSheet = false }
-                }
-            }
-        }
-    }
+    // MARK: - Subviews
 
     private var creditsView: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                Text("OpenRing Sovereignty Project")
-                    .font(.title3)
-                    .fontWeight(.bold)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("OpenRing Sovereignty Project")
+                        .font(.title3)
+                        .fontWeight(.bold)
+                    Text("Author & Maintainer: AMathur20")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                }
+
+                if let repoURL = URL(string: "https://github.com/AMathur20/OpenRing") {
+                    Link(destination: repoURL) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "chevron.left.forwardslash.chevron.right")
+                                .foregroundColor(Theme.nominal)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Source Code on GitHub")
+                                    .font(.subheadline)
+                                    .fontWeight(.semibold)
+                                    .foregroundColor(.primary)
+                                Text("github.com/AMathur20/OpenRing")
+                                    .font(.caption)
+                                    .foregroundColor(Theme.nominal)
+                            }
+                            Spacer()
+                            Image(systemName: "arrow.up.right.square")
+                                .foregroundColor(Theme.nominal)
+                        }
+                        .padding(12)
+                        .background(Theme.secondaryBackground)
+                        .cornerRadius(10)
+                    }
+                }
 
                 Text("OpenRing is built under the GNU General Public License Version 3 (GPLv3) with an explicit Section 7 Mobile Distribution Exception granting rights to distribute through the Apple App Store and Google Play Store while legally requiring all source code modifications to remain 100% free and open source.")
                     .font(.body)
@@ -521,7 +351,7 @@ public struct SettingsView: View {
                     .font(.headline)
 
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("• **open_oura** (by Th0rgal): Essential protocol reverse engineering and hardware research.")
+                    Text("• **Th0rgal/open_oura**: Essential Oura Ring BLE protocol reverse engineering and hardware research.")
                     Text("• **llama.cpp** (by Georgi Gerganov & contributors): Target Phase 6B on-device Metal GPU tensor runtime.")
                     Text("• **Apple Accelerate**: Vectorized DSP (vDSP) signal processing.")
                     Text("• **Apple SQLite3**: Native Write-Ahead Logging embedded storage.")
@@ -534,38 +364,126 @@ public struct SettingsView: View {
         .navigationTitle("Licenses & Credits")
     }
 
-    private var workoutRoadmapView: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack(spacing: 10) {
-                    Image(systemName: "figure.run.circle.fill")
-                        .font(.largeTitle)
-                        .foregroundColor(Theme.optimal)
-                    VStack(alignment: .leading) {
-                        Text("Workout Tracking")
-                            .font(.headline)
-                        Text("Planned for OpenRing v2.0")
-                            .font(.caption)
+    private var roadmapView: some View {
+        List {
+            Section {
+                roadmapMilestoneRow(
+                    icon: "checkmark.seal.fill",
+                    color: Theme.optimal,
+                    title: "Shipped (v0.2–v0.3)",
+                    badge: "Shipped",
+                    items: [
+                        "Real Oura Gen 3 BLE / AES-128 auth & odd response tags (0x0D / 0x09 / 0x11 / 0x13 / 0x25).",
+                        "Fast 64-event incremental history sync with persistent cursor & foreground auto-reconnect.",
+                        "Live daytime HR & skin temperature vitals, 7d / 14d / 30d trend charts, and floating 5-minute hypnogram bands.",
+                        "Decluttered Settings + Advanced Options, 3-step Pairing Onboarding Wizard, and file-based CSV/JSON exports."
+                    ]
+                )
+            } header: {
+                Text("Completed Milestones")
+            }
+
+            Section {
+                roadmapMilestoneRow(
+                    icon: "moon.stars.fill",
+                    color: Theme.deepSleep,
+                    title: "v0.3 Overnight Decoders",
+                    badge: "Next",
+                    items: [
+                        "Physical overnight sleep packet triage on real Gen 3 hardware.",
+                        "Binary decoders for 0x44 / 0x60 (nocturnal IBI), 0x49 / 0x4C / 0x4F / 0x58 (sleep summaries), 0x6F / 0x70 (SpO2), and 0x47 / 0x6B / 0x72 (motion / MAD)."
+                    ]
+                )
+
+                roadmapMilestoneRow(
+                    icon: "cpu.fill",
+                    color: Theme.nominal,
+                    title: "v0.4 On-Device Edge AI (Phase 6B)",
+                    badge: "Planned",
+                    items: [
+                        "Real llama.cpp + Apple Metal GPU inference replacing the simulated mock backend.",
+                        "Explicit user-triggered in-app .gguf downloader recommending ~2.02 GB (Llama-3.2-3B) for 8 GB+ iPhones or ~0.80 GB (Llama-3.2-1B) for 4–6 GB iPhones.",
+                        "SHA-256 weight verification with strictly zero biometric egress."
+                    ]
+                )
+
+                roadmapMilestoneRow(
+                    icon: "lock.shield.fill",
+                    color: Theme.strain,
+                    title: "v1.0 Production Sideload Release",
+                    badge: "v1.0 Target",
+                    items: [
+                        "Background willRestoreState BLE sync (< 30 s execution, 30–60 MB RAM budget).",
+                        "Native Apple SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN database encryption at rest.",
+                        "Dedicated App Icon & Launch Screen, zero-telemetry biometric air-gap audit, and wellness copy review."
+                    ]
+                )
+            } header: {
+                Text("Road to v1.0")
+            }
+
+            Section {
+                roadmapMilestoneRow(
+                    icon: "figure.run.circle.fill",
+                    color: Theme.remSleep,
+                    title: "v2.0 Future",
+                    badge: "v2.0",
+                    items: [
+                        "Opt-in in-app model updater to upgrade to newer similarly-sized models when available.",
+                        "Custom .gguf model swapping via the iOS Files app.",
+                        "Dedicated 5th Workout Tracking tab with live HR zones & activity strain.",
+                        "iPad / macOS adaptive layouts and native Android client."
+                    ]
+                )
+            } header: {
+                Text("Beyond v1.0")
+            }
+        }
+        .navigationTitle("Product Roadmap")
+    }
+
+    private func roadmapMilestoneRow(
+        icon: String,
+        color: Color,
+        title: String,
+        badge: String,
+        items: [String]
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .font(.title3)
+                    .foregroundColor(color)
+
+                Text(title)
+                    .font(.headline)
+
+                Spacer()
+
+                Text(badge)
+                    .font(.caption2)
+                    .fontWeight(.semibold)
+                    .foregroundColor(color)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(color.opacity(0.14))
+                    .clipShape(Capsule())
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(items, id: \.self) { item in
+                    HStack(alignment: .top, spacing: 6) {
+                        Text("•")
                             .foregroundColor(.secondary)
+                        Text(item)
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-
-                Text("OpenRing v2.0 will introduce a dedicated 5th tab for real-time and post-activity workout tracking:")
-                    .font(.body)
-                    .foregroundColor(.secondary)
-
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("• **Live Heart Rate Tracking:** Continuous high-frequency optical PPG streaming during activities.")
-                    Text("• **Activity Strain Score:** Heart rate zone distribution (Zones 1–5) and EPOC exertion modeling.")
-                    Text("• **Automatic Workout Detection:** Motion intensity segmentation from ring accelerometer tags.")
-                    Text("• **Custom GGUF Model Swapping:** User-selectable edge AI models via the iOS Files app.")
-                }
-                .font(.footnote)
-                .foregroundColor(.secondary)
             }
-            .padding(16)
         }
-        .navigationTitle("v2 Roadmap")
+        .padding(.vertical, 4)
     }
 
     // MARK: - Helpers
@@ -592,271 +510,5 @@ public struct SettingsView: View {
         case .error(let msg): return "Error: \(msg)"
         case .disconnected: return "Disconnected"
         }
-    }
-}
-
-// MARK: - Local Diagnostic Logs & Raw Event Tag Inspector Sheet
-
-@MainActor
-private final class DiagnosticsSheetState: ObservableObject {
-    enum InspectorTab: String, CaseIterable, Identifiable {
-        case logs = "Subsystem Logs"
-        case rawTags = "Raw Event Tag Inspector"
-        var id: String { rawValue }
-    }
-
-    @Published var activeTab: InspectorTab = .logs
-    @Published var copiedConfirmation: Bool = false
-}
-
-private struct DiagnosticsInspectorSheet: View {
-    @ObservedObject var viewModel: SettingsViewModel
-    @StateObject private var sheetState = DiagnosticsSheetState()
-
-    var body: some View {
-        NavigationStack {
-            VStack(spacing: 12) {
-                Picker("Inspector Mode", selection: $sheetState.activeTab) {
-                    ForEach(DiagnosticsSheetState.InspectorTab.allCases) { tab in
-                        Text(tab.rawValue).tag(tab)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 16)
-
-                if sheetState.activeTab == .logs {
-                    subsystemLogsPane
-                } else {
-                    rawEventInspectorPane
-                }
-            }
-            .padding(.top, 8)
-            .navigationTitle("Local Diagnostics")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Refresh") {
-                        Task { await viewModel.loadDiagnostics() }
-                    }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") {
-                        viewModel.showingDiagnosticsSheet = false
-                    }
-                }
-            }
-            .task {
-                await viewModel.loadDiagnostics()
-            }
-        }
-    }
-
-    private var subsystemLogsPane: some View {
-        VStack(spacing: 10) {
-            // Subsystem filter strip
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    subsystemFilterPill(title: "All", subsystem: nil)
-                    ForEach(DiagnosticLogger.Subsystem.allCases, id: \.self) { subsystem in
-                        subsystemFilterPill(title: subsystem.rawValue, subsystem: subsystem)
-                    }
-                }
-                .padding(.horizontal, 16)
-            }
-
-            // Action bar: Copy, Share, Clear
-            HStack(spacing: 12) {
-                Button {
-                    copyToClipboard(viewModel.diagnosticExportText)
-                    sheetState.copiedConfirmation = true
-                } label: {
-                    Label(sheetState.copiedConfirmation ? "Copied" : "Copy Logs", systemImage: "doc.on.doc")
-                        .font(.caption)
-                }
-                .buttonStyle(.bordered)
-                .disabled(viewModel.diagnosticExportText.isEmpty)
-
-                if !viewModel.diagnosticExportText.isEmpty {
-                    ShareLink(item: viewModel.diagnosticExportText) {
-                        Label("Share", systemImage: "square.and.arrow.up")
-                            .font(.caption)
-                    }
-                    .buttonStyle(.bordered)
-                }
-
-                Spacer()
-
-                Button(role: .destructive) {
-                    Task { await viewModel.clearDiagnostics() }
-                } label: {
-                    Label("Clear", systemImage: "trash")
-                        .font(.caption)
-                }
-                .buttonStyle(.bordered)
-            }
-            .padding(.horizontal, 16)
-
-            if viewModel.diagnosticEntries.isEmpty {
-                ContentUnavailableView(
-                    "No Diagnostic Logs",
-                    systemImage: "doc.text.magnifyingglass",
-                    description: Text("Local BLE, sync, SQLite, and AI diagnostic events will appear here.")
-                )
-            } else {
-                List(viewModel.diagnosticEntries) { entry in
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
-                            Text(entry.level.rawValue)
-                                .font(.caption2)
-                                .fontWeight(.bold)
-                                .foregroundColor(levelColor(entry.level))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(levelColor(entry.level).opacity(0.14))
-                                .clipShape(Capsule())
-
-                            Text(entry.subsystem.rawValue)
-                                .font(.caption2)
-                                .fontWeight(.semibold)
-                                .foregroundColor(.secondary)
-
-                            Spacer()
-
-                            Text(entry.timestamp.formatted(date: .omitted, time: .standard))
-                                .font(.system(.caption2, design: .monospaced))
-                                .foregroundColor(.secondary)
-                        }
-
-                        Text(entry.message)
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundColor(.primary)
-                            .textSelection(.enabled)
-                    }
-                    .padding(.vertical, 2)
-                }
-            }
-        }
-    }
-
-    private var rawEventInspectorPane: some View {
-        List {
-            Section("Observed Packet Tags (\(viewModel.rawTagSummaries.count))") {
-                if viewModel.rawTagSummaries.isEmpty {
-                    Text("No raw packets stored in raw_ingestion_log yet. Sync your ring to inspect firmware event tags.")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                } else {
-                    ForEach(viewModel.rawTagSummaries) { summary in
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 8) {
-                                Text(String(format: "0x%02X", summary.tag))
-                                    .font(.system(.subheadline, design: .monospaced))
-                                    .fontWeight(.bold)
-
-                                Text(summary.tagName)
-                                    .font(.subheadline)
-                                    .foregroundColor(.primary)
-
-                                Spacer()
-
-                                Text("\(summary.count)x")
-                                    .font(.system(.caption, design: .monospaced))
-                                    .fontWeight(.semibold)
-                                    .foregroundColor(.secondary)
-                            }
-
-                            HStack(spacing: 6) {
-                                Text(summary.isRecognized ? "Recognized" : "Unrecognized (.raw)")
-                                    .font(.caption2)
-                                    .fontWeight(.semibold)
-                                    .foregroundColor(summary.isRecognized ? Theme.optimal : Theme.strain)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background((summary.isRecognized ? Theme.optimal : Theme.strain).opacity(0.14))
-                                    .clipShape(Capsule())
-
-                                Spacer()
-                            }
-
-                            if !summary.latestHexPreview.isEmpty {
-                                Text(summary.latestHexPreview)
-                                    .font(.system(.caption2, design: .monospaced))
-                                    .foregroundColor(.secondary)
-                                    .lineLimit(2)
-                                    .textSelection(.enabled)
-                            }
-                        }
-                        .padding(.vertical, 3)
-                    }
-                }
-            }
-
-            Section("Recent Raw Packets (\(viewModel.recentRawEvents.count))") {
-                if viewModel.recentRawEvents.isEmpty {
-                    Text("No recent raw packets recorded.")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                } else {
-                    ForEach(viewModel.recentRawEvents) { event in
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text(String(format: "0x%02X", event.packetType))
-                                    .font(.system(.caption, design: .monospaced))
-                                    .fontWeight(.bold)
-                                Text("seq #\(event.sequenceId)")
-                                    .font(.caption2)
-                                    .foregroundColor(.secondary)
-                                Spacer()
-                                Text(Date(timeIntervalSince1970: Double(event.receivedTimestampMs) / 1000.0).formatted(date: .abbreviated, time: .standard))
-                                    .font(.caption2)
-                                    .foregroundColor(.secondary)
-                            }
-
-                            Text(event.hexPayload.isEmpty ? "(empty payload)" : event.hexPayload)
-                                .font(.system(.caption2, design: .monospaced))
-                                .foregroundColor(.secondary)
-                                .lineLimit(2)
-                                .textSelection(.enabled)
-                        }
-                        .padding(.vertical, 2)
-                    }
-                }
-            }
-        }
-    }
-
-    private func subsystemFilterPill(title: String, subsystem: DiagnosticLogger.Subsystem?) -> some View {
-        let isSelected = (viewModel.selectedLogSubsystem == subsystem)
-        return Button {
-            sheetState.copiedConfirmation = false
-            Task { await viewModel.selectLogSubsystem(subsystem) }
-        } label: {
-            Text(title)
-                .font(.caption)
-                .fontWeight(isSelected ? .semibold : .regular)
-                .foregroundColor(isSelected ? .white : .primary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(isSelected ? Theme.nominal : Theme.secondaryBackground)
-                .clipShape(Capsule())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func levelColor(_ level: DiagnosticLogger.Level) -> Color {
-        switch level {
-        case .debug: return .secondary
-        case .info: return Theme.nominal
-        case .warning: return Theme.strain
-        case .error: return Theme.critical
-        }
-    }
-
-    private func copyToClipboard(_ text: String) {
-        #if canImport(UIKit)
-        UIPasteboard.general.string = text
-        #elseif canImport(AppKit)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        #endif
     }
 }

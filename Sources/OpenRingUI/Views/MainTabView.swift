@@ -3,21 +3,32 @@ import OpenRingCore
 import OpenRingStorage
 import OpenRingAI
 
+/// Top-level tab destinations in OpenRing's 4-tab shell (DEC-018).
+public enum OpenRingTab: Int, CaseIterable, Hashable, Sendable {
+    case readiness = 0
+    case sleep = 1
+    case recovery = 2
+    case settings = 3
+}
+
 @MainActor
 public final class TabNavigationModel: ObservableObject {
-    @Published public var selectedTab: Int = 0
-    public init(selectedTab: Int = 0) {
+    @Published public var selectedTab: OpenRingTab = .readiness
+    public init(selectedTab: OpenRingTab = .readiness) {
         self.selectedTab = selectedTab
     }
 }
 
 /// Root 4-tab navigation shell for OpenRing (DEC-018).
 public struct MainTabView: View {
+    private static let onboardingCompletedKey = "org.openring.hasCompletedOnboarding"
+
     @StateObject private var dashboardVM: DashboardViewModel
     @StateObject private var sleepVM: SleepViewModel
     @StateObject private var coachVM: CoachViewModel
     @StateObject private var settingsVM: SettingsViewModel
-    @StateObject private var nav = TabNavigationModel()
+    @StateObject private var navigationModel = TabNavigationModel()
+    @State private var showingOnboarding: Bool = false
 
     private let bleEngine: BLEEngine?
     private let syncCoordinator: SyncCoordinator?
@@ -27,13 +38,24 @@ public struct MainTabView: View {
         bleEngine: BLEEngine? = nil,
         inferenceService: LLMInferenceService,
         syncCoordinator: SyncCoordinator? = nil,
-        keyStore: KeychainAuthKeyStore = KeychainAuthKeyStore(),
+        keyStore: any AuthKeyStoring = KeychainAuthKeyStore(),
         diagnosticLogger: DiagnosticLogger = .shared
     ) {
         self.bleEngine = bleEngine
         self.syncCoordinator = syncCoordinator
-        _dashboardVM = StateObject(wrappedValue: DashboardViewModel(database: database, bleEngine: bleEngine))
-        _sleepVM = StateObject(wrappedValue: SleepViewModel(database: database))
+        _dashboardVM = StateObject(
+            wrappedValue: DashboardViewModel(
+                database: database,
+                bleEngine: bleEngine,
+                diagnosticLogger: diagnosticLogger
+            )
+        )
+        _sleepVM = StateObject(
+            wrappedValue: SleepViewModel(
+                database: database,
+                diagnosticLogger: diagnosticLogger
+            )
+        )
         _coachVM = StateObject(wrappedValue: CoachViewModel(database: database, inferenceService: inferenceService))
         _settingsVM = StateObject(
             wrappedValue: SettingsViewModel(
@@ -48,37 +70,70 @@ public struct MainTabView: View {
     }
 
     public var body: some View {
-        TabView(selection: $nav.selectedTab) {
-            ReadinessDashboardView(viewModel: dashboardVM, observeBLE: false)
-                .tabItem {
-                    Label("Readiness", systemImage: "heart.fill")
-                }
-                .tag(0)
+        let navigateToSettings: () -> Void = {
+            navigationModel.selectedTab = .settings
+        }
 
-            SleepArchitectureView(viewModel: sleepVM)
-                .tabItem {
-                    Label("Sleep", systemImage: "bed.double.fill")
-                }
-                .tag(1)
+        TabView(selection: $navigationModel.selectedTab) {
+            ReadinessDashboardView(
+                viewModel: dashboardVM,
+                observeBLE: false,
+                onNavigateToSettings: navigateToSettings
+            )
+            .tabItem {
+                Label("Readiness", systemImage: "heart.fill")
+            }
+            .tag(OpenRingTab.readiness)
 
-            RecoveryCoachView(viewModel: coachVM)
-                .tabItem {
-                    Label("Recovery", systemImage: "sparkles")
-                }
-                .tag(2)
+            SleepArchitectureView(
+                viewModel: sleepVM,
+                onNavigateToSettings: navigateToSettings
+            )
+            .tabItem {
+                Label("Sleep", systemImage: "bed.double.fill")
+            }
+            .tag(OpenRingTab.sleep)
+
+            RecoveryCoachView(
+                viewModel: coachVM,
+                onNavigateToSettings: navigateToSettings
+            )
+            .tabItem {
+                Label("Recovery", systemImage: "sparkles")
+            }
+            .tag(OpenRingTab.recovery)
 
             SettingsView(viewModel: settingsVM, observeBLE: false)
                 .tabItem {
                     Label("Settings", systemImage: "gearshape.fill")
                 }
-                .tag(3)
+                .tag(OpenRingTab.settings)
         }
         .tint(Theme.nominal)
+        .sheet(isPresented: $showingOnboarding) {
+            PairingOnboardingSheet(viewModel: settingsVM) {
+                UserDefaults.standard.set(true, forKey: Self.onboardingCompletedKey)
+                showingOnboarding = false
+            }
+        }
+        .task {
+            await checkFirstRunOnboarding()
+        }
         .task {
             await observeSharedBLEStreams()
         }
         .task {
             await observeSyncCompletions()
+        }
+    }
+
+    // MARK: - First-Run Onboarding Check
+
+    private func checkFirstRunOnboarding() async {
+        guard !UserDefaults.standard.bool(forKey: Self.onboardingCompletedKey) else { return }
+        await settingsVM.refreshDatabaseStats()
+        if settingsVM.totalBiometricSamples == 0 && !settingsVM.isConnected {
+            showingOnboarding = true
         }
     }
 
@@ -93,6 +148,7 @@ public struct MainTabView: View {
         let initialTelemetry = await engine.currentTelemetry()
         let initialSyncStatus = await engine.currentSyncStatus()
         dashboardVM.updateBLEState(initialState, battery: initialTelemetry.batteryPercent)
+        dashboardVM.updateSyncStatus(initialSyncStatus)
         settingsVM.updateBLEState(initialState)
         settingsVM.updateTelemetry(initialTelemetry)
         settingsVM.updateSyncStatus(initialSyncStatus)
@@ -124,10 +180,11 @@ public struct MainTabView: View {
                     }
                 }
             }
-            group.addTask { [settingsVM] in
+            group.addTask { [dashboardVM, settingsVM] in
                 for await syncStatus in engine.syncStatuses {
                     guard !Task.isCancelled else { break }
                     await MainActor.run {
+                        dashboardVM.updateSyncStatus(syncStatus)
                         settingsVM.updateSyncStatus(syncStatus)
                     }
                 }

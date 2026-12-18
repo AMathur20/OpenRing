@@ -1,0 +1,120 @@
+# OpenRing Roadmap: `v0.2-testable` → `v1.0` (and `v2.0`)
+
+This roadmap synthesizes every requirement, bug, architectural gap, and release gate across `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`/`OpenRingApp`, `OpenRing.xcodeproj`, and the project docs ([`Implementation Plan.md`](Implementation%20Plan.md), [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md), [`Decisions Log.md`](Decisions%20Log.md), [`RELEASE_v0.2.md`](RELEASE_v0.2.md)).
+
+> [!TIP]
+> **Immediate Gate — Overnight Physical Gen 3 Capture (Remaining T5 / Phase B):**
+> Phase A (`v0.2.1`, `dc50f8a`) and all non-overnight Phase B (`v0.3`) storage, UX, Settings declutter, test consolidation, and CI work are **complete** (**112/112 Swift Testing tests across 9 suites** + **58/58 `TestRunner` tests**, passing with 0 errors and 0 warnings on **both** Swift `6.1.2` / Xcode 16 and Swift `6.4.4` / Xcode 27.3). Before writing the remaining overnight binary decoders, inspect a real overnight `raw_ingestion_log` from physical Gen 3 hardware (`oura_A038F8A7331B`, fw `2.10.4`) to verify exact nocturnal tags (`0x5D`, `0x4B`/`0x4E`/`0x5A`, `0x46`/`0x69`/`0x75`, `0x42`) and capture ground-truth hex layouts for `0x44`/`0x60` (IBI), `0x49`/`0x4C`/`0x4F`/`0x58` (sleep summaries), `0x6F`/`0x70` (SpO2), and `0x47`/`0x6B`/`0x72` (motion).
+
+---
+
+## Milestone Flow
+
+```mermaid
+flowchart LR
+    V02["v0.2-testable (Tagged)"] --> V021["Phase A: v0.2.1 Hardening (Done)"]
+    V021 --> V03["Phase B: v0.3 Core UX & Storage (Done) + Overnight Decoders (Next)"]
+    V03 --> V04["Phase C: v0.4 Phase 6B Real On-Device LLM"]
+    V04 --> V10["Phase D: v1.0 Background Sync, Security & Sideload"]
+    V10 --> V20["Phase E: v2.0 Model Updater, Workouts & Android"]
+```
+
+---
+
+## Phase A — `v0.2.1` Quick Hardening (COMPLETED — `dc50f8a`)
+*High-severity correctness, concurrency, and stability fixes.*
+
+- [x] **P0 — BLE Framing:** Serialized BLE notification chunks in strict FIFO order via a single ordered `AsyncStream` consumer and awaited `reassemblyEngine.reset()` ([`BLEEngine.swift`](Sources/OpenRingCore/Engine/BLEEngine.swift)).
+- [x] **P0 — BLE Errors:** Forwarded GATT `error` callbacks in `didDiscoverServices`, `didDiscoverCharacteristicsFor`, and `didUpdateNotificationStateFor` so discovery failures never stall permanently in `.discoveringServices` ([`BLEEngine.swift`](Sources/OpenRingCore/Engine/BLEEngine.swift)).
+- [x] **P0 — Decoders:** Fixed `body[5..7]` `startIndex` slice safety in `0x41`, decoded `count / 2` pairs on odd-length `0x46`/`0x5D`/`0x80` payloads, and deprecated misleading 1970-based `RingEvent.timestampDate` ([`RingEvent.swift`](Sources/OpenRingCore/Decoders/RingEvent.swift)).
+- [x] **P0 — DSP Math:** Fixed `SignalProcessor.computeRmssd` outlier-adjacent diff bug so successive differences run strictly across originally adjacent valid beats ([`SignalProcessor.swift`](Sources/OpenRingCore/DSP/SignalProcessor.swift)).
+- [x] **P0 — Toolchain:** Fixed Swift `6.0`/`6.1.2` strict-concurrency errors in [`DashboardViewModel.swift`](Sources/OpenRingUI/ViewModels/DashboardViewModel.swift) and [`SettingsViewModel.swift`](Sources/OpenRingUI/ViewModels/SettingsViewModel.swift) so **both** Apple CLT / Swift `6.1.2` (Xcode 16) and Xcode 27.3 / Swift `6.4.4` compile cleanly with 0 errors and 0 warnings.
+- [x] **P0 — UI Polish:** Rendered Markdown via `AttributedString(markdown:)` with safe streaming fallback and inline cursor in [`TypewriterTextCard.swift`](Sources/OpenRingUI/Components/TypewriterTextCard.swift).
+- [x] **P1 — Eval Engine:** Enforced the 3-hour `minimumPrimarySleepSeconds` nap guard and preserved `priorEvaluation` baselines instead of substituting synthetic constants when sleep stages arrive before biometrics ([`DailyEvaluationEngine.swift`](Sources/OpenRingStorage/DailyEvaluationEngine.swift)).
+
+---
+
+## Phase B — `v0.3` Core UX, Storage Hardening, CI & Overnight Decoders
+
+### 1. Storage Hardening, Multi-Night Sync & Backfill EMA (COMPLETED)
+- [x] **`v3_storage_hardening` Migration ([`DatabaseService.swift`](Sources/OpenRingStorage/DatabaseService.swift)):** Deduplicated `raw_ingestion_log` via `ringTimestampDecisec` + partial unique index + `INSERT OR IGNORE`, added `rawPacketCount` to `DatabaseStats`, added `pruneRawPackets(olderThanDays:)` + `checkpointWAL()`, added composite `idx_raw_tag_id`, dropped redundant PK indexes (`idx_samples_timestamp`, `idx_temp_timestamp`), and added unbounded/ranged `fetchDailyEvaluations(from:to:)`, `fetchAllTemperatureRecords()`, `fetchAllSleepEpisodes()`, and `fetchDaytimeBiometricsSummary(forDate:)`.
+- [x] **Monotonic `sequenceId` & Multi-Night Accumulator Seeding ([`SyncCoordinator.swift`](Sources/OpenRingStorage/SyncCoordinator.swift)):** Restored `eventsProcessedCount` from `fetchMaxRawSequenceId()` across launches and seeded `sleepAccumulators` with all existing episodes overlapping `[minSleepTs - 30m, maxSleepTs + 30m]`.
+- [x] **Backfill EMA Cascade ([`DailyEvaluationEngine.swift`](Sources/OpenRingStorage/DailyEvaluationEngine.swift)):** Added `recomputeEvaluations(from:)` to cascade 14-day RHR/HRV/temperature EMAs chronologically while preserving each day's existing `aiSynthesisMarkdown` and `aiModelTag`.
+
+### 2. Core Product UX, Settings Declutter & Onboarding (COMPLETED)
+- [x] **Historical Date Steppers & 7d/14d/30d Trend Charts (`P0`):** Added date navigation across Readiness, Sleep, and Recovery plus multi-day Swift Charts in [`TrendChartsView.swift`](Sources/OpenRingUI/Components/TrendChartsView.swift).
+- [x] **Live Daytime Vitals Card (`P1`):** Surfaced synced daytime `0x80` heart rate (Latest HR, Avg HR + range) and `0x46` skin temperature on [`ReadinessDashboardView.swift`](Sources/OpenRingUI/Views/ReadinessDashboardView.swift) (daytime HRV intentionally excluded), even before an overnight sleep session exists.
+- [x] **1-Tap Sync & Live Progress (`P1`):** Added quick sync button and `HistorySyncStatus` bar to `ReadinessDashboardView.bleStatusBar` via [`MainTabView.swift`](Sources/OpenRingUI/Views/MainTabView.swift).
+- [x] **Settings Declutter (`DEC-021`) & Preferences (`P1`):** Streamlined [`SettingsView.swift`](Sources/OpenRingUI/Views/SettingsView.swift) (`My Oura Ring`, `Edge AI Engine`, `Preferences` with default US `°F` / `°C` `TemperatureUnit` toggle, `About OpenRing` with `AMathur20` + GitHub link + full v1.0/v2.0 Roadmap, and `Advanced Options`) and moved AES-128 keys/`0x24`, file-based Data Export (`.csv`/`.json` temp URLs for Biometrics, Temperature, Sleep Episodes, and Daily Evaluations), Full Re-Sync (`0x10`), Local Diagnostics & Raw Tag Inspector, and SQLite WAL stats + Raw Packet pruning into [`AdvancedSettingsView.swift`](Sources/OpenRingUI/Views/AdvancedSettingsView.swift).
+- [x] **3-Step Pairing Onboarding Wizard (`P1`):** Added [`PairingOnboardingSheet.swift`](Sources/OpenRingUI/Views/PairingOnboardingSheet.swift) (Welcome/Bluetooth → Scan & Connect → Factory-Reset `0x24` vs Pre-Paired Hex Import & First Sync).
+- [x] **Visual Polish, Accessibility & Safe Startup (`P1`):** Upgraded [`HypnogramChartView.swift`](Sources/OpenRingUI/Components/HypnogramChartView.swift) to floating 5-minute `RectangleMark` stage bands, fixed duplicated Temperature/Efficiency card deltas and added driver-aware autonomic summaries, added empty-state "Go to Settings" deep links, replaced silent DB `catch` blocks with logged/surfaced errors, added VoiceOver accessibility across core views/components, and replaced `OpenRingApp.init()` `fatalError` with a graceful SQLite init recovery view ([`OpenRingApp.swift`](Sources/OpenRingApp/OpenRingApp.swift)).
+
+### 3. Test Consolidation, Keychain Isolation & CI (COMPLETED)
+- [x] **Keychain Isolation & Deterministic Fixtures:** Added `AuthKeyStoring` + `InMemoryAuthKeyStore` ([`KeychainAuthKeyStore.swift`](Sources/OpenRingCore/Crypto/KeychainAuthKeyStore.swift)) so unit tests and `TestRunner` never touch the host macOS Keychain, and added deterministic `referenceDate`/`calendar` parameters to [`MockDataGenerator.swift`](Sources/OpenRingMock/MockDataGenerator.swift).
+- [x] **Test Consolidation & Hardened `TestRunner`:** Ported all 7 unique `TestRunner` tests into SwiftPM (**112 Swift Testing tests across 9 suites**: `50/10/27/10/15`) and replaced raw `assert()`/`fatalError()` in [`Tests/TestRunner/main.swift`](Tests/TestRunner/main.swift) (**58 tests**) with throwing `expect()`/`fail()`.
+- [x] **GitHub Actions CI:** Added [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (`macos-15`) running repo hygiene guards (rejecting committed `DEVELOPMENT_TEAM`, `*.gguf`, `*.pkg`), `Package.swift`/`pbxproj`/`xcscheme` lint, `swift test`, and iOS Simulator `xcodebuild` (`CODE_SIGNING_ALLOWED=NO`).
+
+### 4. T5-Driven Overnight Gen 3 Decoders *(Remaining in Phase B — Gated on Overnight Physical Gen 3 Capture)*
+- [ ] **Nocturnal & Biometric Decoders ([`RingEvent.swift`](Sources/OpenRingCore/Decoders/RingEvent.swift), [`EventPayloads.swift`](Sources/OpenRingCore/Decoders/EventPayloads.swift)):**
+  - `0x44` / `0x60` (nocturnal IBI + amplitude) → high-resolution HRV & `SignalProcessor.computeRmssd`.
+  - `0x49` / `0x4C` / `0x4F` / `0x58` (hardware sleep summaries) → cross-check latency, lowest HR, breathing rate, and firmware totals.
+  - `0x6F` / `0x70` (overnight SpO2 & breathing regularity).
+  - `0x47` / `0x6B` / `0x72` (real Gen 3 motion/MAD layout, aligning `0...255` vs `0.0...1.0` with `classifySleepStageHeuristic`).
+- [ ] **Overnight Telemetry Schema Extension (if needed):** Add SpO2 / sleep-summary / `biometric_samples.source` columns based on captured overnight payloads.
+- [ ] **Overnight Fixture Replay Tests:** Freeze anonymized raw hex captures from a real overnight Gen 3 session into `Tests/` and replay end-to-end through `PacketReassemblyEngine → RingEvent → SyncCoordinator → DailyEvaluationEngine → ViewModels`.
+
+---
+
+## Phase C — `v0.4` Phase 6B: Real On-Device Edge AI (`llama.cpp` + Metal GPU)
+*Replaces `MockInferenceBackend` with genuine local inference (`~1–1.5 weeks`).*
+
+- [ ] **Real `llama.cpp` + Metal Integration (`P0`):**
+  - Integrate a prebuilt `llama.xcframework` (iOS arm64 + macOS arm64) behind `#if canImport(llama)` so offline SwiftPM tests stay fast and dependency-free.
+  - Implement real `llama_model_load_from_file` (`use_mmap = true`, Metal `n_gpu_layers`), UTF-8-safe token streaming, EOS/`<|eot_id|>`/`maxTokens` stops, cooperative cancellation, and deterministic `llama_free`/`llama_model_free` in [`LlamaCppBackend.swift`](Sources/OpenRingAI/Backend/LlamaCppBackend.swift) (`isSimulated = false`).
+- [ ] **Mid-Stream Background Abort & Metal Crash Guard (`P0`):**
+  - Track `activeStreamTask` in [`LLMInferenceService.swift`](Sources/OpenRingAI/Service/LLMInferenceService.swift); when `setForeground(false)` fires, immediately cancel in-flight Metal decoding and unload model weights to avoid iOS background GPU termination and `30–60 MB` Jetsam `SIGKILL`.
+- [ ] **Opt-In In-App Model Downloader, RAM Recommendation & SHA-256 Integrity (`P0`, Amended `DEC-006` / `DEC-021`):**
+  - Explicit, user-triggered `URLSession` download of pinned, SHA-256-verified `.gguf` weights into `Application Support/openring/models/` (`isExcludedFromBackup = true`; strictly zero telemetry and zero biometric egress).
+  - Detect RAM via `ProcessInfo.processInfo.physicalMemory` and recommend between two tiers in a Local AI Model Manager UI (`Model Not Installed` state, download progress, SHA-256 badge, load/unload controls):
+    - **Standard (`~2.02 GB`):** `Llama-3.2-3B-Instruct-Q4_K_M.gguf` — recommended for **8 GB+ iPhones** (with `com.apple.developer.kernel.increased-memory-limit`).
+    - **Compact (`~0.80 GB`):** `Llama-3.2-1B-Instruct-Q4_K_M.gguf` — recommended for **4–6 GB iPhones**.
+  - Pin SHA-256 checksums in [`scripts/download_model.sh`](scripts/download_model.sh) (`curl -fL` + `shasum -a 256`) and streaming `CryptoKit.SHA256` verification before `loadModel`.
+  - Wire `LlamaCppBackend` in [`OpenRingApp.swift`](Sources/OpenRingApp/OpenRingApp.swift) and profile peak RSS & latency (`< 5 s`) on physical hardware.
+- [ ] **Prompt Baseline Accuracy (`P1`):** Pass the *pre-night* `priorEvaluation` EMA baseline in [`PromptBuilder.swift`](Sources/OpenRingAI/Prompt/PromptBuilder.swift) / `LLMInferenceService` so prompt deltas match `computeReadinessScore`.
+
+---
+
+## Phase D — `v1.0` Production Hardening, Background Sync & Sideload Release
+*Closes remaining Phase 8 NFR, security, and sideload release gates (`~1–1.5 weeks`).*
+
+- [ ] **Full `willRestoreState` Background BLE Sync (`P1`, `FR-BLE-02`):**
+  - Complete `centralManager(_:willRestoreState:)` handoff in [`BLEEngine.swift`](Sources/OpenRingCore/Engine/BLEEngine.swift) to re-attach `activePeripheral`, rediscover characteristics, authenticate, run a bounded `< 30 s` incremental drain using our **non-destructive client-side incremental cursor**, flush SQLite, and stay within `30–60 MB` background RAM.
+  - Measure 24h BLE battery drain (`<= 3%/24h` NFR) and harden [`PacketReassemblyEngine.swift`](Sources/OpenRingCore/Engine/PacketReassemblyEngine.swift) with max buffer cap + desync recovery + `0x25`-gated `provisionAuthKey`.
+- [ ] **Native Apple Encryption at Rest & Scale Verification (`P0`, `FR-DAT-01`, `DEC-021`):**
+  - Enable hardware AES-256 encryption at rest via **`SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN`** (`sqlite3_open_v2`) + `FileProtectionType.completeUnlessOpen` on the `openring/` directory in [`DatabaseService.swift`](Sources/OpenRingStorage/DatabaseService.swift) (zero external deps per `DEC-015`, writable during locked-screen background syncs).
+  - Run the 100,000-sample on-disk WAL benchmark and verify `< 250 MB/yr` growth with raw-log pruning.
+- [ ] **Sideload `v1.0` Packaging, App Icon & Zero-Telemetry Audit (`P0`, `DEC-021`):**
+  - Add `Assets.xcassets` + 1024×1024 **`AppIcon`**, clean `UILaunchScreen`, `OpenRing.entitlements` (`com.apple.developer.kernel.increased-memory-limit`), `$(MARKETING_VERSION)` / `$(CURRENT_PROJECT_VERSION)` in [`Info.plist`](Sources/OpenRingApp/Info.plist), untracked local `.xcconfig` for `DEVELOPMENT_TEAM`, and iOS Simulator `.xctestplan` / `XCUITest` smoke tests.
+  - Complete biometric zero-egress audit (verifying `URLSession` is strictly confined to the opt-in `.gguf` downloader) and update `networkPostureDetail`.
+  - Review real Llama-3.2 coaching outputs, non-diagnostic wellness disclaimers (`DEC-005`), and GPLv3 attribution (`DEC-014`). *(App Store submission gates — `PrivacyInfo.xcprivacy`, `ITSAppUsesNonExemptEncryption`, App Store 1.4.1 review — are deferred post-`v1.0`.)*
+
+---
+
+## Phase E — `v2.0` Post-1.0 Roadmap (`DEC-001`, `DEC-004`, `DEC-012`, `DEC-018`, `DEC-021`)
+- [ ] **Opt-In Same-Tier Model Updater:** Enhance the in-app `.gguf` downloader to check for and update to a newer similarly-sized model (`~2 GB` Standard or `~0.8 GB` Compact tier) when available (opt-in user-triggered, pinned SHA-256, zero biometric egress).
+- [ ] **Custom Model Import:** User-swappable custom GGUF models via iOS Files app (`Gemma-2-2B-IT`, future edge models).
+- [ ] **5th Tab — Workout Tracking:** Live HR zone streaming via `0x22` feature mode + workout sessions.
+- [ ] **Distribution & Platforms:** Optional Apple App Store submission (`PrivacyInfo.xcprivacy`, `ITSAppUsesNonExemptEncryption`, App Store 1.4.1 review), iPad adaptive `NavigationSplitView` / macOS companion build, and Android native port.
+
+---
+
+## Locked-In Architectural & Product Decisions (`DEC-021` / Amended `DEC-006`)
+
+| Area | Locked-In Decision |
+|---|---|
+| **Edge AI Model Delivery & RAM Tiers** | **Amended `DEC-006`:** Strict zero-telemetry biometric air-gap + explicit, user-triggered in-app `.gguf` download only (`Application Support/openring/models/`, `isExcludedFromBackup = true`, SHA-256 verified). Recommend **Standard (`~2.02 GB` `Llama-3.2-3B-Instruct-Q4_K_M`, 8 GB+ iPhones + `increased-memory-limit`)** or **Compact (`~0.80 GB` `Llama-3.2-1B-Instruct-Q4_K_M`, 4–6 GB iPhones)** via `ProcessInfo.physicalMemory`. |
+| **`v2.0` Model Updater** | Enhance the in-app downloader in **`v2.0`** to discover and update to a newer similarly-sized model when available (opt-in, pinned SHA-256, zero biometric egress). |
+| **SQLite Encryption at Rest** | Native Apple **`SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN`** + `FileProtectionType.completeUnlessOpen` (hardware AES-256, zero external deps per `DEC-015`, background-sync compatible). |
+| **Ring Flash Sync Strategy** | Keep `v0.2`'s **non-destructive client-side incremental cursor** (`UserDefaults` per-page checkpoint + `0x13` reboot guard) in `v1.0`; do not mutate/clear ring flash pointers. |
+| **`v1.0` Distribution & Branding** | Target **open-source Xcode sideload** for `v1.0` (App Store submission deferred post-`v1.0`), **with `Assets.xcassets` + 1024×1024 `AppIcon`**. |
+| **Settings UX** | Decluttered **Tab 4: Settings** (`My Oura Ring`, `Edge AI Engine`, `Preferences` with `°F`/`°C`, `About OpenRing`, and `Advanced Options` sub-screen for AES-128 keys/`0x24`, Data Export, Full Re-Sync, Diagnostics/Raw Inspector, and SQLite WAL stats/pruning) — **implemented in Phase B**. |

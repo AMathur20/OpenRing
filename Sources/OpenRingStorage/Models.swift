@@ -11,6 +11,8 @@ public struct RawIngestionRecord: Codable, Sendable, Equatable, Identifiable {
     public let sequenceId: Int
     public let framePayload: Data
     public let hexPayload: String
+    /// Original ring clock timestamp in deciseconds (persisted in `v3_storage_hardening` for lossless deduplication).
+    public let ringTimestampDecisec: Int64?
 
     /// Backwards-compatible alias for `receivedTimestampMs`.
     public var receivedTimestamp: Int64 { receivedTimestampMs }
@@ -22,7 +24,8 @@ public struct RawIngestionRecord: Codable, Sendable, Equatable, Identifiable {
         packetType: UInt8,
         sequenceId: Int,
         hexPayload: String,
-        framePayload: Data = Data()
+        framePayload: Data = Data(),
+        ringTimestampDecisec: Int64? = nil
     ) {
         self.id = id
         self.receivedTimestampMs = receivedTimestampMs
@@ -30,6 +33,7 @@ public struct RawIngestionRecord: Codable, Sendable, Equatable, Identifiable {
         self.sequenceId = sequenceId
         self.framePayload = framePayload
         self.hexPayload = hexPayload
+        self.ringTimestampDecisec = ringTimestampDecisec
     }
 
     /// Backwards-compatible initializer accepting `Int` packetType and binary `Data` payload.
@@ -38,7 +42,8 @@ public struct RawIngestionRecord: Codable, Sendable, Equatable, Identifiable {
         receivedTimestamp: Int64,
         packetType: Int,
         sequenceId: Int,
-        framePayload: Data
+        framePayload: Data,
+        ringTimestampDecisec: Int64? = nil
     ) {
         self.id = id ?? 0
         self.receivedTimestampMs = receivedTimestamp
@@ -46,6 +51,7 @@ public struct RawIngestionRecord: Codable, Sendable, Equatable, Identifiable {
         self.sequenceId = sequenceId
         self.framePayload = framePayload
         self.hexPayload = Self.formatHexPreview(framePayload, maxBytes: 32)
+        self.ringTimestampDecisec = ringTimestampDecisec
     }
 
     /// Formats up to `maxBytes` of raw payload bytes as a space-separated lowercase hex preview.
@@ -266,5 +272,47 @@ public struct DailyEvaluationRecord: Codable, Sendable, Equatable, Identifiable 
         self.aiSynthesisMarkdown = aiSynthesisMarkdown
         self.aiModelTag = aiModelTag
         self.generatedAt = generatedAt
+    }
+}
+
+/// Aggregated daytime biometric and skin-temperature summary for a local calendar date,
+/// excluding timestamps that fall within any overlapping sleep episodes.
+public struct DaytimeBiometricsSummary: Sendable, Equatable {
+    public let dateString: String
+    public let sampleCount: Int
+    public let latestHeartRateBpm: Double?
+    public let averageHeartRateBpm: Double?
+    public let minHeartRateBpm: Double?
+    public let maxHeartRateBpm: Double?
+    public let averageRmssdMs: Double?
+    public let latestTemperatureCelsius: Double?
+    public let temperatureSampleCount: Int
+    public let latestSampleTimestampMs: Int64?
+    public let samples: [BiometricSampleRecord]
+
+    public init(
+        dateString: String,
+        sampleCount: Int,
+        latestHeartRateBpm: Double?,
+        averageHeartRateBpm: Double?,
+        minHeartRateBpm: Double?,
+        maxHeartRateBpm: Double?,
+        averageRmssdMs: Double?,
+        latestTemperatureCelsius: Double?,
+        temperatureSampleCount: Int,
+        latestSampleTimestampMs: Int64?,
+        samples: [BiometricSampleRecord]
+    ) {
+        self.dateString = dateString
+        self.sampleCount = sampleCount
+        self.latestHeartRateBpm = latestHeartRateBpm
+        self.averageHeartRateBpm = averageHeartRateBpm
+        self.minHeartRateBpm = minHeartRateBpm
+        self.maxHeartRateBpm = maxHeartRateBpm
+        self.averageRmssdMs = averageRmssdMs
+        self.latestTemperatureCelsius = latestTemperatureCelsius
+        self.temperatureSampleCount = temperatureSampleCount
+        self.latestSampleTimestampMs = latestSampleTimestampMs
+        self.samples = samples
     }
 }

@@ -29,6 +29,7 @@ public actor SyncCoordinator {
 
     private var fallbackAnchorRingDeciseconds: UInt32? = nil
     private var fallbackAnchorUnixSeconds: UInt32? = nil
+    private var hasInitializedSequenceId: Bool = false
 
     private let streamFlushDebounceNanoseconds: UInt64
     private let streamBatchSize: Int
@@ -171,7 +172,17 @@ public actor SyncCoordinator {
         _ = try await ingestSingleEvent(event, evaluateImmediately: true)
     }
 
+    private func ensureSequenceIdInitialized() async throws {
+        guard !hasInitializedSequenceId else { return }
+        let maxSeq = try await database.fetchMaxRawSequenceId()
+        if maxSeq >= 0 {
+            eventsProcessedCount = max(eventsProcessedCount, maxSeq + 1)
+        }
+        hasInitializedSequenceId = true
+    }
+
     private func ingestSingleEvent(_ event: RingEvent, evaluateImmediately: Bool) async throws -> String? {
+        try await ensureSequenceIdInitialized()
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
 
         // 1. Update timeSync anchor if applicable before resolving timestamp
@@ -184,7 +195,8 @@ public actor SyncCoordinator {
             receivedTimestamp: nowMs,
             packetType: Int(event.tag),
             sequenceId: eventsProcessedCount,
-            framePayload: event.rawBody
+            framePayload: event.rawBody,
+            ringTimestampDecisec: Int64(event.timestampDeciseconds)
         )
         try await database.saveRawPacket(rawRecord)
 
@@ -238,17 +250,18 @@ public actor SyncCoordinator {
 
         case .sleepPhases(let stages):
             guard !stages.isEmpty else { break }
-            let existing = try await database.fetchLatestSleepEpisode()
+            let packetEndMs = baseTimestampMs + Int64(stages.count) * SleepSessionAccumulator.intervalMs
+            let overlapping = try await database.fetchSleepEpisodesOverlapping(
+                from: baseTimestampMs - SleepSessionAccumulator.contiguityGapMs,
+                to: packetEndMs + SleepSessionAccumulator.contiguityGapMs
+            )
             var accumulator: SleepSessionAccumulator
 
-            if let existing = existing {
-                let existingAcc = SleepSessionAccumulator(from: existing)
-                if existingAcc.isContiguous(with: baseTimestampMs, stageCount: stages.count) {
-                    accumulator = existingAcc
-                    accumulator.merge(baseTimestampMs: baseTimestampMs, stages: stages)
-                } else {
-                    accumulator = SleepSessionAccumulator(baseTimestampMs: baseTimestampMs, stages: stages)
-                }
+            if let match = overlapping.last(where: {
+                SleepSessionAccumulator(from: $0).isContiguous(with: baseTimestampMs, stageCount: stages.count)
+            }) {
+                accumulator = SleepSessionAccumulator(from: match)
+                accumulator.merge(baseTimestampMs: baseTimestampMs, stages: stages)
             } else {
                 accumulator = SleepSessionAccumulator(baseTimestampMs: baseTimestampMs, stages: stages)
             }
@@ -282,6 +295,7 @@ public actor SyncCoordinator {
     /// per contiguous session, evaluating each session ONCE, and emitting a `SyncCompletionEvent`.
     public func processEvents(_ events: [RingEvent]) async throws {
         guard !events.isEmpty else { return }
+        try await ensureSequenceIdInitialized()
 
         // 1. Pre-scan batch for the earliest valid 0x42 timeSync anchor so even preceding events get accurate dates
         for event in events {
@@ -291,12 +305,38 @@ public actor SyncCoordinator {
             }
         }
 
-        // 2. Seed sleep session accumulator from latest persisted episode (supports paginated 0x10 syncs)
-        let latestExistingEpisode = try await database.fetchLatestSleepEpisode()
+        // 2. Seed sleep session accumulators with ALL existing episodes overlapping incoming sleep packets
+        //    (supports multi-night Full Re-Syncs and micro-batched pagination without splitting older nights)
+        var minSleepTs: Int64? = nil
+        var maxSleepEndTs: Int64? = nil
+        var scanRingAnchor = anchorRingDeciseconds
+        var scanUnixAnchor = anchorUnixSeconds
+        for event in events {
+            if case .timeSync(let unixSeconds) = event.payload, unixSeconds > 0 {
+                scanRingAnchor = event.timestampDeciseconds
+                scanUnixAnchor = unixSeconds
+            }
+            if case .sleepPhases(let stages) = event.payload, !stages.isEmpty {
+                let ts: Int64
+                if let r = scanRingAnchor, let u = scanUnixAnchor {
+                    ts = event.anchoredTimestampMs(anchorRingDeciseconds: r, anchorUnixSeconds: u)
+                } else {
+                    ts = resolveTimestampMs(for: event)
+                }
+                let endTs = ts + Int64(stages.count) * SleepSessionAccumulator.intervalMs
+                minSleepTs = minSleepTs.map { min($0, ts) } ?? ts
+                maxSleepEndTs = maxSleepEndTs.map { max($0, endTs) } ?? endTs
+            }
+        }
+
         var sleepAccumulators: [SleepSessionAccumulator] = []
         var modifiedAccumulatorIndices: Set<Int> = []
-        if let existing = latestExistingEpisode {
-            sleepAccumulators.append(SleepSessionAccumulator(from: existing))
+        if let minTs = minSleepTs, let maxEnd = maxSleepEndTs {
+            let overlappingEpisodes = try await database.fetchSleepEpisodesOverlapping(
+                from: minTs - SleepSessionAccumulator.contiguityGapMs,
+                to: maxEnd + SleepSessionAccumulator.contiguityGapMs
+            )
+            sleepAccumulators = overlappingEpisodes.map { SleepSessionAccumulator(from: $0) }
         }
 
         var rawPackets: [RawIngestionRecord] = []
@@ -322,7 +362,8 @@ public actor SyncCoordinator {
                 receivedTimestamp: batchNowMs,
                 packetType: Int(event.tag),
                 sequenceId: sequenceCounter,
-                framePayload: event.rawBody
+                framePayload: event.rawBody,
+                ringTimestampDecisec: Int64(event.timestampDeciseconds)
             ))
             sequenceCounter += 1
 

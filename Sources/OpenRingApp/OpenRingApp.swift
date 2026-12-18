@@ -5,22 +5,29 @@ import OpenRingAI
 import OpenRingUI
 #if canImport(UIKit)
 import UIKit
+#elseif canImport(AppKit)
+import AppKit
 #endif
 
 /// OpenRing iOS & macOS Application Entry Point (DEC-001, DEC-018).
 @main
 struct OpenRingApp: App {
 
+    private struct CoreSubsystem {
+        let database: DatabaseService
+        let bleEngine: BLEEngine
+        let syncCoordinator: SyncCoordinator
+        let evaluationEngine: DailyEvaluationEngine
+        let inferenceService: LLMInferenceService
+    }
+
     @Environment(\.scenePhase) private var scenePhase
 
     // Core Actors & Services
     private let diagnosticLogger: DiagnosticLogger
     private let keyStore: KeychainAuthKeyStore
-    private let database: DatabaseService
-    private let bleEngine: BLEEngine
-    private let syncCoordinator: SyncCoordinator
-    private let evaluationEngine: DailyEvaluationEngine
-    private let inferenceService: LLMInferenceService
+    private let subsystem: CoreSubsystem?
+    private let databaseInitError: String?
 
     init() {
         let logger = DiagnosticLogger.shared
@@ -32,7 +39,6 @@ struct OpenRingApp: App {
         do {
             // 1. Initialize SQLite Database in WAL mode with shared diagnostic logging
             let db = try DatabaseService(inMemory: false, logger: logger)
-            self.database = db
 
             // 2. Load persisted 16-byte AES-128 key from Keychain, falling back gracefully if unavailable
             let authKey: Data
@@ -61,20 +67,17 @@ struct OpenRingApp: App {
                 syncCursorDefaultsKey: "org.openring.ble.lastSyncedRingTimestamp",
                 lastRingUUIDDefaultsKey: "org.openring.ble.lastRingUUID"
             )
-            self.bleEngine = ble
 
             // 3. Initialize Daily Evaluation Engine & Sync Coordinator
             let evalEngine = DailyEvaluationEngine(database: db)
-            self.evaluationEngine = evalEngine
 
             let coordinator = SyncCoordinator(
                 database: db,
                 evaluationEngine: evalEngine,
                 logger: logger
             )
-            self.syncCoordinator = coordinator
 
-            // 4. Initialize Honest Simulated Edge AI Backend for v0.1-testable (Phase 6B defers llama.cpp)
+            // 4. Initialize Honest Simulated Edge AI Backend (Phase 6B defers llama.cpp)
             let backend = MockInferenceBackend(isLoadedInitially: true)
             let infService = LLMInferenceService(
                 backend: backend,
@@ -82,64 +85,147 @@ struct OpenRingApp: App {
                 isForeground: true,
                 logger: logger
             )
-            self.inferenceService = infService
 
-            logger.logAsync(.app, level: .info, "Initialized OpenRing v0.1-testable with MockInferenceBackend")
+            self.subsystem = CoreSubsystem(
+                database: db,
+                bleEngine: ble,
+                syncCoordinator: coordinator,
+                evaluationEngine: evalEngine,
+                inferenceService: infService
+            )
+            self.databaseInitError = nil
+
+            logger.logAsync(.app, level: .info, "Initialized OpenRing core subsystem with MockInferenceBackend")
 
             // 5. Connect BLE event stream to SyncCoordinator immediately before BLE events arrive
             Task {
                 await coordinator.startSync(from: ble.events)
             }
         } catch {
-            fatalError("Failed to initialize OpenRing core subsystem: \(error)")
+            self.subsystem = nil
+            self.databaseInitError = error.localizedDescription
+            logger.logAsync(.app, level: .error, "Failed to initialize OpenRing SQLite database: \(error.localizedDescription)")
         }
     }
 
     var body: some Scene {
         WindowGroup {
-            MainTabView(
-                database: database,
-                bleEngine: bleEngine,
-                inferenceService: inferenceService,
-                syncCoordinator: syncCoordinator,
-                keyStore: keyStore,
-                diagnosticLogger: diagnosticLogger
-            )
-            .task {
-                // Initialize CBCentralManager on startup so iOS prompts for Bluetooth permission
-                await bleEngine.start()
-                _ = await bleEngine.reconnectLastRing()
-                await inferenceService.setForeground(scenePhase == .active)
-            }
-            .onChange(of: scenePhase) { _, newPhase in
-                let isForeground = (newPhase == .active)
-                Task {
-                    await diagnosticLogger.log(
-                        .app,
-                        level: .info,
-                        "ScenePhase changed to \(String(describing: newPhase)) (isForeground=\(isForeground))"
-                    )
-                    await inferenceService.setForeground(isForeground)
-                    if isForeground {
-                        _ = await bleEngine.reconnectLastRing()
+            if let subsystem {
+                MainTabView(
+                    database: subsystem.database,
+                    bleEngine: subsystem.bleEngine,
+                    inferenceService: subsystem.inferenceService,
+                    syncCoordinator: subsystem.syncCoordinator,
+                    keyStore: keyStore,
+                    diagnosticLogger: diagnosticLogger
+                )
+                .task {
+                    // Initialize CBCentralManager on startup so iOS prompts for Bluetooth permission
+                    await subsystem.bleEngine.start()
+                    _ = await subsystem.bleEngine.reconnectLastRing()
+                    await subsystem.inferenceService.setForeground(scenePhase == .active)
+                }
+                .onChange(of: scenePhase) { _, newPhase in
+                    let isForeground = (newPhase == .active)
+                    Task {
+                        await diagnosticLogger.log(
+                            .app,
+                            level: .info,
+                            "ScenePhase changed to \(String(describing: newPhase)) (isForeground=\(isForeground))"
+                        )
+                        await subsystem.inferenceService.setForeground(isForeground)
+                        if isForeground {
+                            _ = await subsystem.bleEngine.reconnectLastRing()
+                        }
                     }
                 }
-            }
-            #if canImport(UIKit)
-            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
-                Task {
-                    await diagnosticLogger.log(
-                        .app,
-                        level: .warning,
-                        "Received iOS didReceiveMemoryWarningNotification; unloading AI model"
-                    )
-                    await inferenceService.unloadModel()
+                #if canImport(UIKit)
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                    Task {
+                        await diagnosticLogger.log(
+                            .app,
+                            level: .warning,
+                            "Received iOS didReceiveMemoryWarningNotification; unloading AI model"
+                        )
+                        await subsystem.inferenceService.unloadModel()
+                    }
                 }
+                #endif
+                #if os(macOS)
+                .frame(minWidth: 700, minHeight: 600)
+                #endif
+            } else {
+                DatabaseRecoveryView(errorMessage: databaseInitError ?? "Unknown SQLite initialization failure.")
+                    #if os(macOS)
+                    .frame(minWidth: 500, minHeight: 400)
+                    #endif
             }
-            #endif
-            #if os(macOS)
-            .frame(minWidth: 700, minHeight: 600)
-            #endif
         }
+    }
+}
+
+private struct DatabaseRecoveryView: View {
+    let errorMessage: String
+    @State private var copiedError: Bool = false
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 18) {
+                Image(systemName: "externaldrive.badge.exclamationmark")
+                    .font(.system(size: 52))
+                    .foregroundColor(Theme.critical)
+
+                Text("Local Storage Unavailable")
+                    .font(.title2)
+                    .fontWeight(.bold)
+                    .foregroundColor(.primary)
+
+                Text("OpenRing could not open its local SQLite WAL database. Your biometric data remains strictly on this device and was not transmitted anywhere.")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 12)
+
+                Text(errorMessage)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundColor(Theme.critical)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Theme.critical.opacity(0.1))
+                    .cornerRadius(10)
+                    .textSelection(.enabled)
+
+                Button {
+                    copyError()
+                    copiedError = true
+                } label: {
+                    Label(copiedError ? "Error Details Copied" : "Copy Error Details", systemImage: "doc.on.doc")
+                        .font(.subheadline)
+                        .fontWeight(.semibold)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(Theme.nominal)
+                        .foregroundColor(.white)
+                        .cornerRadius(12)
+                }
+
+                Text("Try restarting OpenRing or checking available device storage. If the issue persists after an OS update, reinstalling the app recreates the local store.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            .padding(24)
+            .background(Theme.background.ignoresSafeArea())
+            .navigationTitle("OpenRing Recovery")
+        }
+    }
+
+    private func copyError() {
+        #if canImport(UIKit)
+        UIPasteboard.general.string = errorMessage
+        #elseif canImport(AppKit)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(errorMessage, forType: .string)
+        #endif
     }
 }
