@@ -1,11 +1,14 @@
 # Xcode & Swift
 .build/
 DerivedData/
+.swift-version
+.swiftpm/
 *.xcodeproj/xcuserdata/
-*.xcodeproj/project.xcworkspace/xcuserdata/
+*.xcodeproj/project.xcworkspace/
 *.xcworkspace/xcuserdata/
-.swiftpm/xcode/package.xcworkspace/xcuserdata/
-.swiftpm/configuration/registries.json
+
+# Local Tooling / Installers
+*.pkg
 
 # App / Model Artifacts
 *.gguf
