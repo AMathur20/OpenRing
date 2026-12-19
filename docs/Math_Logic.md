@@ -14,16 +14,16 @@ This document separates OpenRing's **currently shipped `v0.3.1.1` (`DEC-016`) fo
 3. **14-Day Rolling EMA (`alpha = 2 / 15`):** Standard sports-science approach (e.g., Plews et al. on rolling HRV baselines) — judging recovery relative to your own rolling baseline rather than population averages.
 
 ### 1.2 OpenRing `v0.3.1.1` Heuristic Weights (Shipped Code)
-* **Readiness Score ([`SignalProcessor.swift`](Sources/OpenRingCore/DSP/SignalProcessor.swift)):**
+* **Readiness Score ([`SignalProcessor.swift`](../Sources/OpenRingCore/DSP/SignalProcessor.swift)):**
   $$S_{\text{readiness}} = 100 - \left(0.35 \cdot \Delta\text{RHR} + 0.35 \cdot \Delta\text{HRV} + 0.15 \cdot \Delta\text{Temp} + 0.15 \cdot (100 - E_{\text{sleep}})\right)$$
   * Only penalizes **elevated** RHR (`> baseline`, no deadband), **suppressed** HRV (`< baseline`), **elevated** temperature (`> +0.50 °C` at `10 pts / 0.10 °C`), and sleep efficiency `< 100%`.
-* **Sleep Score (`DEC-016`, [`SignalProcessor.swift`](Sources/OpenRingCore/DSP/SignalProcessor.swift)):**
+* **Sleep Score (`DEC-016`, [`SignalProcessor.swift`](../Sources/OpenRingCore/DSP/SignalProcessor.swift)):**
   $$S_{\text{sleep}} = P_{\text{duration}} + P_{\text{efficiency}} + P_{\text{deep}} + P_{\text{rem}}$$
   * **Duration (`35 pts`):** linear up to `7 h` (`420 min`).
   * **Efficiency (`30 pts`):** linear up to `85%`.
   * **Deep (`20 pts`):** linear up to `90 min`.
   * **REM (`15 pts`):** linear up to `90 min`.
-* **Heuristic Sleep Stages Fallback (`DEC-011` / `DEC-022`, [`SignalProcessor.swift`](Sources/OpenRingCore/DSP/SignalProcessor.swift)):**
+* **Heuristic Sleep Stages Fallback (`DEC-011` / `DEC-022`, [`SignalProcessor.swift`](../Sources/OpenRingCore/DSP/SignalProcessor.swift)):**
   * Used only when hardware `0x5A`/`0x4B`/`0x4E` hypnograms are absent. Open threshold heuristic on motion (`madTmean / 200.0`) + HR vs. nocturnal median (`motion > 0.30 → Awake`; `HR <= 0.95×median & motion < 0.05 → Deep`; `HR > 1.05×median & motion < 0.15 → REM`; else `Light`).
 
 ---
@@ -110,6 +110,6 @@ Readiness (`v0.3.2`) aligns into three transparent physiological pillars with **
 ---
 
 ### 2.3 Planned Code & Storage Touchpoints (`v0.3.2` — Post-Capture)
-* **`OpenRingCore` ([`SignalProcessor.swift`](Sources/OpenRingCore/DSP/SignalProcessor.swift), [`EventPayloads.swift`](Sources/OpenRingCore/Decoders/EventPayloads.swift)):** Add 7-contributor Sleep Score struct & curve functions, Recovery Index (`t_minHR` → wake) calculator, RHR deadband, two-sided temp curve, dual-window EMA helpers (`α_14`, `α_60`), and verified `0x58` decoder struct.
-* **`OpenRingStorage` ([`DatabaseService.swift`](Sources/OpenRingStorage/DatabaseService.swift), [`DailyEvaluationEngine.swift`](Sources/OpenRingStorage/DailyEvaluationEngine.swift), [`Models.swift`](Sources/OpenRingStorage/Models.swift)):** Additive `v4` SQLite migration for 60-day slow EMA baselines (`hrvBaseline60d`, `sleepDurationBaseline14d`, `sleepDurationBaseline60d`, `rhrBaseline60d`, `respiratoryRateBaseline`) + per-contributor breakdown fields; lossless launch reprocess (`v3`) preserving per-day AI syntheses.
+* **`OpenRingCore` ([`SignalProcessor.swift`](../Sources/OpenRingCore/DSP/SignalProcessor.swift), [`EventPayloads.swift`](../Sources/OpenRingCore/Decoders/EventPayloads.swift)):** Add 7-contributor Sleep Score struct & curve functions, Recovery Index (`t_minHR` → wake) calculator, RHR deadband, two-sided temp curve, dual-window EMA helpers (`α_14`, `α_60`), and verified `0x58` decoder struct.
+* **`OpenRingStorage` ([`DatabaseService.swift`](../Sources/OpenRingStorage/DatabaseService.swift), [`DailyEvaluationEngine.swift`](../Sources/OpenRingStorage/DailyEvaluationEngine.swift), [`Models.swift`](../Sources/OpenRingStorage/Models.swift)):** Additive `v4` SQLite migration for 60-day slow EMA baselines (`hrvBaseline60d`, `sleepDurationBaseline14d`, `sleepDurationBaseline60d`, `rhrBaseline60d`, `respiratoryRateBaseline`) + per-contributor breakdown fields; lossless launch reprocess (`v3`) preserving per-day AI syntheses.
 * **`OpenRingUI`:** Surface contributor breakdowns and `85/70/60` tier badges across Readiness & Sleep views.

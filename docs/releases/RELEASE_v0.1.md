@@ -50,7 +50,7 @@
 * **Simulated Backend (`MockInferenceBackend`, `simulated-mock-v0.1`):** Runs offline with live `AsyncStream<String>` token streaming, explicitly labeled in the UI as **`"Simulated AI (Mock Backend — On-Device llama.cpp Deferred)"`**.
 * **Non-Diagnostic Prompt Pipeline (`PromptBuilder`, `DEC-005`, `DEC-012`):** Formats the Llama-3.2 instruct prompt with a biometric table (including Sleep Efficiency and graceful `episode == nil` handling) enforcing a 3-paragraph, `<140`-word sports-physiology structure with FDA SaMD disclaimers.
 * **Foreground Jetsam Defense & Lifecycle Safety (`LLMInferenceService`, `DEC-007`, `DEC-017`):** Blocks both `loadModel(at:)` and generation when backgrounded, forwards `@Environment(\.scenePhase)` and iOS memory warnings from `OpenRingApp`, recovers cleanly from thrown errors without deadlocking `isBusy`, fetches date-matched sleep episodes, and commits SQLite records before finishing the token stream.
-* **Deferred Phase 6B Runtime (`LlamaCppBackend`):** Scaffold stub prepared for future `llama.cpp` + Metal GPU integration with `Llama-3.2-3B-Instruct-Q4_K_M.gguf` (`~2.02 GB` via [`scripts/download_model.sh`](scripts/download_model.sh)).
+* **Deferred Phase 6B Runtime (`LlamaCppBackend`):** Scaffold stub prepared for future `llama.cpp` + Metal GPU integration with `Llama-3.2-3B-Instruct-Q4_K_M.gguf` (`~2.02 GB` via [`scripts/download_model.sh`](../../scripts/download_model.sh)).
 
 ### 5. Native SwiftUI Presentation Layer (`OpenRingUI` & `OpenRingApp`)
 * **Modular Library Architecture (`DEC-018`):** Presentation isolated in `OpenRingUI` with thin `OpenRingApp` entry point and adaptive Light/Dark `Theme`.
@@ -116,8 +116,7 @@ Verified under **Swift `6.4.2` (`-swift-version 6`)** with **0 errors and 0 warn
 
 ## Getting Started & Validation
 
-1. **Structured Validation Suite (`T5`):** Follow [**`TEST_VALIDATION_GUIDE.md`**](TEST_VALIDATION_GUIDE.md) for the complete macOS automated/mock and physical iPhone + Oura Ring Gen 3 test cases and triage templates.
-2. **Physical Ring Deployment Guide:** Follow [**`TESTING_WITH_RING.md`**](TESTING_WITH_RING.md) to build and deploy `OpenRing.xcodeproj` to your iPhone (no `.gguf` download required).
+1. **Testing, Mock & Physical Ring Deployment Guide:** Follow [**`docs/TESTING.md`**](../TESTING.md) *(consolidated from earlier `TEST_VALIDATION_GUIDE.md` & `TESTING_WITH_RING.md`)* for macOS automated/mock tests and deploying `OpenRing.xcodeproj` to your iPhone (no `.gguf` download required).
 3. **Run the Virtual BLE Ring on macOS:**
    ```bash
    swiftc -swift-version 6 -module-cache-path .build/cache -I .build -L .build \

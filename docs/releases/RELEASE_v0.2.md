@@ -99,5 +99,4 @@ Verified under **Xcode 27.3 / Swift `6.4.4`** (`-swift-version 6`, `SWIFT_STRICT
 
 ## Getting Started & Validation
 
-1. **Structured Validation Suite (`T5`):** Follow [**`TEST_VALIDATION_GUIDE.md`**](TEST_VALIDATION_GUIDE.md) for the updated `v0.2-testable` macOS automated/mock and physical iPhone + Oura Ring Gen 3 test cases.
-2. **Physical Ring Deployment Guide:** Follow [**`TESTING_WITH_RING.md`**](TESTING_WITH_RING.md) to deploy `OpenRing.xcodeproj` to your iPhone (no `.gguf` download required).
+1. **Testing, Mock & Physical Ring Deployment Guide:** Follow [**`docs/TESTING.md`**](../TESTING.md) *(consolidated from earlier `TEST_VALIDATION_GUIDE.md` & `TESTING_WITH_RING.md`)* for macOS automated/mock tests and deploying `OpenRing.xcodeproj` to your iPhone (no `.gguf` download required).

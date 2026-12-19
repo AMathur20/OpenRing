@@ -15,7 +15,7 @@
 **OpenRing `v0.3.1.1` (`0.3.1.1`, build `6`)** cracks the real Oura Ring Gen 3 (`fw 2.10.4`) post-wake hardware hypnogram stream (`0x5A` + `0x76`) captured live on hardware, eliminates two real-world telemetry bugs discovered in overnight/daytime captures (`88h 40m` noon-anchored sleep duration explosion and `589 ms` daytime HRV artifact spike), ships a lossless `v2` automatic launch heal for existing local SQLite databases, and moves ring hardware controls into a clean dedicated **`RingConnectionView`** sub-page in Settings (`DEC-023`).
 
 > [!NOTE]
-> **Scope Transparency (`v0.3.1.1` vs. Upcoming Milestones — see [`ROADMAP.md`](ROADMAP.md)):**
+> **Scope Transparency (`v0.3.1.1` vs. Upcoming Milestones — see [`ROADMAP.md`](../ROADMAP.md)):**
 > - **Edge AI:** Continues running the offline simulated backend (`MockInferenceBackend`, tag `simulated-mock-v0.1`), explicitly labeled in the UI as `"Simulated AI (Mock Backend — On-Device llama.cpp Deferred)"`. No `.gguf` download is required to build or deploy in Xcode. Real on-device `llama.cpp` + Metal GPU inference with an opt-in, RAM-recommended in-app `.gguf` downloader is **next up in `v0.4` (Phase 6B)**.
 > - **`v1.0` Hardening & Future Milestones:** Background `willRestoreState` BLE sync, native Apple `SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN` encryption, and `Assets.xcassets`/`AppIcon` follow in **`v1.0`**, with **Daily Steps Counter** in **`v2.0`** and opt-in **Write to Apple Health (HealthKit)** in **`v3.0`**.
 

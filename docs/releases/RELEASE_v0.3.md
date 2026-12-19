@@ -18,7 +18,7 @@
 **OpenRing `v0.3` (`0.3.0`)** delivers both **Phase A (`v0.2.1` Quick Hardening)** and **Phase B (`v0.3` Core UX, Storage Hardening, Settings Declutter & CI)** on top of `v0.2-testable`. It transforms OpenRing from a single-day BLE tester into a polished, daily-driver local-first Oura Ring client with strict FIFO BLE framing, deduplicated SQLite WAL storage, historical date navigation, 7d/14d/30d trend charts, live daytime HR and skin temperature vitals, default US `°F`/`°C` temperature units, a streamlined Settings hub with **Advanced Options** and 3-step **Pairing Onboarding**, dual Swift `6.1.2`/`6.4.4` build parity, and automated GitHub Actions CI.
 
 > [!NOTE]
-> **Scope Transparency (`v0.3` vs. Upcoming Milestones — see [`ROADMAP.md`](ROADMAP.md)):**
+> **Scope Transparency (`v0.3` vs. Upcoming Milestones — see [`ROADMAP.md`](../ROADMAP.md)):**
 > - **Edge AI:** Continues running the offline simulated backend (`MockInferenceBackend`, tag `simulated-mock-v0.1`), explicitly labeled in the UI as `"Simulated AI (Mock Backend — On-Device llama.cpp Deferred)"`. No `.gguf` download is required to build or deploy in Xcode. Real on-device `llama.cpp` + Metal GPU inference with an opt-in, RAM-recommended in-app downloader arrives in **`v0.4` (Phase 6B)**.
 > - **Overnight Decoders & `v1.0` Hardening:** Overnight physical Gen 3 decoders (`0x44`/`0x60`, `0x49`/`0x4C`/`0x4F`/`0x58`, `0x6F`/`0x70`, `0x47`/`0x6B`/`0x72`) are next in **`v0.3.1`**, followed by background `willRestoreState` sync, native Apple `SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN` encryption, and `Assets.xcassets`/`AppIcon` in **`v1.0`**.
 
@@ -51,7 +51,7 @@
 ### 4. Test Hardening, Keychain Isolation, CI & Roadmap (`OpenRingCore`, `OpenRingMock`, `Tests`, `.github`)
 * **Zero-Keychain Test Isolation:** Added `AuthKeyStoring` + `InMemoryAuthKeyStore` (`KeychainAuthKeyStore.swift`) and deterministic `referenceDate`/`calendar` parameters in `MockDataGenerator`.
 * **Test Consolidation & Safe `TestRunner`:** Ported all 7 unique `TestRunner` tests into SwiftPM (`swift test`), replaced all 380 raw `assert()`/`fatalError()` calls in `Tests/TestRunner/main.swift` with throwing `expect()`/`fail()`, and switched `TestRunner` to `InMemoryAuthKeyStore()`.
-* **GitHub Actions CI & Repo Roadmap:** Added [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (`macos-15`: repo hygiene guard, `Package.swift`/`pbxproj`/`xcscheme` lint, `swift test`, iOS Simulator `xcodebuild`) and [`ROADMAP.md`](ROADMAP.md).
+* **GitHub Actions CI & Repo Roadmap:** Added [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) (`macos-15`: repo hygiene guard, `Package.swift`/`pbxproj`/`xcscheme` lint, `swift test`, iOS Simulator `xcodebuild`) and [`ROADMAP.md`](../ROADMAP.md).
 
 ---
 
