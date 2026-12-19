@@ -96,7 +96,7 @@ struct OpenRingApp: App {
             )
             self.databaseInitError = nil
 
-            logger.logAsync(.app, level: .info, "Initialized OpenRing v0.3.1 (0.3.1) with MockInferenceBackend")
+            logger.logAsync(.app, level: .info, "Initialized OpenRing v0.3.1.1 (0.3.1.1) with MockInferenceBackend")
 
             // 5. Connect BLE event stream to SyncCoordinator immediately before BLE events arrive
             Task {
@@ -170,38 +170,37 @@ struct OpenRingApp: App {
         }
     }
 
-    /// Runs a one-time local raw-packet reprocessing pass on upgrade to v0.3.1 when raw Gen 3 packets
-    /// are already stored in SQLite without synthesized sleep episodes yet.
+    /// Runs a one-time local raw-packet reprocessing pass on upgrade to heal/rebuild sleep episodes
+    /// and evaluations whenever stored raw packets exist (v2 heals legacy mis-anchored 0x5A / 0x80 rows).
     private func runOneTimeRawReprocessIfNeeded(
         database: DatabaseService,
         syncCoordinator: SyncCoordinator
     ) async {
         let defaultsKey = "org.openring.rawReprocessVersion"
-        guard UserDefaults.standard.integer(forKey: defaultsKey) < 1 else { return }
+        let targetVersion = 2
+        guard UserDefaults.standard.integer(forKey: defaultsKey) < targetVersion else { return }
 
         do {
             let stats = try await database.fetchDatabaseStats()
-            if stats.rawPacketCount > 0 && stats.sleepCount == 0 {
-                await diagnosticLogger.log(
-                    .app,
-                    level: .info,
-                    "Starting one-time v0.3.1 raw packet reprocess (\(stats.rawPacketCount) raw packets, 0 sleep episodes)"
-                )
-                let summary = try await syncCoordinator.reprocessStoredRawPackets()
-                await diagnosticLogger.log(
-                    .app,
-                    level: .info,
-                    "Completed one-time v0.3.1 raw reprocess: scanned=\(summary.rawPacketsScanned), sleepEpisodes=\(summary.sleepEpisodesSynthesized), dailyEvaluations=\(summary.dailyEvaluationsUpdated)"
-                )
-                UserDefaults.standard.set(1, forKey: defaultsKey)
-            } else if stats.sleepCount > 0 {
-                UserDefaults.standard.set(1, forKey: defaultsKey)
-            }
+            guard stats.rawPacketCount > 0 else { return }
+
+            await diagnosticLogger.log(
+                .app,
+                level: .info,
+                "Starting one-time v\(targetVersion) raw packet reprocess (\(stats.rawPacketCount) raw packets, \(stats.sleepCount) existing sleep episodes)"
+            )
+            let summary = try await syncCoordinator.reprocessStoredRawPackets()
+            await diagnosticLogger.log(
+                .app,
+                level: .info,
+                "Completed one-time v\(targetVersion) raw reprocess: scanned=\(summary.rawPacketsScanned), sleepEpisodes=\(summary.sleepEpisodesSynthesized), dailyEvaluations=\(summary.dailyEvaluationsUpdated)"
+            )
+            UserDefaults.standard.set(targetVersion, forKey: defaultsKey)
         } catch {
             await diagnosticLogger.log(
                 .app,
                 level: .error,
-                "One-time v0.3.1 raw packet reprocess failed: \(error.localizedDescription)"
+                "One-time v\(targetVersion) raw packet reprocess failed: \(error.localizedDescription)"
             )
         }
     }

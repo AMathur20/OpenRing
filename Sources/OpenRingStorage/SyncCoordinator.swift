@@ -39,6 +39,22 @@ public actor SyncCoordinator {
     private static let maxCachedMotionBins = 600
     /// Heuristic episode session ID prefix (hardware `0x4B`/`0x4E`/`0x5A` episodes always use `"sleep_"`).
     public static let heuristicSessionPrefix = "heuristic_sleep_"
+    /// Maximum physically plausible sleep duration (24 hours) guarding against malformed packets.
+    private static let maxValidSleepDurationSeconds: Int = 24 * 3600
+    /// Grouping tolerance (±60s) for Gen 3 `0x5A` chunks and `0x76` bedtime periods belonging to one finalization burst.
+    private static let phaseSummaryGroupingWindowMs: Int64 = 60_000
+
+    private struct PendingSleepPhaseSummary {
+        var summaryTimestampMs: Int64
+        var chunksByIndex: [UInt8: SleepPhaseDataChunk] = [:]
+        var bedtimeStartMs: Int64? = nil
+        var bedtimeEndMs: Int64? = nil
+        var persistedSessionId: String? = nil
+    }
+
+    private var pendingPhaseSummaries: [PendingSleepPhaseSummary] = []
+    private var recentBedtimePeriods: [(summaryTimestampMs: Int64, startMs: Int64, endMs: Int64)] = []
+    private static let maxCachedPhaseSummaries = 16
 
     private let streamFlushDebounceNanoseconds: UInt64
     private let streamBatchSize: Int
@@ -279,6 +295,25 @@ public actor SyncCoordinator {
             let periodMotion = min(1.0, max(0.0, Double(info.motionCount) / 30.0))
             recordNocturnalPeriodMotion(binMs: binMs, intensity: periodMotion)
 
+        case .bedtimePeriod(let bedtime):
+            if let dirtyIdx = recordBedtimePeriod(bedtime, event: event, baseTimestampMs: baseTimestampMs) {
+                let finalized = try await finalizePhaseSummaries(
+                    indices: [dirtyIdx],
+                    fallbackNocturnalBins: [],
+                    evaluateImmediately: evaluateImmediately
+                )
+                affectedSleepSessionId = finalized.last?.sessionId
+            }
+
+        case .sleepPhaseDataChunk(let chunk):
+            let dirtyIdx = recordSleepPhaseDataChunk(chunk, summaryTimestampMs: baseTimestampMs)
+            let finalized = try await finalizePhaseSummaries(
+                indices: [dirtyIdx],
+                fallbackNocturnalBins: [],
+                evaluateImmediately: evaluateImmediately
+            )
+            affectedSleepSessionId = finalized.last?.sessionId
+
         case .sleepPhases(let stages):
             guard !stages.isEmpty else { break }
             let packetEndMs = baseTimestampMs + Int64(stages.count) * SleepSessionAccumulator.intervalMs
@@ -300,6 +335,7 @@ public actor SyncCoordinator {
             }
 
             let episode = accumulator.toRecord()
+            guard episode.durationSeconds > 0 && episode.durationSeconds <= Self.maxValidSleepDurationSeconds else { break }
             affectedSleepSessionId = episode.sessionId
             try await database.saveSleepEpisode(episode)
             for heuristic in overlappingHeuristic {
@@ -389,6 +425,7 @@ public actor SyncCoordinator {
         var hrvSampleBinsInBatch: Set<Int64> = []
         var nocturnalEpochBins: Set<Int64> = []
         var periodHrBinsInBatch: [Int64: (sum: Double, count: Int)] = [:]
+        var dirtyPhaseSummaryIndices: Set<Int> = []
 
         var recognizedCount = 0
         var rawFallbackCount = 0
@@ -473,6 +510,17 @@ public actor SyncCoordinator {
                     periodHrBinsInBatch[binMs] = (existing.sum + info.averageHeartRateBpm, existing.count + 1)
                 }
 
+            case .bedtimePeriod(let bedtime):
+                recognizedCount += 1
+                if let dirtyIdx = recordBedtimePeriod(bedtime, event: event, baseTimestampMs: baseTimestampMs) {
+                    dirtyPhaseSummaryIndices.insert(dirtyIdx)
+                }
+
+            case .sleepPhaseDataChunk(let chunk):
+                recognizedCount += 1
+                let dirtyIdx = recordSleepPhaseDataChunk(chunk, summaryTimestampMs: baseTimestampMs)
+                dirtyPhaseSummaryIndices.insert(dirtyIdx)
+
             case .sleepPhases(let stages):
                 recognizedCount += 1
                 guard !stages.isEmpty else { break }
@@ -536,6 +584,7 @@ public actor SyncCoordinator {
         let hardwareEpisodesToPersist = modifiedAccumulatorIndices
             .sorted()
             .map { sleepAccumulators[$0].toRecord() }
+            .filter { $0.durationSeconds > 0 && $0.durationSeconds <= Self.maxValidSleepDurationSeconds }
             .sorted { $0.startTime < $1.startTime }
 
         // 4. Commit entire batch atomically in a single SQLite WAL transaction
@@ -546,7 +595,7 @@ public actor SyncCoordinator {
             sleepEpisodes: hardwareEpisodesToPersist
         )
 
-        // Delete any overlapping heuristic episodes superseded by hardware 0x4B/0x4E/0x5A stages
+        // Delete any overlapping heuristic episodes superseded by hardware 0x4B/0x4E stages
         if !hardwareEpisodesToPersist.isEmpty && !heuristicIdsSupersededByHardware.isEmpty {
             for heuristicId in heuristicIdsSupersededByHardware {
                 try await database.deleteSleepEpisode(sessionId: heuristicId)
@@ -559,6 +608,17 @@ public actor SyncCoordinator {
             lastSyncedTimestamp = maxTimestampMs
         }
 
+        // 4a. Finalize Gen 3 0x5A + 0x76 hardware sleep phase summaries (anchoring to real bedtime, NEVER noon!)
+        var phaseSummaryEpisodesPersisted: [SleepEpisodeRecord] = []
+        if !dirtyPhaseSummaryIndices.isEmpty {
+            phaseSummaryEpisodesPersisted = try await finalizePhaseSummaries(
+                indices: dirtyPhaseSummaryIndices,
+                fallbackNocturnalBins: nocturnalEpochBins,
+                evaluateImmediately: false
+            )
+            trimPhaseSummaryCachesIfNeeded()
+        }
+
         // 4b. Synthesize Gen 3 heuristic sleep episodes for nocturnal windows lacking hardware 0x4B/0x4E/0x5A
         var heuristicEpisodesPersisted: [SleepEpisodeRecord] = []
         if !nocturnalEpochBins.isEmpty {
@@ -569,7 +629,7 @@ public actor SyncCoordinator {
             )
         }
 
-        let episodesToEvaluate = (hardwareEpisodesToPersist + heuristicEpisodesPersisted)
+        let episodesToEvaluate = (hardwareEpisodesToPersist + phaseSummaryEpisodesPersisted + heuristicEpisodesPersisted)
             .sorted { $0.startTime < $1.startTime }
 
         // 5. Evaluate each persisted sleep session ONCE in chronological order
@@ -623,7 +683,7 @@ public actor SyncCoordinator {
     /// and optionally cascading `DailyEvaluationEngine.recomputeEvaluations(from:)` while preserving AI summaries.
     @discardableResult
     public func reprocessStoredRawPackets(recomputeEvaluations: Bool = true) async throws -> RawReprocessSummary {
-        let reprocessTags: [UInt8] = [0x42, 0x46, 0x4B, 0x4E, 0x5A, 0x5D, 0x60, 0x69, 0x6A, 0x72, 0x75, 0x80]
+        let reprocessTags: [UInt8] = [0x42, 0x46, 0x4B, 0x4E, 0x5A, 0x5D, 0x60, 0x69, 0x6A, 0x72, 0x75, 0x76, 0x80]
         let pageSize = 2000
 
         // 1. Collect all stored 0x42 time-sync anchors in insertion order
@@ -670,11 +730,13 @@ public actor SyncCoordinator {
             }
         }
 
-        // 3. Clear existing heuristic episodes & motion bin caches before clean replay
-        try await database.deleteHeuristicSleepEpisodes()
+        // 3. Reset in-memory caches before clean replay (only purge DB sleep episodes once raw packets are confirmed)
         nocturnalAcmMotionBins.removeAll()
         nocturnalPeriodMotionBins.removeAll()
+        pendingPhaseSummaries.removeAll()
+        recentBedtimePeriods.removeAll()
 
+        var didClearStaleRecords = false
         var rawPacketsScanned = 0
         var biometricSamplesUpdated = 0
         var temperatureSamplesUpdated = 0
@@ -684,6 +746,7 @@ public actor SyncCoordinator {
         var allNocturnalBins: Set<Int64> = []
         var allHrvBins: Set<Int64> = []
         var allPeriodHrBins: [Int64: (sum: Double, count: Int)] = [:]
+        var reprocessDirtyPhaseIndices: Set<Int> = []
 
         // 4. Page through stored raw packets and replay decoders without writing back to raw_ingestion_log
         var afterId: Int64 = 0
@@ -701,6 +764,13 @@ public actor SyncCoordinator {
             for record in page {
                 afterId = record.id
                 guard let ringTs = record.ringTimestampDecisec else { continue }
+
+                if !didClearStaleRecords {
+                    try await database.deleteAllSleepEpisodes()
+                    try await database.healOutlierBiometricRmssd(maxValidRmssdMs: 300.0)
+                    didClearStaleRecords = true
+                }
+
                 rawPacketsScanned += 1
 
                 // Advance active 0x42 anchor to the latest anchor with anchor.id <= record.id
@@ -782,6 +852,15 @@ public actor SyncCoordinator {
                         allPeriodHrBins[binMs] = (existing.sum + info.averageHeartRateBpm, existing.count + 1)
                     }
 
+                case .bedtimePeriod(let bedtime):
+                    if let dirtyIdx = recordBedtimePeriod(bedtime, event: event, baseTimestampMs: baseTimestampMs) {
+                        reprocessDirtyPhaseIndices.insert(dirtyIdx)
+                    }
+
+                case .sleepPhaseDataChunk(let chunk):
+                    let dirtyIdx = recordSleepPhaseDataChunk(chunk, summaryTimestampMs: baseTimestampMs)
+                    reprocessDirtyPhaseIndices.insert(dirtyIdx)
+
                 case .sleepPhases(let stages):
                     guard !stages.isEmpty else { break }
                     if let matchIdx = hardwareAccumulators.lastIndex(where: {
@@ -834,10 +913,19 @@ public actor SyncCoordinator {
         let hardwareEpisodes = modifiedHardwareIndices
             .sorted()
             .map { hardwareAccumulators[$0].toRecord() }
+            .filter { $0.durationSeconds > 0 && $0.durationSeconds <= Self.maxValidSleepDurationSeconds }
             .sorted { $0.startTime < $1.startTime }
         if !hardwareEpisodes.isEmpty {
             try await database.saveSleepEpisodes(hardwareEpisodes)
         }
+
+        // Finalize Gen 3 0x5A + 0x76 hardware sleep phase episodes (anchored to real bedtime)
+        let phaseSummaryEpisodes = try await finalizePhaseSummaries(
+            indices: reprocessDirtyPhaseIndices,
+            fallbackNocturnalBins: allNocturnalBins,
+            evaluateImmediately: false
+        )
+        trimPhaseSummaryCachesIfNeeded()
 
         // Synthesize heuristic sleep episodes for nocturnal windows lacking hardware stages
         let synthesizedHeuristicEpisodes = try await synthesizeHeuristicSleepEpisodes(
@@ -846,17 +934,20 @@ public actor SyncCoordinator {
             evaluateImmediately: false
         )
 
-        let totalEpisodesSynthesized = hardwareEpisodes.count + synthesizedHeuristicEpisodes.count
+        let totalEpisodesSynthesized = hardwareEpisodes.count + phaseSummaryEpisodes.count + synthesizedHeuristicEpisodes.count
 
-        // 6. Cascade recompute daily evaluations (preserving existing AI coaching synthesis)
+        // 6. Purge stale future/orphan daily_evaluations while preserving valid dates' AI synthesis,
+        //    then cascade recompute daily evaluations chronologically.
         var dailyEvaluationsUpdated = 0
         var latestEvaluationDate: String? = nil
-        if recomputeEvaluations {
+        if recomputeEvaluations && rawPacketsScanned > 0 {
             let allEpisodes = try await database.fetchAllSleepEpisodes()
             let primaryDates = allEpisodes
                 .filter { $0.durationSeconds >= DailyEvaluationEngine.minimumPrimarySleepSeconds }
                 .map { DailyEvaluationEngine.calculateWakeDate(forEndTimeMs: $0.endTime) }
                 .sorted()
+            let validDateSet = Set(primaryDates)
+            try await database.deleteDailyEvaluationsNotIn(dates: validDateSet)
             if let earliestDate = primaryDates.first {
                 let recomputed = try await evaluationEngine.recomputeEvaluations(from: earliestDate)
                 dailyEvaluationsUpdated = recomputed.count
@@ -887,6 +978,267 @@ public actor SyncCoordinator {
         )
 
         return summary
+    }
+
+    // MARK: - Gen 3 0x5A + 0x76 Hardware Sleep Phase Assembly
+
+    /// Records a `0x76` (`BedtimePeriod`) anchored via exact ring-clock offset relative to the event timestamp.
+    /// If matching `0x5A` chunks already arrived in an earlier micro-batch (±60s), attaches the bedtime window and
+    /// returns the summary index so it can be re-anchored immediately.
+    private func recordBedtimePeriod(
+        _ bedtime: BedtimePeriod,
+        event: RingEvent,
+        baseTimestampMs: Int64
+    ) -> Int? {
+        let startMs = baseTimestampMs - (Int64(event.timestampDeciseconds) - Int64(bedtime.startRingDeciseconds)) * 100
+        let endMs = baseTimestampMs - (Int64(event.timestampDeciseconds) - Int64(bedtime.endRingDeciseconds)) * 100
+        let durationSec = Int((endMs - startMs) / 1000)
+        guard durationSec > 0 && durationSec <= Self.maxValidSleepDurationSeconds else { return nil }
+
+        if let existingIdx = recentBedtimePeriods.firstIndex(where: {
+            abs($0.summaryTimestampMs - baseTimestampMs) <= Self.phaseSummaryGroupingWindowMs
+        }) {
+            recentBedtimePeriods[existingIdx] = (summaryTimestampMs: baseTimestampMs, startMs: startMs, endMs: endMs)
+        } else {
+            recentBedtimePeriods.append((summaryTimestampMs: baseTimestampMs, startMs: startMs, endMs: endMs))
+        }
+
+        if let summaryIdx = pendingPhaseSummaries.firstIndex(where: {
+            abs($0.summaryTimestampMs - baseTimestampMs) <= Self.phaseSummaryGroupingWindowMs
+        }) {
+            pendingPhaseSummaries[summaryIdx].bedtimeStartMs = startMs
+            pendingPhaseSummaries[summaryIdx].bedtimeEndMs = endMs
+            return summaryIdx
+        }
+        return nil
+    }
+
+    /// Records a `0x5A` (`SleepPhaseDataChunk`), grouping with sibling chunks within ±60s and inheriting any
+    /// matching `0x76` bedtime window already received.
+    private func recordSleepPhaseDataChunk(
+        _ chunk: SleepPhaseDataChunk,
+        summaryTimestampMs: Int64
+    ) -> Int {
+        if let existingIdx = pendingPhaseSummaries.firstIndex(where: {
+            abs($0.summaryTimestampMs - summaryTimestampMs) <= Self.phaseSummaryGroupingWindowMs
+        }) {
+            pendingPhaseSummaries[existingIdx].chunksByIndex[chunk.packetIndex] = chunk
+            if pendingPhaseSummaries[existingIdx].bedtimeStartMs == nil,
+               let matchingBedtime = recentBedtimePeriods.last(where: {
+                   abs($0.summaryTimestampMs - summaryTimestampMs) <= Self.phaseSummaryGroupingWindowMs
+               }) {
+                pendingPhaseSummaries[existingIdx].bedtimeStartMs = matchingBedtime.startMs
+                pendingPhaseSummaries[existingIdx].bedtimeEndMs = matchingBedtime.endMs
+            }
+            return existingIdx
+        }
+
+        var summary = PendingSleepPhaseSummary(summaryTimestampMs: summaryTimestampMs)
+        summary.chunksByIndex[chunk.packetIndex] = chunk
+        if let matchingBedtime = recentBedtimePeriods.last(where: {
+            abs($0.summaryTimestampMs - summaryTimestampMs) <= Self.phaseSummaryGroupingWindowMs
+        }) {
+            summary.bedtimeStartMs = matchingBedtime.startMs
+            summary.bedtimeEndMs = matchingBedtime.endMs
+        }
+        pendingPhaseSummaries.append(summary)
+        return pendingPhaseSummaries.count - 1
+    }
+
+    private func trimPhaseSummaryCachesIfNeeded() {
+        if pendingPhaseSummaries.count > Self.maxCachedPhaseSummaries {
+            pendingPhaseSummaries.removeFirst(pendingPhaseSummaries.count - Self.maxCachedPhaseSummaries)
+        }
+        if recentBedtimePeriods.count > Self.maxCachedPhaseSummaries {
+            recentBedtimePeriods.removeFirst(recentBedtimePeriods.count - Self.maxCachedPhaseSummaries)
+        }
+    }
+
+    /// Assembles dirty Gen 3 `0x5A` chunk groups into `SleepEpisodeRecord`s anchored to real bedtime (`0x76` first,
+    /// then preceding overnight window, never noon summary time), computing exact 30s stage durations and downsampling
+    /// 10× 30s → 1× 5-min majority-vote epochs for `SleepViewModel` / `HypnogramChartView`.
+    private func finalizePhaseSummaries(
+        indices: Set<Int>,
+        fallbackNocturnalBins: Set<Int64>,
+        evaluateImmediately: Bool
+    ) async throws -> [SleepEpisodeRecord] {
+        guard !indices.isEmpty else { return [] }
+
+        var persisted: [SleepEpisodeRecord] = []
+        let sortedIndices = indices.sorted().filter { $0 >= 0 && $0 < pendingPhaseSummaries.count }
+
+        for idx in sortedIndices {
+            let summary = pendingPhaseSummaries[idx]
+            guard !summary.chunksByIndex.isEmpty else { continue }
+
+            let orderedPacketIndices = summary.chunksByIndex.keys.sorted()
+            var assembled30s: [SleepStage] = []
+            assembled30s.reserveCapacity(orderedPacketIndices.count * 52)
+
+            for (pos, pktIdx) in orderedPacketIndices.enumerated() {
+                guard let chunk = summary.chunksByIndex[pktIdx] else { continue }
+                let isFinalChunk = (pos == orderedPacketIndices.count - 1)
+                if isFinalChunk && chunk.trailingPaddingSlots > 0 {
+                    let usableCount = max(0, chunk.stages30s.count - chunk.trailingPaddingSlots)
+                    assembled30s.append(contentsOf: chunk.stages30s.prefix(usableCount))
+                } else {
+                    assembled30s.append(contentsOf: chunk.stages30s)
+                }
+            }
+
+            guard !assembled30s.isEmpty else { continue }
+
+            // Anchor bedtime (Priority 1: 0x76 BedtimePeriod, Priority 2: preceding overnight sleep/bins, Priority 3: end=summaryTs)
+            var startTimeMs: Int64
+            var endTimeMs: Int64
+
+            if let bedtimeStart = summary.bedtimeStartMs, let bedtimeEnd = summary.bedtimeEndMs, bedtimeEnd > bedtimeStart {
+                let maxSlots = max(1, Int((bedtimeEnd - bedtimeStart) / 30_000))
+                if assembled30s.count > maxSlots {
+                    assembled30s = Array(assembled30s.prefix(maxSlots))
+                }
+                startTimeMs = bedtimeStart
+                endTimeMs = bedtimeStart + Int64(assembled30s.count) * 30_000
+            } else {
+                let rawDurationMs = Int64(assembled30s.count) * 30_000
+                let lookbackLimitMs = summary.summaryTimestampMs - 24 * 3600 * 1000
+
+                if let preceding = try await database.fetchLatestSleepEpisodeEnding(before: summary.summaryTimestampMs),
+                   preceding.endTime >= lookbackLimitMs,
+                   preceding.sessionId != summary.persistedSessionId {
+                    let candidateEnd = min(summary.summaryTimestampMs, preceding.startTime + rawDurationMs)
+                    startTimeMs = candidateEnd - rawDurationMs
+                    endTimeMs = candidateEnd
+                } else if let fallbackStart = Self.latestNocturnalClusterStart(
+                    in: fallbackNocturnalBins,
+                    endingBefore: summary.summaryTimestampMs,
+                    notBefore: lookbackLimitMs
+                ) {
+                    let candidateEnd = min(summary.summaryTimestampMs, fallbackStart + rawDurationMs)
+                    startTimeMs = candidateEnd - rawDurationMs
+                    endTimeMs = candidateEnd
+                } else {
+                    endTimeMs = summary.summaryTimestampMs
+                    startTimeMs = summary.summaryTimestampMs - rawDurationMs
+                }
+            }
+
+            let durationSeconds = assembled30s.count * 30
+            guard durationSeconds > 0 && durationSeconds <= Self.maxValidSleepDurationSeconds else { continue }
+
+            var deepSec = 0
+            var remSec = 0
+            var lightSec = 0
+            var awakeSec = 0
+            for stage in assembled30s {
+                switch stage {
+                case .deep: deepSec += 30
+                case .rem: remSec += 30
+                case .light, .unknown: lightSec += 30
+                case .awake: awakeSec += 30
+                }
+            }
+
+            let efficiency = Double(durationSeconds - awakeSec) / Double(durationSeconds)
+            let stages5Min = Self.downsample30sStagesTo5Min(assembled30s)
+            let sessionId = "sleep_\(startTimeMs)"
+
+            // If an earlier micro-batch persisted this summary under a fallback startTime, replace it cleanly
+            if let prevId = summary.persistedSessionId, prevId != sessionId {
+                try await database.deleteSleepEpisode(sessionId: prevId)
+            }
+
+            // Delete overlapping heuristic episodes in [startTime - 30m, endTime + 30m] (hardware stages win)
+            let overlapping = try await database.fetchSleepEpisodesOverlapping(
+                from: startTimeMs - SleepSessionAccumulator.contiguityGapMs,
+                to: endTimeMs + SleepSessionAccumulator.contiguityGapMs
+            )
+            for ep in overlapping where Self.isHeuristicSession(ep.sessionId) {
+                try await database.deleteSleepEpisode(sessionId: ep.sessionId)
+            }
+
+            let episode = SleepEpisodeRecord(
+                sessionId: sessionId,
+                startTime: startTimeMs,
+                endTime: endTimeMs,
+                durationSeconds: durationSeconds,
+                efficiencyRatio: efficiency,
+                deepSleepSeconds: deepSec,
+                remSleepSeconds: remSec,
+                lightSleepSeconds: lightSec,
+                awakeSeconds: awakeSec,
+                lowestHeartRate: 0,
+                averageHeartRate: 0.0,
+                averageRmssd: 0.0,
+                temperatureDeviation: 0.0,
+                sleepStages: stages5Min
+            )
+
+            try await database.saveSleepEpisode(episode)
+            pendingPhaseSummaries[idx].persistedSessionId = sessionId
+
+            if evaluateImmediately {
+                _ = try await evaluationEngine.evaluateSleepSession(episode)
+            }
+            persisted.append(episode)
+        }
+
+        return persisted
+    }
+
+    private static func latestNocturnalClusterStart(
+        in bins: Set<Int64>,
+        endingBefore summaryTs: Int64,
+        notBefore minTs: Int64
+    ) -> Int64? {
+        let candidates = bins.filter { $0 >= minTs && $0 < summaryTs }.sorted()
+        guard let lastBin = candidates.last else { return nil }
+        let gapMs = SleepSessionAccumulator.contiguityGapMs
+        let intervalMs = SleepSessionAccumulator.intervalMs
+        var clusterStart = lastBin
+        var prevBin = lastBin
+        for bin in candidates.dropLast().reversed() {
+            if prevBin <= bin + intervalMs + gapMs {
+                clusterStart = bin
+                prevBin = bin
+            } else {
+                break
+            }
+        }
+        return clusterStart
+    }
+
+    /// Downsamples 30-second hardware stages (`0x5A`) into 5-minute bins (`10 × 30s`) via majority vote.
+    internal static func downsample30sStagesTo5Min(_ stages30s: [SleepStage]) -> [SleepStage] {
+        guard !stages30s.isEmpty else { return [] }
+        let binSize = 10
+        var result: [SleepStage] = []
+        result.reserveCapacity((stages30s.count + binSize - 1) / binSize)
+
+        var idx = 0
+        while idx < stages30s.count {
+            let end = min(idx + binSize, stages30s.count)
+            var deep = 0
+            var light = 0
+            var rem = 0
+            var awake = 0
+            for j in idx..<end {
+                switch stages30s[j] {
+                case .deep: deep += 1
+                case .light, .unknown: light += 1
+                case .rem: rem += 1
+                case .awake: awake += 1
+                }
+            }
+            var winner: SleepStage = .light
+            var bestCount = light
+            if deep > bestCount { winner = .deep; bestCount = deep }
+            if rem > bestCount { winner = .rem; bestCount = rem }
+            if awake > bestCount { winner = .awake }
+            result.append(winner)
+            idx = end
+        }
+        return result
     }
 
     // MARK: - Gen 3 Heuristic Sleep Session Synthesis
@@ -1245,6 +1597,7 @@ public actor SyncCoordinator {
                 let next = ibiMs[index + 1]
                 guard validRange.contains(current), validRange.contains(next) else { continue }
                 let diff = Double(next) - Double(current)
+                guard abs(diff) <= 300.0 else { continue }
                 squaredDiffSum += diff * diff
                 adjacentPairCount += 1
             }

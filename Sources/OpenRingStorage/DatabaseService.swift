@@ -1166,6 +1166,95 @@ public actor DatabaseService {
         try execute(sql: "DELETE FROM \(SleepEpisodeRecord.databaseTableName) WHERE sessionId LIKE 'heuristic_sleep_%';")
     }
 
+    /// Deletes all persisted sleep episodes prior to full lossless raw reprocessing so stale or malformed
+    /// hardware/heuristic sessions are cleanly rebuilt from `raw_ingestion_log`.
+    public func deleteAllSleepEpisodes() throws {
+        try execute(sql: "DELETE FROM \(SleepEpisodeRecord.databaseTableName);")
+    }
+
+    /// Deletes stale `daily_evaluations` rows whose `evaluationDate` is not in `dates`
+    /// while preserving all valid dates' rows (including their `aiSynthesisMarkdown` and `aiModelTag`).
+    public func deleteDailyEvaluationsNotIn(dates: Set<String>) throws {
+        if dates.isEmpty {
+            try execute(sql: "DELETE FROM \(DailyEvaluationRecord.databaseTableName);")
+            return
+        }
+        let sortedDates = dates.sorted()
+        try performTransaction {
+            guard let db = self.db else { throw DatabaseError.connectionFailed("Database closed") }
+            let placeholders = Array(repeating: "?", count: sortedDates.count).joined(separator: ", ")
+            let sql = "DELETE FROM \(DailyEvaluationRecord.databaseTableName) WHERE evaluationDate NOT IN (\(placeholders));"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                let msg = String(cString: sqlite3_errmsg(db))
+                logger.logAsync(.database, level: .error, "deleteDailyEvaluationsNotIn prepare failed: \(msg)")
+                throw DatabaseError.prepareFailed(msg)
+            }
+            defer { sqlite3_finalize(stmt) }
+
+            for (index, date) in sortedDates.enumerated() {
+                sqlite3_bind_text(stmt, Int32(index + 1), (date as NSString).utf8String, -1, SQLITE_TRANSIENT)
+            }
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                let msg = String(cString: sqlite3_errmsg(db))
+                logger.logAsync(.database, level: .error, "deleteDailyEvaluationsNotIn step failed: \(msg)")
+                throw DatabaseError.stepFailed(msg)
+            }
+        }
+    }
+
+    /// Queries the most recent sleep episode whose `endTime <= endMs`.
+    public func fetchLatestSleepEpisodeEnding(before endMs: Int64) throws -> SleepEpisodeRecord? {
+        guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
+        let sql = """
+            SELECT sessionId, startTime, endTime, durationSeconds, efficiencyRatio,
+                   deepSleepSeconds, remSleepSeconds, lightSleepSeconds, awakeSeconds,
+                   lowestHeartRate, averageHeartRate, averageRmssd, temperatureDeviation,
+                   sleepStagesEncoded
+            FROM \(SleepEpisodeRecord.databaseTableName)
+            WHERE endTime <= ?
+            ORDER BY endTime DESC
+            LIMIT 1;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchLatestSleepEpisodeEnding prepare failed: \(msg)")
+            throw DatabaseError.prepareFailed(msg)
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_int64(stmt, 1, endMs)
+        let rc = sqlite3_step(stmt)
+        if rc == SQLITE_DONE { return nil }
+        guard rc == SQLITE_ROW else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchLatestSleepEpisodeEnding step failed (rc=\(rc)): \(msg)")
+            throw DatabaseError.queryFailed(msg)
+        }
+        return Self.decodeSleepEpisode(from: stmt)
+    }
+
+    /// Resets physiologically impossible `rmssdMs` outlier values (e.g. `> 300 ms` from pre-v0.3.2 unfiltered `0x80` PPG glitches).
+    public func healOutlierBiometricRmssd(maxValidRmssdMs: Double = 300.0) throws {
+        guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
+        let sql = "UPDATE \(BiometricSampleRecord.databaseTableName) SET rmssdMs = 0.0 WHERE rmssdMs > ?;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "healOutlierBiometricRmssd prepare failed: \(msg)")
+            throw DatabaseError.prepareFailed(msg)
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_double(stmt, 1, maxValidRmssdMs)
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "healOutlierBiometricRmssd step failed: \(msg)")
+            throw DatabaseError.stepFailed(msg)
+        }
+    }
+
     /// Pages through `raw_ingestion_log` in ascending `id` order for memory-bounded offline reprocessing.
     /// When `tags` is provided, filters strictly to those `packetType` values.
     public func fetchRawPacketsForReprocessing(

@@ -1813,10 +1813,249 @@ struct DatabaseServiceTests {
     func testGen3V031TagMetadata() {
         #expect(RawTagSummary.tagMetadata(for: 0x6A) == ("sleep_period_info", true))
         #expect(RawTagSummary.tagMetadata(for: 0x60) == ("ibi_and_amplitude", true))
+        #expect(RawTagSummary.tagMetadata(for: 0x76) == ("bedtime_period", true))
         #expect(RawTagSummary.tagMetadata(for: 0x4A) == ("ppg_amplitude (raw)", false))
         #expect(RawTagSummary.tagMetadata(for: 0x50) == ("activity_info (raw)", false))
         #expect(RawTagSummary.tagMetadata(for: 0x5C) == ("sleep_session_meta (raw)", false))
+        #expect(RawTagSummary.tagMetadata(for: 0x67) == ("raw_ppg_summary (raw)", false))
+        #expect(RawTagSummary.tagMetadata(for: 0x68) == ("raw_ppg_data (raw)", false))
         #expect(RawTagSummary.tagMetadata(for: 0x6C) == ("meas_quality (raw)", false))
         #expect(RawTagSummary.tagMetadata(for: 0x6D) == ("spo2_ibi_and_amplitude (raw)", false))
+    }
+
+    // MARK: - v0.3.2: Gen 3 0x5A + 0x76 Bedtime Assembly, 0x80 Jump Filter & Stale Reprocess Healing
+
+    @Test("0x80 IBI adjacent-jump filter rejects >300 ms PPG glitches so daytime HRV never spikes to 589 ms")
+    func testGreenIBI0x80RejectsAdjacentJumpOver300ms() {
+        // Single noisy beat jump [450, 1050] ms (diff = 600 ms > 300 ms) must yield rmssdMs = 0.0
+        let glitchSample = SyncCoordinator.makeBiometricSampleFromIBI(
+            baseTimestampMs: 1_700_000_000_000,
+            ibiMs: [450, 1050],
+            quality: [1, 1]
+        )
+        #expect(glitchSample != nil)
+        #expect(glitchSample?.rmssdMs == 0.0)
+
+        // Mixed stream: valid pairs (800, 825) diff=+25 (625) and (800, 820) diff=+20 (400);
+        // noisy jumps across 450 & 1150 (-375, +700, -350) are all rejected -> sqrt(1025 / 2) = 22.6 ms
+        let mixedSample = SyncCoordinator.makeBiometricSampleFromIBI(
+            baseTimestampMs: 1_700_000_000_000,
+            ibiMs: [800, 825, 450, 1150, 800, 820],
+            quality: [1, 1, 1, 1, 1, 1]
+        )
+        #expect(mixedSample != nil)
+        #expect(mixedSample?.rmssdMs == 22.6)
+    }
+
+    @Test("Gen 3 19x 0x5A + 0x76 split across micro-batches at noon produces 8h 02m bedtime-anchored hardware episode (not 88h 40m)")
+    func testGen3SleepPhaseData0x5AAndBedtime0x76SplitMicroBatches() async throws {
+        let dbService = try DatabaseService(inMemory: true)
+        let coordinator = SyncCoordinator(database: dbService)
+
+        // Exact 2026-12-19 ring clock anchor: 1,008,000 ds = 2026-12-19 01:00:00 UTC
+        let bedtimeStartMs = Self.utcTimestampMs(year: 2026, month: 12, day: 19, hour: 1, minute: 0)
+        let bedtimeStartUnix = UInt32(bedtimeStartMs / 1000)
+        let bedtimeStartDs: UInt32 = 1_008_000
+        let noonSummaryDs: UInt32 = 1_444_280 // ~12h 07m after bedtimeStartDs
+
+        func makePacket(tag: UInt8, ringDs: UInt32, body: Data) -> RingEvent {
+            var payload = Data(count: 4)
+            payload.withUnsafeMutableBytes { $0.storeBytes(of: ringDs.littleEndian, as: UInt32.self) }
+            payload.append(body)
+            return RingEvent.from(packet: Packet(tag: tag, payload: payload))
+        }
+
+        var timeSyncBody = Data(count: 4)
+        timeSyncBody.withUnsafeMutableBytes { $0.storeBytes(of: bedtimeStartUnix.littleEndian, as: UInt32.self) }
+        let tsEvent = makePacket(tag: 0x42, ringDs: bedtimeStartDs, body: timeSyncBody)
+
+        // Step 1: Overnight 0x5D (16x 6 = 96 five-min epochs = 8h) + 0x75 establishes heuristic_sleep_ first
+        var overnightEvents: [RingEvent] = [tsEvent]
+        for pktIdx in 0..<16 {
+            let ds = bedtimeStartDs + UInt32(pktIdx * 6 * 300 * 10)
+            var hrvBody = Data(capacity: 12)
+            for s in 0..<6 {
+                hrvBody.append(UInt8(59 + ((pktIdx + s) % 8)))
+                hrvBody.append(UInt8(36 + ((pktIdx + s) % 10)))
+            }
+            overnightEvents.append(makePacket(tag: 0x5D, ringDs: ds, body: hrvBody))
+        }
+        try await coordinator.processEvents(overnightEvents)
+        let heuristicCheck = try await dbService.fetchAllSleepEpisodes()
+        #expect(heuristicCheck.count == 1)
+        #expect(heuristicCheck[0].sessionId.hasPrefix("heuristic_sleep_"))
+
+        // Step 2: Build 19x 0x5A chunks (0..18) + 0x76 bedtime_period all stamped at noon (1,444,280 ds)
+        // Chunk 5 contains a mid-night 0xFF byte (2 min Awake) which MUST be preserved;
+        // Chunk 18 is the exact real fw 2.10.4 hex payload with 6 trailing 0xFF padding bytes (stripped!).
+        var chunkEvents: [RingEvent] = []
+        for idx in UInt8(0)..<18 {
+            var body = Data([idx])
+            if idx == 5 {
+                body.append(contentsOf: [0x00, 0x00, 0x55, 0x55, 0xFF, 0x55, 0x55, 0x55, 0xAA, 0xAA, 0x55, 0x55, 0x00])
+            } else if idx % 3 == 0 {
+                body.append(contentsOf: Array(repeating: UInt8(0x00), count: 13)) // Deep
+            } else if idx % 3 == 1 {
+                body.append(contentsOf: Array(repeating: UInt8(0x55), count: 13)) // Light
+            } else {
+                body.append(contentsOf: Array(repeating: UInt8(0xAA), count: 13)) // REM
+            }
+            chunkEvents.append(makePacket(tag: 0x5A, ringDs: noonSummaryDs, body: body))
+        }
+        let finalChunkBody = Data([0x12, 0x55, 0x55, 0x55, 0x5a, 0xaa, 0xaa, 0xaa, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])
+        chunkEvents.append(makePacket(tag: 0x5A, ringDs: noonSummaryDs, body: finalChunkBody))
+
+        // Real fw 2.10.4 0x76 bedtime_period: start=1,008,000 ds, end=1,300,800 ds (8h 08m)
+        let bedtime76Event = makePacket(tag: 0x76, ringDs: noonSummaryDs, body: Data([0x80, 0x61, 0x0f, 0x00, 0x40, 0xd9, 0x13, 0x00]))
+
+        // Split across TWO micro-batches with 0x76 arriving in Batch B (after chunks 0..11 in Batch A!)
+        try await coordinator.processEvents(Array(chunkEvents[0..<12]))
+        try await coordinator.processEvents(Array(chunkEvents[12..<19]) + [bedtime76Event])
+
+        // Verify single hardware "sleep_" episode anchored to bedtime (01:00 UTC), 8h 02m (NOT 88h 40m, NOT noon!)
+        let episodes = try await dbService.fetchAllSleepEpisodes()
+        #expect(episodes.count == 1)
+        let ep = try #require(episodes.first)
+        #expect(ep.sessionId == "sleep_\(bedtimeStartMs)")
+        #expect(!ep.sessionId.hasPrefix("heuristic_sleep_"))
+        #expect(ep.startTime == bedtimeStartMs)
+        #expect(ep.durationSeconds == (18 * 52 + 28) * 30) // 964 * 30s = 28,920s = 8h 02m
+        #expect(ep.endTime == bedtimeStartMs + Int64(28_920) * 1000)
+        #expect(ep.awakeSeconds == 120) // Mid-night 0xFF byte in chunk 5 preserved (4 * 30s = 120s), final chunk 0xFF stripped!
+        #expect(ep.deepSleepSeconds > 0)
+        #expect(ep.lightSleepSeconds > 0)
+        #expect(ep.remSleepSeconds > 0)
+        #expect(ep.sleepStages?.count == 97) // ceil(964 / 10) 5-minute downsampled bins
+        #expect(ep.lowestHeartRate == 59)
+        #expect(ep.averageRmssd >= 36.0 && ep.averageRmssd <= 46.0)
+
+        let eval = try #require(try await dbService.fetchDailyEvaluation(for: DailyEvaluationEngine.calculateWakeDate(forEndTimeMs: ep.endTime)))
+        #expect(eval.sleepScore > 0)
+        #expect(eval.readinessScore > 0)
+    }
+
+    @Test("reprocessStoredRawPackets purges bogus 88h 40m noon episode, stale future evaluation, and 589 ms outlier while preserving AI synthesis")
+    func testReprocessPurgesBogus88hNoonEpisodeAndStaleFutureEvalWhilePreservingAI() async throws {
+        let dbService = try DatabaseService(inMemory: true)
+        let coordinator = SyncCoordinator(database: dbService)
+
+        let bedtimeStartMs = Self.utcTimestampMs(year: 2026, month: 12, day: 19, hour: 1, minute: 0)
+        let bedtimeStartUnix = UInt32(bedtimeStartMs / 1000)
+        let bedtimeStartDs: UInt32 = 1_008_000
+        let noonSummaryDs: UInt32 = 1_444_280
+        let noonMs = bedtimeStartMs + Int64(noonSummaryDs - bedtimeStartDs) * 100
+
+        // Seed valid raw_ingestion_log packets (0x42, overnight 0x5D, noon 0x76 + 19x 0x5A)
+        var timeSyncBody = Data(count: 4)
+        timeSyncBody.withUnsafeMutableBytes { $0.storeBytes(of: bedtimeStartUnix.littleEndian, as: UInt32.self) }
+
+        var rawRows: [RawIngestionRecord] = [
+            RawIngestionRecord(receivedTimestamp: noonMs, packetType: 0x42, sequenceId: 0, framePayload: timeSyncBody, ringTimestampDecisec: Int64(bedtimeStartDs))
+        ]
+        var seq = 1
+        for pktIdx in 0..<16 {
+            let ds = bedtimeStartDs + UInt32(pktIdx * 6 * 300 * 10)
+            var hrvBody = Data(capacity: 12)
+            for _ in 0..<6 {
+                hrvBody.append(60)
+                hrvBody.append(40)
+            }
+            rawRows.append(RawIngestionRecord(receivedTimestamp: noonMs, packetType: 0x5D, sequenceId: seq, framePayload: hrvBody, ringTimestampDecisec: Int64(ds)))
+            seq += 1
+        }
+        rawRows.append(RawIngestionRecord(
+            receivedTimestamp: noonMs,
+            packetType: 0x76,
+            sequenceId: seq,
+            framePayload: Data([0x80, 0x61, 0x0f, 0x00, 0x40, 0xd9, 0x13, 0x00]),
+            ringTimestampDecisec: Int64(noonSummaryDs)
+        ))
+        seq += 1
+        for idx in UInt8(0)..<18 {
+            var body = Data([idx])
+            body.append(contentsOf: Array(repeating: UInt8(idx % 2 == 0 ? 0x55 : 0x00), count: 13))
+            rawRows.append(RawIngestionRecord(receivedTimestamp: noonMs, packetType: 0x5A, sequenceId: seq, framePayload: body, ringTimestampDecisec: Int64(noonSummaryDs)))
+            seq += 1
+        }
+        rawRows.append(RawIngestionRecord(
+            receivedTimestamp: noonMs,
+            packetType: 0x5A,
+            sequenceId: seq,
+            framePayload: Data([0x12, 0x55, 0x55, 0x55, 0x5a, 0xaa, 0xaa, 0xaa, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+            ringTimestampDecisec: Int64(noonSummaryDs)
+        ))
+        try await dbService.saveRawPackets(rawRows)
+
+        // Pre-seed the exact corruption left by v0.3.1:
+        // 1. Bogus 88h 40m episode anchored at noon ending on 2026-12-23
+        let bogus88hEpisode = SleepEpisodeRecord(
+            sessionId: "sleep_\(noonMs)",
+            startTime: noonMs,
+            endTime: noonMs + Int64(88 * 3600 + 40 * 60) * 1000,
+            durationSeconds: 88 * 3600 + 40 * 60,
+            efficiencyRatio: 0.72,
+            deepSleepSeconds: 50_000,
+            remSleepSeconds: 50_000,
+            lightSleepSeconds: 130_000,
+            awakeSeconds: 89_200,
+            lowestHeartRate: 60,
+            averageHeartRate: 70.0,
+            averageRmssd: 589.0,
+            temperatureDeviation: 0.0
+        )
+        try await dbService.saveSleepEpisode(bogus88hEpisode)
+
+        // 2. Corrupted 589 ms biometric sample at noon
+        try await dbService.saveBiometricSamples([
+            BiometricSampleRecord(timestamp: noonMs, heartRateBpm: 72.0, rmssdMs: 589.0, motionIntensity: 0.0, ppgSignalQuality: 0.33)
+        ])
+
+        // 3. Stale future evaluation on 2026-12-23 AND valid evaluation on actual wake date with AI synthesis
+        let validWakeDate = DailyEvaluationEngine.calculateWakeDate(forEndTimeMs: bedtimeStartMs + Int64(28_920) * 1000)
+        try await dbService.saveDailyEvaluation(DailyEvaluationRecord(
+            evaluationDate: "2026-12-23",
+            readinessScore: 80,
+            sleepScore: 80,
+            rhrBaseline: 60.0,
+            hrvBaseline: 589.0,
+            temperatureBaseline: nil,
+            aiSynthesisMarkdown: "Bogus future eval",
+            aiModelTag: "simulated-mock-v0.1",
+            generatedAt: noonMs
+        ))
+        try await dbService.saveDailyEvaluation(DailyEvaluationRecord(
+            evaluationDate: validWakeDate,
+            readinessScore: 85,
+            sleepScore: 85,
+            rhrBaseline: 60.0,
+            hrvBaseline: 40.0,
+            temperatureBaseline: nil,
+            aiSynthesisMarkdown: "Preserved valid date AI synthesis.",
+            aiModelTag: "simulated-mock-v0.1",
+            generatedAt: noonMs
+        ))
+
+        // Run reprocessStoredRawPackets() -> must purge bogus 88h episode, heal 589 ms, purge 2026-12-23, keep valid AI!
+        let summary = try await coordinator.reprocessStoredRawPackets()
+        #expect(summary.sleepEpisodesSynthesized == 1)
+        #expect(summary.dailyEvaluationsUpdated == 1)
+
+        let episodesAfter = try await dbService.fetchAllSleepEpisodes()
+        #expect(episodesAfter.count == 1)
+        #expect(episodesAfter[0].sessionId == "sleep_\(bedtimeStartMs)")
+        #expect(episodesAfter[0].durationSeconds == 28_920) // 8h 02m, NOT 88h 40m!
+
+        // Bogus future evaluation 2026-12-23 must be purged
+        #expect(try await dbService.fetchDailyEvaluation(for: "2026-12-23") == nil)
+
+        // Valid date evaluation preserved its AI synthesis and has clean 40 ms HRV baseline (NOT 589 ms!)
+        let healedEval = try #require(try await dbService.fetchDailyEvaluation(for: validWakeDate))
+        #expect(healedEval.aiSynthesisMarkdown == "Preserved valid date AI synthesis.")
+        #expect(healedEval.hrvBaseline == 40.0)
+
+        // Corrupted 589 ms biometric sample at noon was healed to 0.0
+        let noonBio = try await dbService.fetchBiometrics(from: noonMs, to: noonMs)
+        #expect(noonBio.count == 1)
+        #expect(noonBio[0].rmssdMs == 0.0)
     }
 }

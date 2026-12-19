@@ -111,8 +111,8 @@ public struct RingEvent: Sendable, Equatable {
             }
             return ("hrv_event", .hrv(samples: samples))
             
-        case 0x4B, 0x4E, 0x5A:
-            // Sleep stages: 2-bit hypnogram codes, 4 stages per byte
+        case 0x4B, 0x4E:
+            // Legacy/Mock sleep stages: 2-bit hypnogram codes, 4 stages per byte (LSB-first)
             var stages: [SleepStage] = []
             for byte in body {
                 stages.append(SleepStage(twoBitCode: (byte >> 0) & 0x03))
@@ -120,8 +120,54 @@ public struct RingEvent: Sendable, Equatable {
                 stages.append(SleepStage(twoBitCode: (byte >> 4) & 0x03))
                 stages.append(SleepStage(twoBitCode: (byte >> 6) & 0x03))
             }
-            let name = (tag == 0x4B ? "sleep_phase_info" : (tag == 0x4E ? "sleep_phase_details" : "sleep_phase_data"))
+            let name = (tag == 0x4B ? "sleep_phase_info" : "sleep_phase_details")
             return (name, .sleepPhases(stages: stages))
+
+        case 0x5A:
+            // Gen 3 sleep phase data chunk: [u8 packetIndex][1..13B of 30s 2-bit stages, MSB-first]
+            guard body.count >= 2 else {
+                return ("sleep_phase_data", .raw(bytes: body))
+            }
+            let b = Array(body)
+            let packetIndex = b[0]
+            let stageBytes = b.dropFirst()
+            var stages: [SleepStage] = []
+            stages.reserveCapacity(stageBytes.count * 4)
+            for byte in stageBytes {
+                stages.append(SleepStage(twoBitCode: (byte >> 6) & 0x03))
+                stages.append(SleepStage(twoBitCode: (byte >> 4) & 0x03))
+                stages.append(SleepStage(twoBitCode: (byte >> 2) & 0x03))
+                stages.append(SleepStage(twoBitCode: byte & 0x03))
+            }
+            var trailingFFBytes = 0
+            for byte in stageBytes.reversed() {
+                if byte == 0xFF {
+                    trailingFFBytes += 1
+                } else {
+                    break
+                }
+            }
+            return ("sleep_phase_data", .sleepPhaseDataChunk(SleepPhaseDataChunk(
+                packetIndex: packetIndex,
+                stages30s: stages,
+                trailingPaddingSlots: trailingFFBytes * 4
+            )))
+
+        case 0x76:
+            // Bedtime period window (8 bytes): [u32 LE startRingDeciseconds][u32 LE endRingDeciseconds]
+            guard body.count >= 8 else {
+                return ("bedtime_period", .raw(bytes: body))
+            }
+            let b = Array(body)
+            let start = UInt32(b[0]) | (UInt32(b[1]) << 8) | (UInt32(b[2]) << 16) | (UInt32(b[3]) << 24)
+            let end = UInt32(b[4]) | (UInt32(b[5]) << 8) | (UInt32(b[6]) << 16) | (UInt32(b[7]) << 24)
+            guard end >= start else {
+                return ("bedtime_period", .raw(bytes: body))
+            }
+            return ("bedtime_period", .bedtimePeriod(BedtimePeriod(
+                startRingDeciseconds: start,
+                endRingDeciseconds: end
+            )))
             
         case 0x60:
             // Nocturnal IBI and amplitude (14 bytes: 6x IBI high bytes, 6x amplitude bytes, 12-bit IBI LSBs + 4-bit shift)

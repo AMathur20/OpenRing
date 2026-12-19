@@ -1,5 +1,8 @@
 # OpenRing `v0.3.1` (`0.3.1`) Release Notes
 
+> [!NOTE]
+> **Historical Release Snapshot:** Git tag `v0.3.1` (`36ab9d4`) has been superseded by **`v0.3.1.1` (`0.3.1.1`, build `6`)** — see [**`RELEASE_v0.3.1.1.md`**](RELEASE_v0.3.1.1.md) for current release notes.
+
 **Release Version:** `v0.3.1` (`0.3.1`, build `5`)  
 **Release Tag:** [`v0.3.1`](https://github.com/AMathur20/OpenRing/releases/tag/v0.3.1)  
 **Builds On:** [`v0.3`](RELEASE_v0.3.md) (`689b76c`), [`v0.2-testable`](RELEASE_v0.2.md) (`e3f3a7a`), & [`v0.1-testable`](RELEASE_v0.1.md) (`c3b9226`)  

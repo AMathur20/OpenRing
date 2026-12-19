@@ -110,6 +110,7 @@ public struct RawTagSummary: Sendable, Identifiable, Equatable {
         case 0x5D: return ("hrv_event", true)
         case 0x60: return ("ibi_and_amplitude", true)
         case 0x6A: return ("sleep_period_info", true)
+        case 0x76: return ("bedtime_period", true)
         case 0x80: return ("green_ibi_quality", true)
 
         // Known Oura Gen 3 tags currently captured as `.raw` (triage targets for Phase 8)
@@ -121,6 +122,8 @@ public struct RawTagSummary: Sendable, Identifiable, Equatable {
         case 0x5B: return ("ble_connection (raw)", false)
         case 0x5C: return ("sleep_session_meta (raw)", false)
         case 0x61: return ("debug_data (raw)", false)
+        case 0x67: return ("raw_ppg_summary (raw)", false)
+        case 0x68: return ("raw_ppg_data (raw)", false)
         case 0x6C: return ("meas_quality (raw)", false)
         case 0x6D: return ("spo2_ibi_and_amplitude (raw)", false)
         case 0x6F: return ("spo2_event (raw)", false)

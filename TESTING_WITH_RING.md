@@ -1,6 +1,6 @@
-# OpenRing Physical Ring Testing Protocol (`v0.3.1`)
+# OpenRing Physical Ring Testing Protocol (`v0.3.1.1`)
 
-This document provides a step-by-step engineering runbook for deploying **OpenRing `v0.3.1`** (`0.3.1`, build `5`, git tag `v0.3.1` — [`RELEASE_v0.3.1.md`](RELEASE_v0.3.1.md)) to a physical iPhone and verifying real-world Bluetooth Low Energy (BLE) discovery, AES-128 cryptographic authentication, Keychain persistence, odd Gen 3 response tags, **auto-sync on connect**, unified data+battery sync with **`Syncing XX%`** progress, overnight Gen 3 binary decoders (`0x6A`, `0x72`, `0x60`, `0x75` @ 30s), Gen 3 heuristic 4-stage sleep synthesis + lossless raw-packet reprocessing, daytime `0x80` IBI & `0x46` temperature ingestion, Live Daytime Vitals, foreground auto-reconnect, deterministic scoring, local diagnostic inspection (with Copy/Share `.txt`), and simulated offline Edge AI streaming with an actual **Oura Ring Gen 3** (Horizon or Heritage).
+This document provides a step-by-step engineering runbook for deploying **OpenRing `v0.3.1.1`** (`0.3.1.1`, build `6`, git tag `v0.3.1.1` — [`RELEASE_v0.3.1.1.md`](RELEASE_v0.3.1.1.md)) to a physical iPhone and verifying real-world Bluetooth Low Energy (BLE) discovery (via the dedicated **`RingConnectionView`** sub-page in Settings), AES-128 cryptographic authentication, Keychain persistence, odd Gen 3 response tags, **auto-sync on connect**, unified data+battery sync with **`Syncing XX%`** progress, Gen 3 post-wake **`0x5A` MSB-first 30-second + `0x76` bedtime-anchored hardware hypnograms**, overnight Gen 3 decoders (`0x6A`, `0x72`, `0x60`, `0x75` @ 30s) + heuristic fallback, lossless `v2` launch auto-heal reprocessing, daytime `0x80` (`|diff| <= 300 ms`) & `0x46` ingestion, Live Daytime Vitals, foreground auto-reconnect, deterministic scoring, local diagnostic inspection (with Copy/Share `.txt`), and simulated offline Edge AI streaming with an actual **Oura Ring Gen 3** (Horizon or Heritage).
 
 > [!TIP]
 > **Full Structured Test-Case Suite (`T5`):** For the complete numbered validation matrix (macOS Swift 6 tests, `openring-mock` virtual ring checks, physical iPhone + Gen 3 triage cases, and raw firmware tag capture templates), see [**`TEST_VALIDATION_GUIDE.md`**](TEST_VALIDATION_GUIDE.md).
@@ -17,9 +17,9 @@ This document provides a step-by-step engineering runbook for deploying **OpenRi
    - USB-C or Lightning cable to connect iPhone to Mac.
 2. **Apple Developer Account**:
    - A free personal Apple ID is sufficient (no paid developer program required).
-3. **No `.gguf` Model Download Required for `v0.3.1` (`0.3.1`)**:
+3. **No `.gguf` Model Download Required for `v0.3.1.1` (`0.3.1.1`)**:
    - **`OpenRing.xcodeproj` builds and deploys directly out of the box without any `.gguf` model file.**
-   - `v0.3.1` runs the offline simulated backend (`MockInferenceBackend`, labeled in the UI as `"Simulated AI (Mock Backend — On-Device llama.cpp Deferred)"`) so BLE, SQLite WAL, DSP, and UI testing are completely unblocked.
+   - `v0.3.1.1` runs the offline simulated backend (`MockInferenceBackend`, labeled in the UI as `"Simulated AI (Mock Backend — On-Device llama.cpp Deferred)"`) so BLE, SQLite WAL, DSP, and UI testing are completely unblocked.
    - Optional preparation for **`v0.4` (Phase 6B On-Device Edge AI** — real `llama.cpp` + Metal GPU integration with explicit in-app `.gguf` downloader): [`scripts/download_model.sh`](scripts/download_model.sh) downloads `Llama-3.2-3B-Instruct-Q4_K_M.gguf` (`~2.02 GB`), which is **not** needed for this protocol.
 
 ---
@@ -64,9 +64,9 @@ Oura Ring Gen 3 uses a single-bonded BLE stack: it only authenticates a central 
 
 1. **Place the Ring on the Charger**:
    - Place the ring on its USB-powered charging dock and confirm the charger LED pulses gently (white or light green), keeping the ring in continuous BLE advertising mode.
-2. **Scan & Connect in OpenRing (via Guided Onboarding or Settings)**:
-   - On first launch (or anytime via **Tab 4: Settings → My Oura Ring → Pairing & Setup Guide...**), you can walk through the 3-step **`PairingOnboardingSheet`** wizard, OR configure manually in **Tab 4: Settings**:
-   - Under **My Oura Ring**, tap **"Scan for Oura Ring"** (toggles to **"Stop Scanning"** with a 15-second scan timeout).
+2. **Scan & Connect in OpenRing (via Guided Onboarding or Ring Connection)**:
+   - On first launch (or anytime via **Tab 4: Settings → My Oura Ring → Ring Connection → Pairing & Setup Guide...**), you can walk through the 3-step **`PairingOnboardingSheet`** wizard, OR configure manually in **Tab 4: Settings → My Oura Ring → Ring Connection** (`RingConnectionView`):
+   - Tap **"Scan for Oura Ring"** (toggles to **"Stop Scanning"** with a 15-second scan timeout).
    - Watch the discovered ring list populate with your ring's name (e.g., `Oura Ring Gen3 <XXXX>`) and signal strength (`RSSI: -XX dBm`).
    - Tap **"Connect"** next to your ring.
 3. **Provision a New AES-128 Key (`Packet 0x24`)**:
@@ -88,15 +88,15 @@ Oura Ring Gen 3 uses a single-bonded BLE stack: it only authenticates a central 
    - In OpenRing **Tab 4: Settings → Advanced Options → Cryptographic Handshake (AES-128)** (or Step 3 of **Pairing & Setup Guide...**), tap **"Import 16-Byte Hex Key..."**.
    - Enter the 32-character hexadecimal key and tap **"Save Key to BLE Engine & Keychain"**.
    - Disable Bluetooth on any other device running the official Oura app to avoid GATT connection contention.
-   - Return to **Settings → My Oura Ring**, tap **"Scan for Oura Ring"**, locate your ring (with RSSI), and tap **"Connect"**. OpenRing executes the AES-128-ECB-PKCS#7 handshake automatically.
+   - Return to **Settings → My Oura Ring → Ring Connection**, tap **"Scan for Oura Ring"**, locate your ring (with RSSI), and tap **"Connect"**. OpenRing executes the AES-128-ECB-PKCS#7 handshake automatically.
 
 ---
 
 ## Step 3: Verification of Handshake, Telemetry & Local Posture
 
-In **Tab 4: Settings** (and **Settings → Advanced Options**), verify the following controls and indicators:
+In **Tab 4: Settings** (including **Ring Connection** and **Advanced Options**), verify the following controls and indicators:
 
-1. **My Oura Ring** (Main Settings):
+1. **My Oura Ring → Ring Connection** (`RingConnectionView`):
    - **Status**: `Connected (Authenticated)`.
    - **Selected Ring**: Shows the connected peripheral name.
    - **Automatic Telemetry & Sync on Connect (`autoSyncOnConnect`)**: Connecting from a disconnected state automatically waits `250 ms` for the `0x13` TimeSync ACK and invokes `BLEEngine.syncDataAndTelemetry(includeFirmware: true)`, sending `0x0C` (battery), `0x08` (firmware), and `0x10` (incremental history) spaced by `150 ms`. Confirm **Ring Battery** (e.g., `88%`, decoded from odd response tag **`0x0D`** with optional charging status byte) and **Firmware** (e.g., `2.10.4`, extracted from `bytes[3..<6]` of the 18-byte odd response tag **`0x09`**) populate automatically with **no separate Battery/Firmware button needed**. *(Standard GATT `0x180F`/`0x2A19` and `0x180A`/`0x2A26` remain fallbacks for non-Gen-3 peripherals.)*
@@ -115,7 +115,7 @@ In **Tab 4: Settings** (and **Settings → Advanced Options**), verify the follo
    - **Diagnostics & Hardware Triage**: **View Local Diagnostic Logs & Raw Packets** (both Subsystem Logs and Raw Event Tag Inspector support **Copy** & **Share `.txt`**).
    - **Local Database (SQLite WAL)**: Shows `SQLite 3 (WAL Mode)` and live counts for **Biometric Samples Stored**, **Temperature Samples Stored**, **Sleep Episodes Stored**, **Daily Evaluations Stored**, **Raw Packets Stored**, **Database File Size (`KB`)**, **Reprocess Stored Raw Packets**, and **Prune Raw Packets (> 30 Days)**.
 5. **About OpenRing** (Main Settings):
-   - Displays **App Version (`0.3.1`)**, clickable **Release Tag (`v0.3.1`)** linking to [GitHub Releases](https://github.com/AMathur20/OpenRing/releases/tag/v0.3.1), the **`Offline-First Architecture`** posture, GPLv3 credits, GitHub repo link, and **Product Roadmap (v1.0 – v3.0)** (`v0.3.1` → `v0.4` → `v1.0` → `v2.0` [incl. Daily Steps Counter] → `v3.0` [Write to Apple Health]).
+   - Displays **App Version (`0.3.1.1`)**, clickable **Release Tag (`v0.3.1.1`)** linking to [GitHub Releases](https://github.com/AMathur20/OpenRing/releases/tag/v0.3.1.1), the **`Offline-First Architecture`** posture, GPLv3 credits, GitHub repo link, and **Product Roadmap (v1.0 – v3.0)** (`v0.3.1.1` → `v0.4` → `v1.0` → `v2.0` [incl. Daily Steps Counter] → `v3.0` [Write to Apple Health]).
 
 ---
 
@@ -134,12 +134,12 @@ In **Tab 4: Settings** (and **Settings → Advanced Options**), verify the follo
      - **Tag `0x6A` (`sleep_period_info`)**: Decodes 30-second nocturnal HR, respiratory rate, motion count, and on-ring sleep state.
      - **Tag `0x72` (`sleep_acm_period`)**: Decodes `6× UInt16 LE` MAD/angle stats per 30s window into normalized `motionIntensity` (`0.0...1.0`) for 5-min nocturnal epochs.
      - **Tag `0x60` (`ibi_and_amplitude`)**: Decodes 6 nocturnal IBI beats + amplitude quality (archived losslessly in `raw_ingestion_log` so `biometric_samples` stays cleanly aligned to `0x5D`/`0x80`).
-     - **Tag `0x80` (`green_ibi_quality`)**: Decodes daytime optical IBI bursts into `biometric_samples` (300–2000 ms physiological filter, mean HR, outlier-safe adjacent-pair rMSSD, signal quality).
+     - **Tag `0x80` (`green_ibi_quality`)**: Decodes daytime optical IBI bursts into `biometric_samples` (`300...2000 ms` physiological filter + `|diff| <= 300 ms` adjacent-beat artifact rejection preventing HRV spikes, mean HR, adjacent-pair rMSSD, signal quality).
      - **Tags `0x46` / `0x69` / `0x75`**: Decodes skin temperature readings in centi-°C into `temperature_telemetry` (`0x75` stepped at **30 seconds** per sample; `0x46`/`0x69` at 5 minutes).
-     - **Tags `0x4B` / `0x4E` / `0x5A` (or Gen 3 Heuristic Synthesis)**: Decodes 4-stage-per-byte hardware hypnograms when present; on Gen 3 `fw 2.10.4` (which computes staging off-ring via NSSA), `SyncCoordinator` synthesizes a 4-stage `heuristic_sleep_...` episode directly from `0x5D` + `0x6A` + `0x72` + `0x75` calibrated on nocturnal median (p50) HR!
-     - **All Frames (including labeled `.raw` tags `0x4A`, `0x50`, `0x5C`, `0x6C`, `0x6D`, `0x43`, `0x45`, `0x5B`, `0x61`)**: Losslessly archived into SQLite `raw_ingestion_log` before evaluation.
+     - **Tags `0x5A` + `0x76` (Gen 3 Post-Wake Hardware Hypnograms) & Legacy `0x4B`/`0x4E` / Heuristic Fallback**: On Gen 3 `fw 2.10.4`, post-wake `0x5A` (`sleep_phase_data`, 14B MSB-first 30-second chunks) is assembled against `0x76` (`bedtime_period`, 8B) and majority-downsampled 10×30s → 5-minute epochs (`Hardware Hypnogram (Ring Firmware 0x4B/0x4E/0x5A)`). When `0x5A`/`0x76` has not yet been emitted, `SyncCoordinator` synthesizes a calibrated 4-stage `heuristic_sleep_...` episode from `0x5D` + `0x6A` + `0x72` + `0x75`.
+     - **All Frames (including labeled `.raw` tags `0x49`, `0x4C`, `0x4F`, `0x58`, `0x67`, `0x68`, `0x4A`, `0x50`, `0x5C`, `0x6C`, `0x6D`, `0x43`, `0x45`, `0x5B`, `0x61`)**: Losslessly archived into SQLite `raw_ingestion_log` before evaluation.
    - `SyncCoordinator` buffers streamed frames in **64-event micro-batches** (plus idle debounce / stream-close flush) and commits atomically via `saveSyncBatch` in SQLite WAL, runs `DailyEvaluationEngine` when sleep sessions update, updates **Last Sync**, and triggers automatic refresh across all 4 tabs.
-   - **Lossless Raw Reprocessing**: If you upgraded from `v0.3` with overnight raw packets already stored in SQLite, `v0.3.1` automatically runs a one-time launch reprocess (`reprocessStoredRawPackets()`) to synthesize sleep episodes and evaluations without waiting another night; you can also re-run it anytime via **Settings → Advanced Options → Reprocess Stored Raw Packets**.
+   - **Lossless `v2` Automatic Launch Heal Reprocess**: Upgrading to `v0.3.1.1` automatically runs a one-time `v2` launch reprocess (`org.openring.rawReprocessVersion = 2`) that clears any stale bogus episodes/evaluations while preserving AI markdown and cleanly rebuilds bedtime-anchored sleep episodes from `raw_ingestion_log`; you can also re-run it anytime via **Settings → Advanced Options → Reprocess Stored Raw Packets**.
    - To replay the ring's entire stored history from timestamp `0` (ignoring the saved incremental cursor), go to **Settings → Advanced Options → Sync Maintenance** and tap **"Full Re-Sync from Start (0x10)"** (note: `v3_storage_hardening` deduplicates identical raw packets automatically so re-syncing does not bloat `raw_ingestion_log`).
 
 ---
@@ -165,7 +165,7 @@ In **Tab 4: Settings** (and **Settings → Advanced Options**), verify the follo
 * **Circular Sleep Score Gauge ($0–100$, `DEC-016`)**: Tier titles `Optimal Sleep` ($\ge 85$), `Good Rest` ($70–84$), `Fair Rest` ($55–69$), and `Fragmented Sleep` ($< 55$).
 * **Interactive 60 FPS Hypnogram (`HypnogramChartView`)**:
   - Touch and drag across the floating 5-minute `RectangleMark` stage bands to scrub individual epochs across Awake, REM, Light, and Deep stages.
-  - Confirm the source badge underneath the chart reads **`Hardware Hypnogram (Ring Firmware 0x4B/0x4E/0x5A)`** when hardware stages were synced (e.g., `MockRunner` / Gen 2), or **`Heuristic Sleep Staging (Gen 3 Sensors: 0x5D / 0x6A / 0x72)`** (`DEC-011`, `DEC-022`) on physical Gen 3 `fw 2.10.4` hardware.
+  - Confirm the source badge underneath the chart reads **`Hardware Hypnogram (Ring Firmware 0x4B/0x4E/0x5A)`** when hardware stages were synced (`MockRunner` / Gen 2 / Gen 3 `fw 2.10.4` post-wake `0x5A` + `0x76`), or **`Heuristic Sleep Staging (Gen 3 Sensors: 0x5D / 0x6A / 0x72)`** (`DEC-011`, `DEC-022`) prior to `0x5A`/`0x76` arrival.
 * **Stage Breakdown**: Confirms durations for **`Deep Sleep`** (`Target: >= 1h 30m`), **`REM Sleep`** (`Target: >= 1h 30m`), **`Light Sleep`**, and **`Awake / Latency`**.
 
 ### Tab 3: Recovery (`RecoveryCoachView`)
@@ -208,4 +208,4 @@ OpenRing includes an offline ring-buffered diagnostic logger (`DiagnosticLogger`
    - **`Raw Event Tag Inspector`**: Inspects `raw_ingestion_log` directly with **Copy Report** and **Share** (`openring-raw-tags.txt`) actions in the top toolbar:
      - **Observed Packet Tags**: Displays hex tag ID, name, packet count, **`Recognized`** vs **`Unrecognized (.raw)`** badge, and latest hex payload preview.
      - **Recent Raw Packets**: Displays tag hex, sequence ID, receive timestamp, and raw hex payload.
-3. Use **Copy Report** or **Share** to export any newly observed **`Unrecognized (.raw)`** tags (beyond the already-decoded Gen 3 overnight tags `0x6A`/`0x72`/`0x60`/`0x5D`/`0x75` and labeled `.raw` tags `0x4A`/`0x50`/`0x5C`/`0x6C`/`0x6D`/`0x43`/`0x45`/`0x5B`/`0x61`) using the capture template in [**`TEST_VALIDATION_GUIDE.md`**](TEST_VALIDATION_GUIDE.md).
+3. Use **Copy Report** or **Share** to export any newly observed **`Unrecognized (.raw)`** tags (beyond the decoded Gen 3 tags `0x5A`/`0x76`/`0x6A`/`0x72`/`0x60`/`0x5D`/`0x75` and labeled `.raw` tags `0x49`/`0x4C`/`0x4F`/`0x58`/`0x67`/`0x68`/`0x4A`/`0x50`/`0x5C`/`0x6C`/`0x6D`/`0x43`/`0x45`/`0x5B`/`0x61`) using the capture template in [**`TEST_VALIDATION_GUIDE.md`**](TEST_VALIDATION_GUIDE.md).

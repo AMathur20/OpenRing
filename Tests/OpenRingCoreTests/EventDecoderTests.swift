@@ -248,5 +248,83 @@ struct EventDecoderTests {
         #expect(nShort == "ibi_and_amplitude")
         #expect(pShort == .raw(bytes: shortBody))
     }
+
+    @Test("Decode Sleep Phase Data Chunk (Tag 0x5A) MSB-first with trailing 0xFF padding count from real Gen 3 fw 2.10.4 capture")
+    func testDecodeSleepPhaseDataChunk0x5A() {
+        // Real captured final 0x5A chunk (#18): 12 55 55 55 5a aa aa aa ff ff ff ff ff ff
+        let prefixed = Data([0xFE, 0xED, 0x12, 0x55, 0x55, 0x55, 0x5A, 0xAA, 0xAA, 0xAA, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])
+        let slice = prefixed[2...]
+        #expect(slice.startIndex == 2)
+
+        let (name, payload) = RingEvent.decodeEventBody(tag: 0x5A, body: slice)
+        #expect(name == "sleep_phase_data")
+
+        guard case .sleepPhaseDataChunk(let chunk) = payload else {
+            Issue.record("Expected .sleepPhaseDataChunk payload")
+            return
+        }
+        #expect(chunk.packetIndex == 18)
+        #expect(chunk.stages30s.count == 52)
+        #expect(chunk.trailingPaddingSlots == 24)
+        // First 14 slots are Light (0x55 x3 + high nibble of 0x5A), next 14 are REM (low nibble of 0x5A + 0xAA x3)
+        #expect(Array(chunk.stages30s[0..<14]) == Array(repeating: .light, count: 14))
+        #expect(Array(chunk.stages30s[14..<28]) == Array(repeating: .rem, count: 14))
+        #expect(Array(chunk.stages30s[28..<52]) == Array(repeating: .awake, count: 24))
+
+        // Mid-stream 0xFF bytes (genuine 2-min awake burst) must NOT be stripped or counted as trailing padding
+        let midAwake = Data([0x03, 0x55, 0xFF, 0x55])
+        let (_, midPayload) = RingEvent.decodeEventBody(tag: 0x5A, body: midAwake)
+        guard case .sleepPhaseDataChunk(let midChunk) = midPayload else {
+            Issue.record("Expected .sleepPhaseDataChunk for mid-stream awake")
+            return
+        }
+        #expect(midChunk.packetIndex == 3)
+        #expect(midChunk.trailingPaddingSlots == 0)
+        #expect(midChunk.stages30s.count == 12)
+        #expect(Array(midChunk.stages30s[4..<8]) == Array(repeating: .awake, count: 4))
+
+        // Short (< 2B) payload falls back to .raw
+        let shortBody = Data([0x12])
+        let (nShort, pShort) = RingEvent.decodeEventBody(tag: 0x5A, body: shortBody)
+        #expect(nShort == "sleep_phase_data")
+        #expect(pShort == .raw(bytes: shortBody))
+    }
+
+    @Test("Decode Bedtime Period (Tag 0x76) from real Gen 3 fw 2.10.4 capture")
+    func testDecodeBedtimePeriod0x76() {
+        // Real captured 0x76: 80 61 0f 00 40 d9 13 00 -> start=1,008,000 ds, end=1,300,800 ds, dur=29,280s (8h 08m)
+        let prefixed = Data([0xAB, 0xCD, 0x80, 0x61, 0x0F, 0x00, 0x40, 0xD9, 0x13, 0x00])
+        let slice = prefixed[2...]
+        #expect(slice.startIndex == 2)
+
+        let (name, payload) = RingEvent.decodeEventBody(tag: 0x76, body: slice)
+        #expect(name == "bedtime_period")
+        let expected = BedtimePeriod(startRingDeciseconds: 1_008_000, endRingDeciseconds: 1_300_800)
+        #expect(payload == .bedtimePeriod(expected))
+        #expect(expected.durationSeconds == 29_280.0)
+
+        // Invalid reversed window (end < start) falls back to .raw
+        let reversed = Data([0x40, 0xD9, 0x13, 0x00, 0x80, 0x61, 0x0F, 0x00])
+        let (_, revPayload) = RingEvent.decodeEventBody(tag: 0x76, body: reversed)
+        #expect(revPayload == .raw(bytes: reversed))
+
+        // Short (< 8B) payload falls back to .raw
+        let shortBody = Data([0x80, 0x61, 0x0F, 0x00])
+        let (nShort, pShort) = RingEvent.decodeEventBody(tag: 0x76, body: shortBody)
+        #expect(nShort == "bedtime_period")
+        #expect(pShort == .raw(bytes: shortBody))
+    }
+
+    @Test("Legacy 0x4B and 0x4E sleep phase tags remain unchanged on .sleepPhases (LSB-first)")
+    func testLegacySleepPhaseTags0x4BAnd0x4ERegression() {
+        // 0b11_10_01_00 = 0xE4 -> LSB-first [deep, light, rem, awake]
+        let (n4B, p4B) = RingEvent.decodeEventBody(tag: 0x4B, body: Data([0xE4]))
+        #expect(n4B == "sleep_phase_info")
+        #expect(p4B == .sleepPhases(stages: [.deep, .light, .rem, .awake]))
+
+        let (n4E, p4E) = RingEvent.decodeEventBody(tag: 0x4E, body: Data([0xE4]))
+        #expect(n4E == "sleep_phase_details")
+        #expect(p4E == .sleepPhases(stages: [.deep, .light, .rem, .awake]))
+    }
 }
 

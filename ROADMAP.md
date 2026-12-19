@@ -1,10 +1,10 @@
-# OpenRing Roadmap: `v0.3.1` → `v1.0` (and `v2.0` / `v3.0`)
+# OpenRing Roadmap: `v0.3.1.1` → `v1.0` (and `v2.0` / `v3.0`)
 
-This roadmap synthesizes every requirement, bug, architectural gap, and release gate across `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`/`OpenRingApp`, `OpenRing.xcodeproj`, and the project docs ([`Implementation Plan.md`](Implementation%20Plan.md), [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md), [`Decisions Log.md`](Decisions%20Log.md), [`RELEASE_v0.3.1.md`](RELEASE_v0.3.1.md), [`RELEASE_v0.3.md`](RELEASE_v0.3.md)).
+This roadmap synthesizes every requirement, bug, architectural gap, and release gate across `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`/`OpenRingApp`, `OpenRing.xcodeproj`, and the project docs ([`Implementation Plan.md`](Implementation%20Plan.md), [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md), [`Decisions Log.md`](Decisions%20Log.md), [`RELEASE_v0.3.1.1.md`](RELEASE_v0.3.1.1.md), [`RELEASE_v0.3.1.md`](RELEASE_v0.3.1.md)).
 
 > [!TIP]
-> **Current Release (`v0.3.1` / `0.3.1`, build `5`) & Next Up (`v0.4` Phase 6B On-Device Edge AI):**
-> **[`v0.3.1`](https://github.com/AMathur20/OpenRing/releases/tag/v0.3.1)** completes physical Oura Ring Gen 3 (`oura_A038F8A7331B`, fw `2.10.4`) overnight sleep triage (`0x6A` `sleep_period_info`, `0x72` `sleep_acm_period` 6× `UInt16 LE`, `0x60` `ibi_and_amplitude`, `0x75` 30s spacing fix, Gen 3 heuristic 4-stage sleep synthesis, chunked lossless `reprocessStoredRawPackets()`, `autoSyncOnConnect`, unified `syncDataAndTelemetry()`, `%` sync progress, and Raw Event Tag Inspector `.txt` Copy/Share export) with **125/125 Swift Testing tests across 9 suites (`56/10/30/10/19`)** + **58/58 `TestRunner` tests** passing with 0 errors and 0 warnings on **both** Apple CLT Swift `6.1.2` / Xcode 16 and Xcode 27.3 / Swift `6.4.4`. **Next up is `v0.4` (Phase 6B): real `llama.cpp` + Apple Metal GPU inference** with the opt-in, RAM-recommended in-app `.gguf` downloader.
+> **Current Release (`v0.3.1.1` / `0.3.1.1`, build `6`) & Next Up (`v0.4` Phase 6B On-Device Edge AI):**
+> **[`v0.3.1.1`](https://github.com/AMathur20/OpenRing/releases/tag/v0.3.1.1)** delivers real Gen 3 (`fw 2.10.4`) post-wake **`0x5A` (`sleep_phase_data`) MSB-first 30-second chunk decoding** anchored to **`0x76` (`bedtime_period`)** (eliminating the `88h 40m` noon-anchor duration bug), adds the `|diff| <= 300 ms` adjacent-beat artifact filter to `0x80` daytime IBI (eliminating the `589 ms` HRV spike), runs a lossless `v2` launch auto-heal reprocess (`org.openring.rawReprocessVersion = 2`) preserving AI syntheses, and extracts ring controls into a dedicated **`RingConnectionView`** sub-page in Settings — verified with **131/131 Swift Testing tests across 9 suites (`59/10/33/10/19`)** + **58/58 `TestRunner` tests** (0 errors, 0 warnings on **both** Apple CLT Swift `6.1.2` / Xcode 16 and Xcode 27.3 / Swift `6.4.4`). **Next up is `v0.4` (Phase 6B): real `llama.cpp` + Apple Metal GPU inference** with the opt-in, RAM-recommended in-app `.gguf` downloader.
 
 ---
 
@@ -12,8 +12,8 @@ This roadmap synthesizes every requirement, bug, architectural gap, and release 
 
 ```mermaid
 flowchart LR
-    V03["v0.3 (689b76c)"] --> V031["v0.3.1 Current Release (0.3.1)"]
-    V031 --> V04["v0.4 Phase 6B On-Device Edge AI (Next)"]
+    V031["v0.3.1 (36ab9d4)"] --> V0311["v0.3.1.1 Current Release (0.3.1.1)"]
+    V0311 --> V04["v0.4 Phase 6B On-Device Edge AI (Next)"]
     V04 --> V10["v1.0 Production Sideload Release"]
     V10 --> V20["v2.0 Model Updater, Steps & Workouts"]
     V20 --> V30["v3.0 Write to Apple Health (HealthKit)"]
@@ -56,7 +56,7 @@ flowchart LR
 
 ---
 
-## Phase B.1 — `v0.3.1` Overnight Gen 3 Decoders, Heuristic Sleep & Streamlined Sync (COMPLETED — Current Release `0.3.1`, build `5`, `DEC-022`)
+## Phase B.1 — `v0.3.1` Overnight Gen 3 Decoders, Heuristic Sleep & Streamlined Sync (COMPLETED — `36ab9d4`, `DEC-022`)
 - [x] **Real Gen 3 `fw 2.10.4` Overnight Decoders ([`RingEvent.swift`](Sources/OpenRingCore/Decoders/RingEvent.swift), [`EventPayloads.swift`](Sources/OpenRingCore/Decoders/EventPayloads.swift)):**
   - Decoded `0x6A` (`sleep_period_info`), `0x72` (`sleep_acm_period`, 6× `UInt16 LE` nocturnal motion), and `0x60` (`ibi_and_amplitude`).
   - Fixed `0x75` (`sleep_temp`) 30-second inter-sample spacing and added `.raw` labels for observed Gen 3 overnight tags (`0x4A`, `0x50`, `0x5C`, `0x6C`, `0x6D`).
@@ -67,7 +67,18 @@ flowchart LR
   - Unified `syncDataAndTelemetry()` (Sync refreshes both ring history + battery), removed separate Battery/Firmware button from Settings (info rows stay auto-populated), moved battery badge next to `Oura Ring Connected` in Readiness status bar, rendered `%` completed sync progress (`Syncing XX%`), and added `autoSyncOnConnect` (auto-syncs battery + firmware + incremental data on connect from disconnected state).
   - Added Copy & Share (`.txt`) export in **Raw Event Tag Inspector**.
 - [x] **Expanded Verification Gate:** **125 Swift Testing tests across 9 suites (`56/10/30/10/19`)** + **58 standalone `TestRunner` tests**, 0 errors/0 warnings on both Swift `6.1.2` and Swift `6.4.4`.
-- [ ] **Optional Remaining Firmware Tags (Deferred to `v1.0` / as observed):** `0x44` IBI, `0x49`/`0x4C`/`0x4F`/`0x58` legacy sleep summaries, and `0x6F`/`0x70` SpO2 if observed in future captures.
+
+---
+
+## Phase B.2 — `v0.3.1.1` Hardware `0x5A`/`0x76` Hypnograms, `0x80` Artifact Filter & `RingConnectionView` (COMPLETED — Current Release `0.3.1.1`, build `6`, `DEC-023`)
+- [x] **Gen 3 `fw 2.10.4` `0x5A` MSB-First 30s & `0x76` Bedtime-Anchored Hypnograms ([`EventPayloads.swift`](Sources/OpenRingCore/Decoders/EventPayloads.swift), [`RingEvent.swift`](Sources/OpenRingCore/Decoders/RingEvent.swift), [`SyncCoordinator.swift`](Sources/OpenRingStorage/SyncCoordinator.swift)):**
+  - Decoded `0x5A` (`sleep_phase_data`, 14B) with `b[0]` chunk index + `b[1...13]` 52× 30s MSB-first stages (stripping trailing `0xFF` only on final chunk) and `0x76` (`bedtime_period`, 8B `[startRingDeciseconds, endRingDeciseconds]`).
+  - Anchored assembled `0x5A` chunks to `0x76` bedtime/wake windows and majority-downsampled 10× 30s → 5-minute epochs — eliminating the `88h 40m` noon-anchor explosion — and labeled `0x67`/`0x68` PPG `.raw` tags.
+- [x] **`0x80` Daytime IBI Artifact Filter (`|diff| <= 300 ms`):** Added adjacent-beat jump rejection to `SyncCoordinator.makeBiometricSampleFromIBI`, eliminating the `589 ms` daytime HRV spike.
+- [x] **Lossless `v2` Launch Auto-Heal Reprocess (`org.openring.rawReprocessVersion = 2`):** Automatically clears stale bogus episodes/evaluations on launch and rebuilds from `raw_ingestion_log` while preserving per-day `aiSynthesisMarkdown` & `aiModelTag` ([`OpenRingApp.swift`](Sources/OpenRingApp/OpenRingApp.swift), [`DatabaseService.swift`](Sources/OpenRingStorage/DatabaseService.swift)).
+- [x] **Dedicated `RingConnectionView` Settings Sub-Page ([`RingConnectionView.swift`](Sources/OpenRingUI/Views/RingConnectionView.swift), [`SettingsView.swift`](Sources/OpenRingUI/Views/SettingsView.swift)):** Moved `Scan`, `Sync History`, `Disconnect`, and `Pairing & Setup Guide...` into a dedicated **Ring Connection** sub-screen.
+- [x] **Expanded Verification Gate:** **131 Swift Testing tests across 9 suites (`59/10/33/10/19`)** + **58 standalone `TestRunner` tests**, 0 errors/0 warnings on both Swift `6.1.2` and Swift `6.4.4`.
+- [ ] **Optional Remaining Firmware Tags (Deferred to `v1.0` / as observed):** Structural decoding of `0x49`/`0x4C`/`0x4F`/`0x58` sleep summaries (layouts documented in `OpenRing App Engineering Docs.md`), `0x44` IBI, and `0x6F`/`0x70` SpO2 if needed.
 
 ---
 
@@ -129,4 +140,4 @@ flowchart LR
 | **SQLite Encryption at Rest** | Native Apple **`SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN`** + `FileProtectionType.completeUnlessOpen` (hardware AES-256, zero external deps per `DEC-015`, background-sync compatible). |
 | **Ring Flash Sync Strategy** | Keep `v0.2`'s **non-destructive client-side incremental cursor** (`UserDefaults` per-page checkpoint + `0x13` reboot guard) in `v1.0`; do not mutate/clear ring flash pointers. |
 | **`v1.0` Distribution & Branding** | Target **open-source Xcode sideload** for `v1.0` (App Store submission deferred post-`v1.0`), **with `Assets.xcassets` + 1024×1024 `AppIcon`**. |
-| **Settings UX** | Decluttered **Tab 4: Settings** (`My Oura Ring`, `Edge AI Engine`, `Preferences` with `°F`/`°C`, `About OpenRing`, and `Advanced Options` sub-screen for AES-128 keys/`0x24`, Data Export, Full Re-Sync, Diagnostics/Raw Inspector, and SQLite WAL stats/pruning) — **implemented in Phase B**. |
+| **Settings UX** | Decluttered **Tab 4: Settings** (`My Oura Ring → Ring Connection` dedicated `RingConnectionView`, `Edge AI Engine`, `Preferences` with `°F`/`°C`, `About OpenRing`, and `Advanced Options` sub-screen for AES-128 keys/`0x24`, Data Export, Full Re-Sync, Reprocess Stored Raw Packets, Diagnostics/Raw Inspector, and SQLite WAL stats/pruning) — **implemented in Phase B / `v0.3.1.1`**. |

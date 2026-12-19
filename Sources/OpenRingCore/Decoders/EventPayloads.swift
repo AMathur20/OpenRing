@@ -96,6 +96,35 @@ public struct SleepAcmPeriod: Sendable, Codable, Equatable {
     }
 }
 
+/// Chunked 30-second hardware sleep phase data emitted after sleep finalization (Tag 0x5A).
+public struct SleepPhaseDataChunk: Sendable, Codable, Equatable {
+    public let packetIndex: UInt8
+    public let stages30s: [SleepStage]
+    public let trailingPaddingSlots: Int
+
+    public init(packetIndex: UInt8, stages30s: [SleepStage], trailingPaddingSlots: Int) {
+        self.packetIndex = packetIndex
+        self.stages30s = stages30s
+        self.trailingPaddingSlots = trailingPaddingSlots
+    }
+}
+
+/// Ring-reported nocturnal sleep start and end boundary window in ring deciseconds (Tag 0x76).
+public struct BedtimePeriod: Sendable, Codable, Equatable {
+    public let startRingDeciseconds: UInt32
+    public let endRingDeciseconds: UInt32
+
+    public init(startRingDeciseconds: UInt32, endRingDeciseconds: UInt32) {
+        self.startRingDeciseconds = startRingDeciseconds
+        self.endRingDeciseconds = endRingDeciseconds
+    }
+
+    public var durationSeconds: Double {
+        guard endRingDeciseconds >= startRingDeciseconds else { return 0.0 }
+        return Double(endRingDeciseconds - startRingDeciseconds) / 10.0
+    }
+}
+
 /// Typed representations of decoded Oura history event payloads.
 public enum EventPayload: Sendable, Codable, Equatable {
     /// 5-minute rolling HRV and resting heart rate averages (Tag 0x5D).
@@ -104,8 +133,14 @@ public enum EventPayload: Sendable, Codable, Equatable {
     /// Skin temperature readings in degrees Celsius (Tags 0x46, 0x69, 0x75).
     case temperature(temperaturesCelsius: [Double])
     
-    /// On-device sleep stage classifications (Tags 0x4B, 0x4E, 0x5A).
+    /// On-device sleep stage classifications (Tags 0x4B, 0x4E).
     case sleepPhases(stages: [SleepStage])
+
+    /// Chunked 30-second hardware sleep phase data (Tag 0x5A).
+    case sleepPhaseDataChunk(SleepPhaseDataChunk)
+
+    /// Ring-reported bedtime start/end window in ring deciseconds (Tag 0x76).
+    case bedtimePeriod(BedtimePeriod)
     
     /// High-resolution inter-beat intervals in milliseconds (Tags 0x44, 0x60, 0x80).
     case interBeatIntervals(ibiMs: [UInt16], quality: [UInt8])

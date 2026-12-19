@@ -3,7 +3,7 @@ import OpenRingCore
 import OpenRingStorage
 
 /// Tab 4: Decluttered Settings view (DEC-021) with calm top-level sections:
-/// My Oura Ring, Edge AI Engine, Preferences, About OpenRing, and Advanced Options.
+/// My Oura Ring (Ring Connection sub-page), Edge AI Engine, Preferences, About OpenRing, and Advanced Options.
 public struct SettingsView: View {
     @ObservedObject public var viewModel: SettingsViewModel
     @AppStorage(TemperatureUnit.defaultsKey) private var temperatureUnitRaw: String = TemperatureUnit.fahrenheit.rawValue
@@ -17,144 +17,42 @@ public struct SettingsView: View {
     public var body: some View {
         NavigationStack {
             List {
-                // Section 1: My Oura Ring
+                // Section 1: My Oura Ring (Compact status entry into RingConnectionView)
                 Section("My Oura Ring") {
-                    HStack {
-                        Image(systemName: "dot.radiowaves.left.and.right")
-                            .foregroundColor(bleStatusColor)
-                        Text("Status")
-                        Spacer()
-                        Text(bleStatusTitle)
-                            .foregroundColor(.secondary)
-                    }
-
-                    if let ringName = viewModel.connectedRingName {
-                        HStack {
-                            Image(systemName: "circle.circle")
-                                .foregroundColor(Theme.nominal)
-                            Text("Selected Ring")
-                            Spacer()
-                            Text(ringName)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-
-                    if let battery = viewModel.ringBatteryLevel {
-                        HStack {
-                            Image(systemName: "battery.100")
-                                .foregroundColor(battery > 20 ? Theme.optimal : Theme.critical)
-                            Text("Ring Battery")
-                            Spacer()
-                            Text("\(battery)%")
-                                .fontWeight(.semibold)
-                                .foregroundColor(.primary)
-                        }
-                    }
-
-                    if let firmware = viewModel.firmwareVersion {
-                        HStack {
-                            Image(systemName: "memorychip")
-                                .foregroundColor(.secondary)
-                            Text("Firmware")
-                            Spacer()
-                            Text(firmware)
-                                .font(.system(.subheadline, design: .monospaced))
-                                .foregroundColor(.secondary)
-                        }
-                    }
-
-                    if let lastSync = viewModel.lastSyncSummary {
-                        HStack {
-                            Image(systemName: "arrow.triangle.2.circlepath")
-                                .foregroundColor(Theme.optimal)
-                            Text("Last Sync")
-                            Spacer()
-                            Text(lastSync)
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-
-                    // Scan / Stop Scan Control
-                    if viewModel.isScanning {
-                        Button {
-                            Task { await viewModel.stopScan() }
-                        } label: {
-                            HStack {
-                                Image(systemName: "stop.circle")
-                                    .foregroundColor(Theme.strain)
-                                Text("Stop Scanning")
-                                Spacer()
-                                ProgressView()
-                                    .scaleEffect(0.75)
-                            }
-                        }
-                    } else {
-                        Button {
-                            Task { await viewModel.startScan() }
-                        } label: {
-                            HStack {
-                                Image(systemName: "magnifyingglass")
-                                Text("Scan for Oura Ring")
-                                Spacer()
-                            }
-                        }
-                    }
-
-                    // Discovered Ring Picker (Name + RSSI + Connect button)
-                    if !viewModel.discoveredRings.isEmpty {
-                        ForEach(viewModel.discoveredRings) { ring in
-                            HStack(spacing: 10) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(ring.name)
-                                        .font(.subheadline)
-                                        .fontWeight(.medium)
-                                    Text("RSSI: \(ring.rssi) dBm")
-                                        .font(.caption2)
-                                        .foregroundColor(.secondary)
-                                }
-
-                                Spacer()
-
-                                Button("Connect") {
-                                    Task { await viewModel.connect(to: ring) }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
-                            }
-                            .padding(.vertical, 2)
-                        }
-                    }
-
-                    // Connected Ring Actions
-                    Button {
-                        Task { await viewModel.requestHistorySync() }
+                    NavigationLink {
+                        RingConnectionView(viewModel: viewModel)
                     } label: {
-                        HStack {
-                            Label(
-                                viewModel.isSyncing ? (viewModel.syncProgressText ?? "Syncing...") : "Sync History (0x10)",
-                                systemImage: "arrow.down.circle"
-                            )
+                        HStack(spacing: 12) {
+                            Circle()
+                                .fill(bleStatusColor)
+                                .frame(width: 10, height: 10)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Ring Connection")
+                                    .foregroundColor(.primary)
+                                Text(compactRingSubtitle)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                            }
+
                             Spacer()
+
                             if viewModel.isSyncing {
                                 ProgressView()
                                     .scaleEffect(0.75)
+                            } else if let battery = viewModel.ringBatteryLevel {
+                                HStack(spacing: 4) {
+                                    Image(systemName: batteryIconName(for: battery))
+                                        .foregroundColor(battery > 20 ? Theme.optimal : Theme.critical)
+                                    Text("\(battery)%")
+                                        .font(.subheadline)
+                                        .fontWeight(.medium)
+                                        .foregroundColor(.secondary)
+                                }
                             }
                         }
-                    }
-                    .disabled(!viewModel.isConnected || viewModel.isSyncing)
-
-                    Button(role: .destructive) {
-                        Task { await viewModel.disconnect() }
-                    } label: {
-                        Label("Disconnect Ring", systemImage: "xmark.circle")
-                    }
-                    .disabled(viewModel.bleState == .disconnected)
-
-                    Button {
-                        viewModel.showingOnboardingSheet = true
-                    } label: {
-                        Label("Pairing & Setup Guide...", systemImage: "sparkles.rectangle.stack")
+                        .padding(.vertical, 2)
                     }
                 }
 
@@ -296,11 +194,6 @@ public struct SettingsView: View {
                 }
             }
             .navigationTitle("Settings")
-            .sheet(isPresented: $viewModel.showingOnboardingSheet) {
-                PairingOnboardingSheet(viewModel: viewModel) {
-                    viewModel.showingOnboardingSheet = false
-                }
-            }
             .task {
                 if observeBLE {
                     viewModel.startObservingBLE()
@@ -380,12 +273,13 @@ public struct SettingsView: View {
                 roadmapMilestoneRow(
                     icon: "checkmark.seal.fill",
                     color: Theme.optimal,
-                    title: "v0.3.1 — Current Release",
+                    title: "v0.3.1.1 — Current Release",
                     badge: "Shipped",
                     items: [
+                        "Gen 3 0x5A MSB-first 30-second hardware hypnogram chunk decoder + 0x76 bedtime-period anchoring, 0x80 adjacent-beat HRV artifact filter, v2 auto-heal raw packet reprocessing, and dedicated Ring Connection sub-page in Settings.",
                         "Gen 3 overnight binary decoders (0x6A sleep_period_info, 0x72 sleep_acm_period 6× UInt16 LE, 0x60 ibi_and_amplitude), 0x75 30-second temperature spacing fix, heuristic 4-stage Gen 3 sleep synthesis, and lossless stored raw-packet reprocessing.",
                         "CoreBluetooth GATT 98ED + AES-128-ECB PKCS#7 auth + iOS Keychain key persistence, real Gen 3 odd response tags (0x0D / 0x09 / 0x11 / 0x13 / 0x25), strict FIFO BLE framing & GATT error recovery.",
-                        "Native zero-dependency SQLite WAL storage + lossless raw_ingestion_log (with v3 raw dedupe & pruning) and fast 64-event incremental sync with persistent per-page cursor & foreground auto-reconnect.",
+                        "Native zero-dependency SQLite WAL storage + lossless raw_ingestion_log (with v3 raw dedupe & pruning) and fast 64-event incremental sync with persistent per-page cursor, percentage progress, & foreground auto-reconnect.",
                         "Deterministic DSP Sleep & Readiness scoring with 14-day RHR / HRV / Temp EMA baselines, live daytime HR & skin temperature vitals, 7d / 14d / 30d trend charts, floating 5-minute hypnogram bands, and °F / °C toggle.",
                         "4-tab SwiftUI app (Readiness, Sleep, Recovery, Settings), offline simulated Edge AI prompt & lifecycle framework, DiagnosticLogger + Copy/Share Raw Packet Tag Inspector, decluttered Settings + Advanced Options, 3-step Pairing Onboarding Wizard, file-based CSV/JSON exports, dual Swift 6.1 / 6.4 parity, and CI."
                     ]
@@ -510,18 +404,35 @@ public struct SettingsView: View {
         }
     }
 
-    private var bleStatusTitle: String {
+    private var compactRingSubtitle: String {
+        if viewModel.isSyncing {
+            return viewModel.syncProgressText ?? "Syncing..."
+        }
         switch viewModel.bleState {
-        case .connected(let authenticated): return authenticated ? "Connected (Authenticated)" : "Connected (Unauthenticated)"
+        case .connected(let authenticated):
+            let status = authenticated ? "Connected" : "Connected (Unauthenticated)"
+            if let name = viewModel.connectedRingName {
+                return "\(name) • \(status)"
+            }
+            return status
         case .connecting: return "Connecting..."
         case .authenticating: return "Authenticating..."
         case .discoveringServices: return "Discovering..."
         case .scanning: return "Scanning..."
         case .poweredOff: return "Bluetooth Off"
-        case .unauthorized: return "Unauthorized"
-        case .unsupported: return "Unsupported"
+        case .unauthorized: return "Bluetooth Unauthorized"
+        case .unsupported: return "Bluetooth Unsupported"
         case .error(let msg): return "Error: \(msg)"
         case .disconnected: return "Disconnected"
+        }
+    }
+
+    private func batteryIconName(for level: Int) -> String {
+        switch level {
+        case 76...100: return "battery.100"
+        case 51...75: return "battery.75"
+        case 26...50: return "battery.50"
+        default: return "battery.25"
         }
     }
 }

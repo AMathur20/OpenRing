@@ -5,20 +5,20 @@
 OpenRing restores device sovereignty by establishing an offline bridge directly between the Oura ring’s local flash memory and your Apple device. It circumvents mandatory cloud accounts and recurring subscription paywalls, running entirely on-device with zero network APIs in code, native digital signal processing (DSP), local SQLite WAL persistence, and a local-first Edge AI recovery coach architecture.
 
 > [!NOTE]
-> **Current Release ([`v0.3.1`](https://github.com/AMathur20/OpenRing/releases/tag/v0.3.1) / `0.3.1`, build `5`):** Completes physical **Oura Ring Gen 3** (`oura_A038F8A7331B`, fw `2.10.4` / api `1.18.0` / boot `1.0.1` / bt `5.0.12`) overnight sleep triage (`0x6A` `sleep_period_info`, `0x72` `sleep_acm_period` 6× `UInt16 LE`, `0x60` `ibi_and_amplitude`, `0x75` 30-second spacing fix, Gen 3 heuristic 4-stage sleep synthesis with nocturnal median HR calibration, chunked lossless `reprocessStoredRawPackets()`, `autoSyncOnConnect`, unified data + battery `syncDataAndTelemetry()`, `%` sync progress `Syncing XX%`, and Raw Event Tag Inspector `.txt` Copy/Share export) on top of `v0.3` (`v3_storage_hardening`, 7d/14d/30d trends, Live Daytime Vitals, decluttered Settings + **Advanced Options** + 3-step Pairing Onboarding + default US `°F`/`°C`, CI) — passing **125 Swift Testing tests + 58 `TestRunner` tests** with **0 errors / 0 warnings on both Apple CLT Swift `6.1.2` (Xcode 16) and Xcode 27.3 Swift `6.4.4`**. See [`RELEASE_v0.3.1.md`](RELEASE_v0.3.1.md) and [`ROADMAP.md`](ROADMAP.md). **Next up (`v0.4`):** Phase 6B real `llama.cpp` + Metal GPU with opt-in RAM-recommended `.gguf` downloader, followed by **`v1.0`** (Production Sideload Release), **`v2.0`** (Model Updater, Daily Steps Counter, Workouts), and **`v3.0`** (Write to Apple Health / HealthKit). **No `.gguf` download is required to build or run in Xcode.**
+> **Current Release ([`v0.3.1.1`](https://github.com/AMathur20/OpenRing/releases/tag/v0.3.1.1) / `0.3.1.1`, build `6`):** Cracks real **Oura Ring Gen 3** (`oura_A038F8A7331B`, fw `2.10.4` / api `1.18.0` / boot `1.0.1` / bt `5.0.12`) post-wake **`0x5A` (`sleep_phase_data`) MSB-first 30-second chunk hypnograms** anchored by **`0x76` (`bedtime_period`)** (fixing the `88h 40m` noon-anchor duration explosion), adds the `|diff| <= 300 ms` adjacent-beat artifact filter to `0x80` daytime IBI (fixing the `589 ms` HRV spike), runs a lossless `v2` launch auto-heal reprocess (`org.openring.rawReprocessVersion = 2`) preserving AI syntheses, and extracts hardware controls into a dedicated **`RingConnectionView`** sub-page in Settings — passing **131 Swift Testing tests (`59/10/33/10/19`) + 58 `TestRunner` tests** with **0 errors / 0 warnings on both Apple CLT Swift `6.1.2` (Xcode 16) and Xcode 27.3 Swift `6.4.4`**. See [`RELEASE_v0.3.1.1.md`](RELEASE_v0.3.1.1.md) and [`ROADMAP.md`](ROADMAP.md). **Next up (`v0.4`):** Phase 6B real `llama.cpp` + Metal GPU with opt-in RAM-recommended `.gguf` downloader, followed by **`v1.0`** (Production Sideload Release), **`v2.0`** (Model Updater, Daily Steps Counter, Workouts), and **`v3.0`** (Write to Apple Health / HealthKit). **No `.gguf` download is required to build or run in Xcode.**
 
 ---
 
 ## Architectural Invariants & Core Pillars
 
-| Dimension | Architectural Decision | Core Rationale & Current `v0.3.1` Posture |
+| Dimension | Architectural Decision | Core Rationale & Current `v0.3.1.1` Posture |
 | :--- | :--- | :--- |
 | **Data Sovereignty** | Zero-Telemetry Biometric Air-Gap | Zero analytics, cloud accounts, or biometric network egress ever (`DEC-006` amended by `DEC-021`). Phase 6B adds only an explicit, user-triggered, SHA-256-verified in-app `.gguf` model downloader; biometric zero-egress audit runs in Phase 8. |
 | **Primary Platform** | Native iOS (Swift 6 & SwiftUI) | Direct access to CoreBluetooth, Keychain (`SecItem*`), Apple `Accelerate` (`vDSP`), native `libsqlite3`, and future Metal GPU inference (`DEC-001`, `DEC-018`). |
 | **Concurrency Model** | Swift 6 Isolated Actors | Compiler-enforced data-race freedom (`-swift-version 6`, `SWIFT_STRICT_CONCURRENCY = complete`) across BLE ingestion, SQLite persistence, diagnostics, and AI inference (`DEC-003`). |
 | **Local Persistence** | Native `libsqlite3` in WAL Mode | Zero third-party dependencies (`DEC-015`). Thread-safe WAL mode with `v1` + `v2` + `v3_storage_hardening` migrations (raw dedupe/pruning, composite index), 64-event micro-batched streaming commits, sub-millisecond (`0.72 ms`) 30-day range queries, and planned native `SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN` encryption (`DEC-021`). |
-| **Biometric Decoding** | Lossless Raw + Hardware/Heuristic Staging | Persists every raw BLE frame in `raw_ingestion_log` (with chunked lossless `reprocessStoredRawPackets()`), anchors ring deciseconds via Tag `0x42`, decodes Gen 3 overnight `0x6A`/`0x72`/`0x60`/`0x75` + daytime `0x80` IBI, and stages sleep via hardware `0x4B`/`0x4E`/`0x5A` (first priority) or calibrated 4-stage heuristic synthesis (`DEC-022`). |
-| **Edge AI Engine** | Dual-Backend (`Mock` Now / `llama.cpp` Phase 6B) | **`v0.3.1`** runs `MockInferenceBackend` (`simulated-mock-v0.1`), explicitly labeled `"Simulated AI (Mock Backend — On-Device llama.cpp Deferred)"` in the UI (`DEC-017`, `DEC-019`). **`v0.4` (Phase 6B)** adds real `llama.cpp` + Metal GPU with an opt-in, SHA-256-verified in-app downloader recommending **Standard (`~2.02 GB` `Llama-3.2-3B`)** for 8 GB+ iPhones or **Compact (`~0.80 GB` `Llama-3.2-1B`)** for 4–6 GB iPhones (`DEC-021`). |
+| **Biometric Decoding** | Lossless Raw + Hardware/Heuristic Staging | Persists every raw BLE frame in `raw_ingestion_log` (with chunked lossless `v2` `reprocessStoredRawPackets()`), anchors ring deciseconds via `0x42` & bedtimes via `0x76`, decodes Gen 3 `0x5A` MSB-first 30s hardware hypnograms + `0x6A`/`0x72`/`0x60`/`0x75` + `0x80` (`|diff| <= 300 ms`), and falls back to calibrated 4-stage heuristic staging when hardware stages are absent (`DEC-022`, `DEC-023`). |
+| **Edge AI Engine** | Dual-Backend (`Mock` Now / `llama.cpp` Phase 6B) | **`v0.3.1.1`** runs `MockInferenceBackend` (`simulated-mock-v0.1`), explicitly labeled `"Simulated AI (Mock Backend — On-Device llama.cpp Deferred)"` in the UI (`DEC-017`, `DEC-019`). **`v0.4` (Phase 6B)** adds real `llama.cpp` + Metal GPU with an opt-in, SHA-256-verified in-app downloader recommending **Standard (`~2.02 GB` `Llama-3.2-3B`)** for 8 GB+ iPhones or **Compact (`~0.80 GB` `Llama-3.2-1B`)** for 4–6 GB iPhones (`DEC-021`). |
 | **Regulatory Stance** | Functional Wellness / Recovery Framing | Strictly sports physiology and sleep hygiene (<140 words, 3 paragraphs, FDA SaMD disclaimer) to maintain non-diagnostic posture and App Store 1.4.1 compliance (`DEC-005`). |
 
 ---
@@ -32,7 +32,8 @@ We execute development in structured, test-verified phases tracked in [`Implemen
 [v0.1-testable (T1–T4): Initial Testable Milestone]           ──► [COMPLETED (tag v0.1-testable @ c3b9226)]
 [v0.2-testable (T5 Daytime): Gen 3 Odd Tags & Fast Sync]      ──► [COMPLETED (tag v0.2-testable @ e3f3a7a)]
 [v0.3 (Phase A + B): Hardening, Core UX, Storage & CI]        ──► [COMPLETED (tag v0.3 @ 689b76c)]
-[v0.3.1: Gen 3 Overnight Decoders, Heuristic Sleep & AutoSync]──► [COMPLETED — CURRENT RELEASE (0.3.1, 125 + 58 tests)]
+[v0.3.1: Gen 3 Overnight Decoders, Heuristic Sleep & AutoSync]──► [COMPLETED (tag v0.3.1 @ 36ab9d4)]
+[v0.3.1.1: 0x5A MSB-First 30s + 0x76 Anchor, 0x80 Fix & UX]   ──► [COMPLETED — CURRENT RELEASE (0.3.1.1, 131 + 58 tests)]
 [v0.4 (Phase 6B): Real llama.cpp + Metal & Opt-In Downloader] ──► [NEXT UP]
 [v1.0 (Phase 8): Background Sync, Encryption & Sideload]      ──► [DEFERRED POST-v0.4]
 [v2.0: Model Updater, Daily Steps Counter, Workouts & Android]──► [FUTURE]
@@ -43,13 +44,13 @@ We execute development in structured, test-verified phases tracked in [`Implemen
 * Reverse-engineered proprietary Oura BLE protocol from decompiled ring firmware (`libringeventparser.so` via `Th0rgal/open_oura`).
 * Verified Nordic GATT UUIDs: Service `98ed0001`, Write `98ed0002`, Notify `98ed0003` (`DEC-009`).
 * Confirmed App-Level Auth Handshake: **AES-128 / ECB mode with PKCS#7 padding** over a 15-byte challenge nonce and a 16-byte shared key, plus factory-reset key provisioning (`Packet 0x24` → ACK `0x25`).
-* Verified on-device Gen 3 sleep staging (tags `0x4B`, `0x4E`, `0x5A`) as 2-bit hypnogram codes (`DEEP`, `LIGHT`, `REM`, `AWAKE`, 4 stages/byte, `DEC-010`, `DEC-011`), complemented by calibrated Gen 3 `fw 2.10.4` overnight heuristic sleep synthesis (`0x6A`/`0x72`/`0x5D`/`0x75`, `DEC-022`).
-* Recorded all **22 accepted Architecture Decision Records (`DEC-001`–`DEC-022`)** in [`Decisions Log.md`](Decisions%20Log.md).
+* Verified on-device Gen 3 `fw 2.10.4` sleep staging (`0x5A` 14-byte MSB-first 30-second chunks anchored by `0x76` `bedtime_period`, alongside legacy `0x4B`/`0x4E`, `DEC-010`, `DEC-011`, `DEC-023`), complemented by calibrated overnight heuristic sleep synthesis (`0x6A`/`0x72`/`0x5D`/`0x75`, `DEC-022`).
+* Recorded all **23 accepted Architecture Decision Records (`DEC-001`–`DEC-023`)** in [`Decisions Log.md`](Decisions%20Log.md).
 
 ### ✅ Immediate Track T1–T4 (`v0.1-testable`) & Phases 2–5, 6A, 7 (Completed)
 * **T1 — Green Swift 6 Builds & Automated Tests:**
   * Resolved Swift 6 strict concurrency (`-swift-version 6`, `0 errors / 0 warnings`), fixed `Package.swift` dependencies and `Tests/OpenRingUITests`, updated `OpenRing.xcodeproj` to `SWIFT_VERSION = 6.0` with all 5 SwiftPM test targets in `OpenRing.xcscheme`, and removed the mandatory `.gguf` Copy Bundle Resources build dependency.
-  * Expanded and verified **125 Swift Testing tests across 5 SwiftPM test targets (9 suites)** plus **58 standalone `TestRunner` tests** (`0` failures on **both** Apple CLT Swift `6.1.2` / Xcode 16 and Xcode 27.3 / Swift `6.4.4`).
+  * Expanded and verified **131 Swift Testing tests across 5 SwiftPM test targets (9 suites)** plus **58 standalone `TestRunner` tests** (`0` failures on **both** Apple CLT Swift `6.1.2` / Xcode 16 and Xcode 27.3 / Swift `6.4.4`).
 * **T2 — End-to-End BLE, Dual Key Flows & Diagnostics:**
   * Hardened `BLEEngine` (`await bleEngine.start()` on launch, `NSLock`-guarded peripheral map, race-free characteristic readiness gating, local-timezone `0x12` clock sync, 15s scan timeout, `0x0C`→`0x0D` / `0x08`→`0x09` + GATT `0x180F`/`0x180A` telemetry, paginated `0x10`→`0x11` history sync).
   * Added `KeychainAuthKeyStore` (`SecItem*`) for persistent 16-byte AES-128 keys supporting both **pre-paired hex key import** and **factory-reset `0x24` provisioning**.
@@ -63,7 +64,7 @@ We execute development in structured, test-verified phases tracked in [`Implemen
   * Explicitly wired `MockInferenceBackend` (`simulated-mock-v0.1`) in `OpenRingApp` and displayed **`"Simulated AI (Mock Backend — On-Device llama.cpp Deferred)"`** in Tab 3 and Tab 4 (`LlamaCppBackend` remains a scaffold stub pending Phase 6B).
   * Added foreground Jetsam defense gating to `loadModel(at:)` and generation, fixed `isBusy` throw/cancel deadlocks, wired `@Environment(\.scenePhase)` and iOS memory warnings, committed SQLite rows before stream `finish()`, and added `Sleep Efficiency` + `episode == nil` safety to `PromptBuilder`.
 
-### ✅ Current Release `v0.3.1` (`0.3.1`, build `5`) — Gen 3 Overnight Sleep, Streamlined Sync & Core UX (Completed)
+### ✅ Current Release `v0.3.1.1` (`0.3.1.1`, build `6`) — Hardware `0x5A`/`0x76` Hypnograms, `0x80` Filter & `RingConnectionView` (Completed)
 * **Completed in `v0.2-testable` (Physical Oura Ring Gen 3 Daytime Validation on `oura_A038F8A7331B`, fw `2.10.4` / api `1.18.0` / boot `1.0.1` / bt `5.0.12`, `DEC-020`):**
   * Decoded real Gen 3 odd response tags (`0x0C→0x0D` battery + charging byte, `0x08→0x09` 18-byte `[api, fw, boot, bt, mac]` layout, `0x10→0x11` `bytesLeft` summary, `0x12→0x13` uptime ACK, `0x24→0x25` provisioning ACK with auto-reauth `0x2F/0x2B`), plus `< 0x41` catch-all logging, `didWriteValueFor:error:`, and 150ms write spacing.
   * Hardened fast incremental `0x10`/`0x11` pagination (`64` events/page × `512` pages driven by `bytesLeft`, in-flight sync guard, persistent per-page `UserDefaults` cursor with `0x13` ring-reboot reset, live `HistorySyncStatus` progress UI + **`Full Re-Sync from Start (0x10)`**).
@@ -73,10 +74,12 @@ We execute development in structured, test-verified phases tracked in [`Implemen
   * **Storage & Sync (`v3_storage_hardening`):** `raw_ingestion_log` dedupe + pruning + composite `idx_raw_tag_id` index, dropped redundant PK indexes, monotonic `sequenceId`, multi-night `SleepSessionAccumulator` seeding, `DailyEvaluationEngine.recomputeEvaluations(from:)` EMA cascade, `DaytimeBiometricsSummary`, and unbounded date-range queries.
   * **Core UX & Settings Declutter (`DEC-021`):** Historical date steppers + 7d/14d/30d Swift Charts (`TrendChartsView`), Live Daytime Vitals card on Readiness (Latest HR, Avg HR + range, Skin Temp), 1-tap Sync bar, floating 5-minute `RectangleMark` hypnogram bands, Markdown rendering in `TypewriterTextCard`, VoiceOver accessibility, graceful SQLite init recovery view, decluttered Settings (`Preferences` with default US `°F`/`°C`, `About OpenRing`, and `Advanced Options` housing AES-128 keys/`0x24`, file-based `.csv`/`.json` Data Export, Full Re-Sync, Diagnostics/Raw Inspector, and SQLite WAL stats/pruning), and 3-step `PairingOnboardingSheet`.
   * **Tests & CI:** `AuthKeyStoring` + `InMemoryAuthKeyStore`, deterministic `MockDataGenerator`, throwing `expect()`/`fail()` in `Tests/TestRunner/main.swift`, and GitHub Actions CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
-* **Completed in `v0.3.1` (`0.3.1`, build `5` — Overnight Gen 3 Decoders, Heuristic Sleep & Streamlined Sync, `DEC-022`, see [`RELEASE_v0.3.1.md`](RELEASE_v0.3.1.md) & [`ROADMAP.md`](ROADMAP.md)):**
-  * Decoded real Gen 3 `fw 2.10.4` overnight packets (`0x6A` `sleep_period_info`, `0x72` `sleep_acm_period` 6× `UInt16 LE`, `0x60` `ibi_and_amplitude`), fixed `0x75` 30-second spacing, and labeled observed overnight `.raw` tags (`0x4A`, `0x50`, `0x5C`, `0x6C`, `0x6D`).
-  * Added Gen 3 heuristic 4-stage sleep synthesis (`heuristic_sleep_...` with nocturnal median HR calibration, hardware `0x4B`/`0x4E`/`0x5A` first-priority override, and honest Sleep tab badge) + chunked lossless `reprocessStoredRawPackets()` (auto-launch unlock + manual Advanced Options button).
-  * Streamlined sync & battery UX: unified `syncDataAndTelemetry()` (Sync refreshes data + battery), `autoSyncOnConnect` (auto-syncs battery + firmware + incremental data on connect from disconnected status), removed separate Battery/Firmware button from Settings, Readiness status bar battery badge next to `Oura Ring Connected`, `%` sync progress (`Syncing XX%`), and Copy & Share (`.txt`) export in Raw Event Tag Inspector (**125/125 Swift Testing + 58/58 `TestRunner`**).
+* **Completed in `v0.3.1` (`0.3.1`, build `5`, `DEC-022`, see [`RELEASE_v0.3.1.md`](RELEASE_v0.3.1.md)):**
+  * Decoded Gen 3 `fw 2.10.4` overnight packets (`0x6A` `sleep_period_info`, `0x72` `sleep_acm_period` 6× `UInt16 LE`, `0x60` `ibi_and_amplitude`), fixed `0x75` 30-second spacing, labeled overnight `.raw` tags (`0x4A`, `0x50`, `0x5C`, `0x6C`, `0x6D`), added Gen 3 heuristic 4-stage sleep synthesis + chunked lossless `reprocessStoredRawPackets()`, unified `syncDataAndTelemetry()`, `autoSyncOnConnect`, Readiness battery badge + `%` sync progress (`Syncing XX%`), and Raw Event Tag Inspector `.txt` Copy/Share export.
+* **Completed in `v0.3.1.1` (`0.3.1.1`, build `6`, `DEC-023`, see [`RELEASE_v0.3.1.1.md`](RELEASE_v0.3.1.1.md) & [`ROADMAP.md`](ROADMAP.md)):**
+  * Decoded Gen 3 `fw 2.10.4` `0x5A` (`sleep_phase_data`) 14-byte MSB-first 30-second chunks (`b[0]` chunk index, `b[1...13]` = 52× 30s epochs, final-chunk `0xFF` stripping) anchored to `0x76` (`bedtime_period` 8B) with 10×30s→5m majority downsampling — fixing the `88h 40m` noon-anchor duration explosion — and labeled `0x67`/`0x68` PPG `.raw` tags.
+  * Added `|diff| <= 300 ms` adjacent-beat artifact rejection to `0x80` (`green_ibi_quality`) daytime IBI ingestion (fixing the `589 ms` HRV spike).
+  * Added lossless `v2` launch auto-heal reprocess (`org.openring.rawReprocessVersion = 2`) clearing stale bogus episodes/evaluations while preserving AI syntheses, and extracted ring controls into a dedicated **`RingConnectionView`** sub-page in Settings (**131/131 Swift Testing + 58/58 `TestRunner`**).
 
 ### 🔜 Upcoming Milestones (`v0.4` → `v1.0` → `v2.0` → `v3.0`, `DEC-021`, `DEC-022`)
 * **`v0.4` (Phase 6B — Next Up: Real `llama.cpp` + Metal GPU & Opt-In Downloader):** Replace the `LlamaCppBackend` stub with real `llama.cpp` XCFramework/Metal execution and an explicit, user-triggered, SHA-256-verified in-app `.gguf` downloader (`Application Support/openring/models/`, `isExcludedFromBackup = true`; zero biometric egress) recommending **Standard (`~2.02 GB` `Llama-3.2-3B-Instruct-Q4_K_M`, 8 GB+ iPhones + `increased-memory-limit`)** or **Compact (`~0.80 GB` `Llama-3.2-1B-Instruct-Q4_K_M`, 4–6 GB iPhones)** based on `ProcessInfo.physicalMemory`.
@@ -124,16 +127,18 @@ Primary sleep episodes concluding in the morning are assigned to the **wake-up d
 ```
 openring/
 ├── README.md                             # Project overview, build commands & status
-├── ROADMAP.md                            # Live v0.3.1 → v1.0, v2.0 & v3.0 milestone tracker
-├── Decisions Log.md                      # Architecture Decision Records (DEC-001 – DEC-022)
+├── ROADMAP.md                            # Live v0.3.1.1 → v1.0, v2.0 & v3.0 milestone tracker
+├── Decisions Log.md                      # Architecture Decision Records (DEC-001 – DEC-023)
 ├── Implementation Plan.md                # Phased implementation roadmap & T1–T5 track
+├── Math_Logic.md                         # Grounded sports/sleep science vs custom scoring weights
 ├── OpenRing App Engineering Docs.md      # Unified PRD & Technical Design Document
 ├── TEST_VALIDATION_GUIDE.md              # Structured T5 macOS, mock & physical ring test suite
 ├── TESTING_WITH_RING.md                  # Step-by-step iPhone deployment & physical ring runbook
 ├── RELEASE_v0.1.md                       # v0.1-testable baseline release notes (tag @ c3b9226)
 ├── RELEASE_v0.2.md                       # v0.2-testable hardware-triage release notes (tag @ e3f3a7a)
 ├── RELEASE_v0.3.md                       # v0.3 (0.3.0) release notes (tag @ 689b76c)
-├── RELEASE_v0.3.1.md                     # v0.3.1 (0.3.1) current release notes (Gen 3 overnight & sync UX)
+├── RELEASE_v0.3.1.md                     # v0.3.1 (0.3.1) release notes (tag @ 36ab9d4)
+├── RELEASE_v0.3.1.1.md                   # v0.3.1.1 (0.3.1.1) current release notes (0x5A/0x76, 0x80 fix, RingConnectionView)
 ├── .github/workflows/ci.yml              # GitHub Actions macOS CI (hygiene, swift test, xcodebuild)
 ├── Package.swift                         # Swift 6 package manifest (zero external dependencies)
 ├── OpenRing.xcodeproj/                   # Native iOS 17+ Xcode project (Swift 6.0, no .gguf required)
@@ -189,7 +194,8 @@ openring/
 │   │       ├── ReadinessDashboardView.swift # Tab 1 View (1-tap sync, daytime vitals & trends)
 │   │       ├── SleepArchitectureView.swift  # Tab 2 View
 │   │       ├── RecoveryCoachView.swift      # Tab 3 View
-│   │       ├── SettingsView.swift           # Tab 4 View (streamlined Ring, AI, Preferences & About)
+│   │       ├── SettingsView.swift           # Tab 4 View (streamlined Ring link, AI, Preferences & About)
+│   │       ├── RingConnectionView.swift     # Dedicated Ring Connection sub-page (Scan, Sync, Disconnect, Pairing)
 │   │       ├── AdvancedSettingsView.swift   # Advanced Options (AES keys, Data Export, Diagnostics, WAL stats)
 │   │       ├── PairingOnboardingSheet.swift # 3-step first-run Bluetooth & Gen 3 pairing wizard
 │   │       └── MainTabView.swift            # Root 4-tab container with BLE, sync & onboarding fan-out
@@ -202,9 +208,9 @@ openring/
 │   └── MockRunner/
 │       └── main.swift                    # CLI executable to run the virtual mock ring on macOS
 └── Tests/
-    ├── OpenRingCoreTests/                # 56 Swift Testing tests across 5 suites (0x6A/0x72/0x60, BLE FIFO, DSP)
+    ├── OpenRingCoreTests/                # 59 Swift Testing tests across 5 suites (0x5A/0x76, 0x6A/0x72/0x60, BLE FIFO, DSP)
     ├── OpenRingMockTests/                # 10 Swift Testing tests (MTU chunking, odd opcodes, 0x42, 4-stage)
-    ├── OpenRingStorageTests/             # 30 Swift Testing tests (heuristic sleep, reprocess, v3 WAL, 30d bench)
+    ├── OpenRingStorageTests/             # 33 Swift Testing tests (0x5A+0x76, 0x80 filter, reprocess v2, v3 WAL, 30d bench)
     ├── OpenRingAITests/                  # 10 Swift Testing tests (Jetsam gate, isBusy recovery, prompts)
     ├── OpenRingUITests/
     │   └── OpenRingUITests.swift         # 19 Swift Testing tests (sync+battery, % progress, .txt export, °F/°C)
@@ -222,7 +228,7 @@ openring/
 * **No `.gguf` download required** to build, test, or deploy OpenRing on iPhone or macOS.
 
 ### Run Automated Tests
-OpenRing provides **125 Swift Testing tests across 5 SwiftPM test targets (9 suites)** (`swift test` / Xcode `Cmd+U`, also enforced by [`.github/workflows/ci.yml`](.github/workflows/ci.yml)) and a **58-test consolidated `TestRunner`** that can also be compiled and executed directly via `swiftc`:
+OpenRing provides **131 Swift Testing tests across 5 SwiftPM test targets (9 suites)** (`swift test` / Xcode `Cmd+U`, also enforced by [`.github/workflows/ci.yml`](.github/workflows/ci.yml)) and a **58-test consolidated `TestRunner`** that can also be compiled and executed directly via `swiftc`:
 
 ```bash
 # Ensure output & module cache directories exist
@@ -375,7 +381,7 @@ DYLD_LIBRARY_PATH=.build .build/openring-mock
 ```
 
 ### Optional (Future `v0.4` / Phase 6B): Download Quantized GGUF Model Weights
-> **Not required for `v0.3.1`:** Xcode builds and tests do **not** require a `.gguf` file. `v0.3.1` runs `MockInferenceBackend` (`simulated-mock-v0.1`) while `LlamaCppBackend` awaits `v0.4` (Phase 6B) `llama.cpp` + Metal GPU integration.
+> **Not required for `v0.3.1.1`:** Xcode builds and tests do **not** require a `.gguf` file. `v0.3.1.1` runs `MockInferenceBackend` (`simulated-mock-v0.1`) while `LlamaCppBackend` awaits `v0.4` (Phase 6B) `llama.cpp` + Metal GPU integration.
 
 To pre-download the target Phase 6B weights (`Llama-3.2-3B-Instruct-Q4_K_M.gguf`, **`~2.02 GB`**) into `Models/` via resumable `curl`:
 
@@ -388,17 +394,19 @@ chmod +x scripts/download_model.sh
 
 ## Documentation Index
 
-* [**`RELEASE_v0.3.1.md`**](RELEASE_v0.3.1.md): Current **`v0.3.1` (`0.3.1`, build `5`)** release notes covering Gen 3 `fw 2.10.4` overnight decoders (`0x6A`/`0x72`/`0x60`), heuristic 4-stage sleep synthesis, lossless raw reprocessing, unified sync+battery UX, and verified `125 + 58` test counts.
-* [**`ROADMAP.md`**](ROADMAP.md): Live `v0.3.1` → `v0.4` → `v1.0` → `v2.0` → `v3.0` milestone tracker and locked-in architectural decisions.
+* [**`RELEASE_v0.3.1.1.md`**](RELEASE_v0.3.1.1.md): Current **`v0.3.1.1` (`0.3.1.1`, build `6`)** release notes covering Gen 3 `0x5A` MSB-first 30s + `0x76` bedtime-anchored hardware hypnograms, `0x80` `|diff| <= 300 ms` artifact filter, lossless `v2` launch auto-heal reprocess, `RingConnectionView`, and verified `131 + 58` test counts.
+* [**`ROADMAP.md`**](ROADMAP.md): Live `v0.3.1.1` → `v0.4` → `v1.0` → `v2.0` → `v3.0` milestone tracker and locked-in architectural decisions.
+* [**`Math_Logic.md`**](Math_Logic.md): Summary of clinically grounded physiology formulas vs. OpenRing's custom Readiness/Sleep/Heuristic weights.
 * [**`TEST_VALIDATION_GUIDE.md`**](TEST_VALIDATION_GUIDE.md): Structured T5 validation & test-case guide covering macOS Swift 6 tests, `MockRunner` virtual ring verification, and physical Oura Ring Gen 3 triage captures.
 * [**`TESTING_WITH_RING.md`**](TESTING_WITH_RING.md): Step-by-step physical iPhone & Oura Ring Gen 3 deployment, pairing, tab verification, and diagnostic inspection runbook.
+* [**`RELEASE_v0.3.1.md`**](RELEASE_v0.3.1.md): `v0.3.1` (`0.3.1`) release notes (git tag `v0.3.1` at `36ab9d4`).
 * [**`RELEASE_v0.3.md`**](RELEASE_v0.3.md): `v0.3` (`0.3.0`) release notes (git tag `v0.3` at `689b76c`).
 * [**`RELEASE_v0.2.md`**](RELEASE_v0.2.md): `v0.2-testable` release notes (git tag `v0.2-testable` at `e3f3a7a`).
 * [**`RELEASE_v0.1.md`**](RELEASE_v0.1.md): `v0.1-testable` baseline release notes (git tag `v0.1-testable` at `c3b9226`).
 * [**`.github/workflows/ci.yml`**](.github/workflows/ci.yml): GitHub Actions macOS CI workflow (repo hygiene, `swift test`, iOS Simulator `xcodebuild`).
 * [**`Implementation Plan.md`**](Implementation%20Plan.md): Detailed 8-phase technical execution plan, completed T1–T5 milestone tracking, and `v0.4`–`v3.0` scope.
 * [**`OpenRing App Engineering Docs.md`**](OpenRing%20App%20Engineering%20Docs.md): Reconciled Product Requirements Document (PRD) and Technical Design Document (TDD).
-* [**`Decisions Log.md`**](Decisions%20Log.md): Architecture Decision Records (ADRs) tracking all **22 accepted decisions (`DEC-001`–`DEC-022`)**.
+* [**`Decisions Log.md`**](Decisions%20Log.md): Architecture Decision Records (ADRs) tracking all **23 accepted decisions (`DEC-001`–`DEC-023`)**.
 * [**`LICENSE`**](LICENSE): GNU General Public License v3.0 with Apple App Store & Google Play Store Exception.
 
 ---
