@@ -23,7 +23,7 @@ This document records all key architectural, technical, product, and regulatory 
 | **DEC-013** | Dual Testing Strategy (Mock Peripheral & iPhone 16 + Gen 3 Ring) | **Accepted** | 2026-09-16 | Testing & Tooling |
 | **DEC-014** | License Selection: GNU GPLv3 with App Store & Google Play Exception | **Accepted** | 2026-09-17 | Legal & Licensing |
 | **DEC-015** | Native SQLite3 WAL Engine Layer (Zero External Dependencies) | **Accepted** | 2026-09-17 | Storage & Concurrency |
-| **DEC-016** | Deterministic Sleep Score Math & Morning Wake-Up Attribution | **Accepted** | 2026-09-17 | Biometric DSP & Scoring |
+| **DEC-016** | Deterministic Sleep Score Math & Morning Wake-Up Attribution *(Planned Amendment: DEC-024)* | **Accepted** | 2026-09-17 | Biometric DSP & Scoring |
 | **DEC-017** | Dual-Backend Edge AI Engine & Foreground Jetsam Defense | **Accepted** | 2026-09-18 | Edge AI & Testing |
 | **DEC-018** | Native SwiftUI Modular Architecture, 4-Tab Navigation & Semantic Theming | **Accepted** | 2026-09-18 | UI & App Architecture |
 | **DEC-019** | Testable-First Milestone (`v0.1-testable`), Keychain Auth Persistence & Diagnostic Observability | **Accepted** | 2026-12-15 | Scoping, Security & Observability |
@@ -31,6 +31,7 @@ This document records all key architectural, technical, product, and regulatory 
 | **DEC-021** | `v1.0`/`v2.0` Roadmap Lock-In: Opt-In GGUF Downloader, `completeUnlessOpen` Encryption, Non-Destructive Cursor, Sideload & Settings UX | **Accepted** | 2026-12-18 | Edge AI, Security, UX & Release |
 | **DEC-022** | Gen 3 `fw 2.10.4` Overnight Sleep Synthesis, Lossless Reprocessing, Auto-Sync UX & `v2.0`/`v3.0` Steps + Apple Health (`v0.3.1`) | **Accepted** | 2026-12-19 | Decoders, Sleep DSP, UX & Roadmap |
 | **DEC-023** | Gen 3 `0x5A` MSB-First 30s + `0x76` Bedtime Hypnogram Assembly, `0x80` Artifact Filter, v2 Auto-Heal & `RingConnectionView` (`v0.3.1.1`) | **Accepted** | 2026-12-19 | Decoders, DSP, Storage & UI |
+| **DEC-024** | Scoring Calibration v2: 7-Contributor Sleep Score & Multi-Window Readiness Model (`v0.3.2`, Amends `DEC-016`) | **Planned (`v0.3.2` — pending 1 additional overnight capture)** | 2026-12-19 | Biometric DSP & Scoring |
 
 ---
 
@@ -255,6 +256,7 @@ This document records all key architectural, technical, product, and regulatory 
      * Sleep sessions concluding in the morning (between 04:00 and 14:00) are assigned to the **wake-up date** (`YYYY-MM-DD`), matching the user's perception of their morning readiness evaluation.
 * **Rationale:** Adheres to established sports physiology and clinical sleep hygiene metrics while remaining strictly non-diagnostic and offline.
 * **Consequences:** Provides consistent, reproducible scores across all platforms without depending on opaque proprietary cloud algorithms.
+* **Implementation Status (`v0.3.1.1` Current Baseline) & Planned Amendment ([DEC-024](#dec-024-scoring-calibration-v2-7-contributor-sleep-score--multi-window-readiness-model-v032-amends-dec-016)):** The 4-contributor Sleep Score and single-window Readiness Score remain the currently shipped baseline in **`v0.3.1.1`** ([`SignalProcessor.swift`](Sources/OpenRingCore/DSP/SignalProcessor.swift)). [DEC-024](#dec-024-scoring-calibration-v2-7-contributor-sleep-score--multi-window-readiness-model-v032-amends-dec-016) specifies the planned **`v0.3.2`** upgrade to 7 Sleep contributors and multi-window Readiness (gated on 1 additional overnight Gen 3 `fw 2.10.4` capture; full equations tracked in [`Math_Logic.md`](Math_Logic.md)).
 
 ---
 
@@ -384,5 +386,32 @@ This document records all key architectural, technical, product, and regulatory 
   3. **Lossless `v2` Launch Auto-Heal Reprocess (`org.openring.rawReprocessVersion = 2`):** Bump launch reprocessing to `v2` (`resetDerivedData: true`), clearing stale bogus `sleep_episodes` and `daily_evaluations` while preserving per-day `aiSynthesisMarkdown` and `aiModelTag` and rebuilding cleanly from `raw_ingestion_log`.
   4. **Dedicated `RingConnectionView` Settings Sub-Page:** Extract Ring Status, Scan/Picker, Sync History, Pairing Guide, and Disconnect out of top-level `SettingsView` into `RingConnectionView` (`Settings → My Oura Ring → Ring Connection`).
 * **Rationale:** Delivers genuine Oura Gen 3 `fw 2.10.4` hardware hypnograms with exact bedtime/wake alignment, protects HRV statistics from optical motion artifacts, heals existing user databases losslessly on upgrade, and further simplifies Settings navigation.
-* **Consequences:** Shipped as **`v0.3.1.1`** (`0.3.1.1`, build `6`, [`RELEASE_v0.3.1.1.md`](RELEASE_v0.3.1.1.md)), verified with **131 Swift Testing tests across 9 suites (`59/10/33/10/19`)** + **58 standalone `TestRunner` tests** (0 errors, 0 warnings on both Swift `6.1.2` and Swift `6.4.4`). **`v0.4` (Phase 6B)** is next.
+* **Consequences:** Shipped as **`v0.3.1.1`** (`0.3.1.1`, build `6`, commit `88c3a95`, [`RELEASE_v0.3.1.1.md`](RELEASE_v0.3.1.1.md)), verified with **131 Swift Testing tests across 9 suites (`59/10/33/10/19`)** + **58 standalone `TestRunner` tests** (0 errors, 0 warnings on both Swift `6.1.2` and Swift `6.4.4`). **`v0.3.2` ([DEC-024](#dec-024-scoring-calibration-v2-7-contributor-sleep-score--multi-window-readiness-model-v032-amends-dec-016))** is planned next (after 1 additional overnight capture), followed by **`v0.4` (Phase 6B)**.
+
+---
+
+### DEC-024: Scoring Calibration v2: 7-Contributor Sleep Score & Multi-Window Readiness Model (`v0.3.2`, Amends `DEC-016`)
+* **Status:** **Planned (`v0.3.2` — pending 1 additional overnight capture)**
+* **Date:** 2026-12-19
+* **Amends:** [DEC-016](#dec-016-deterministic-sleep-score-math--morning-wake-up-attribution) *(Note: `DEC-016` remains the currently shipped baseline in `v0.3.1.1` until `v0.3.2` is implemented.)*
+* **Context:** With real Gen 3 (`fw 2.10.4`) hardware `0x5A` + `0x76` hypnograms and `0x5D` timestamped nocturnal HR now landing cleanly in `v0.3.1.1`, OpenRing has the raw signals required to move beyond its initial 4-contributor Sleep Score and single-window Readiness heuristic ([`Math_Logic.md`](Math_Logic.md)). Comparing `DEC-016` against Oura's published Pulse Blog methodology highlights concrete physiological gaps: (1) flat 90-minute Deep/REM targets ignore proportion of total sleep; (2) sleep onset latency (including `< 5 min` sleep-deprivation crashes), circadian midpoint timing, and nocturnal restfulness are unmeasured; (3) Readiness lacks the nocturnal HR minimum **Recovery Index** ("6-Hour Rule"), penalizes normal `1–2 bpm` RHR jitter without a deadband, ignores downward skin temperature drops beyond `-0.5 °C`, and relies solely on a single 14-day EMA without a 60-day slow baseline for multi-week HRV/Sleep Balance trends. Additionally, the 2026-12-19 Gen 3 capture revealed a 7-byte `0–100` contributor vector inside `0x58` (`sleep_summary_4`, e.g., `[73, 96, 99, 76, 86, 71, 71]`), warranting one more overnight capture before locking implementation so exact byte-to-contributor order and multi-night calibration can be verified.
+* **Decision:** Schedule a transparent open-source scoring upgrade (**`v0.3.2`**, Phase B.3) gated on capturing **1 additional overnight Gen 3 `fw 2.10.4` dataset**:
+  1. **Sleep Score Calibration (4 → 7 Contributors):**
+     * **Total Sleep:** `7–9 h` optimal (adults).
+     * **Efficiency:** `≥ 85%` optimal (already aligned with `DEC-016`).
+     * **Deep Sleep:** `13–23%` of total sleep blended with duration (`~90 min` younger / `~45 min` older adults), replacing the flat `90 min` cap.
+     * **REM Sleep:** `20–25%` of total sleep, replacing the flat `90 min` cap.
+     * **Latency (New):** U-curve — optimal `10–20 min`; penalizes **both** `< 5 min` (acute sleep deprivation) **and** `> 20 min` (sleep onset difficulty), computed from `0x76` bedtime start → first asleep `0x5A` epoch.
+     * **Timing (New):** Optimal sleep midpoint between **`12:00 AM` and `3:00 AM`** local time, computed from `0x76` start/end midpoint.
+     * **Restfulness (New):** Penalizes wake-ups and excessive nocturnal tossing/turning, computed from `0x5A` wake transitions + `0x72`/`0x6A` motion bursts.
+     * **Hardware Cross-Check (`0x58`):** Cross-check OpenRing's 7 computed contributors against Gen 3 `0x58` (`sleep_summary_4`) 7-byte `0–100` hardware vectors once 2+ overnight captures confirm exact byte-to-contributor ordering.
+  2. **Readiness Score Calibration:**
+     * **Recovery Index ("6-Hour Rule" / Hammock Curve, New):** Optimal when **`≥ 6 h`** of sleep remains *after* nocturnal HR reaches its minimum (computed from timestamped `0x5D` nocturnal HR); late downward-slope minimums are penalized.
+     * **RHR Deadband:** Introduce a **`±2–3 bpm` deadband** before applying linear penalties (aligning with Oura flagging `+3 to +5 bpm` above or `10–15 bpm` below baseline) so normal `1–2 bpm` night-to-night jitter is not penalized.
+     * **Two-Sided Temperature Deviation:** Penalize **both upward AND downward** nocturnal skin temperature deviations beyond **`±0.5 °C` (`±0.9 °F`)**, rather than only upward spikes `> +0.5 °C`.
+     * **Dual-Window Baselines (14-Day vs. 60-Day Slow EMA):** Retain the 14-day EMA (`α = 2/15`) and add a **60-day slow EMA (`α = 2/61`, plus 60–90 day long-term reference)** to compute true **HRV Balance** and **Sleep Balance** trends capable of detecting multi-week strain/overtraining.
+     * **Pillar Alignment & Score Tiers:** Align Readiness pillars across **Recovery** (HRV Balance, RHR, Recovery Index) + **Sleep** + **Body Balance** (temperature, respiratory rate), with **no direct previous-day step penalty**; adopt standard qualitative tiers: **`85–100` Optimal**, **`70–84` Good**, **`60–69` Fair**, **`0–59` Pay Attention**.
+  3. **Open-Source Weight Transparency:** Oura's Pulse Blog publishes contributor definitions, optimal ranges, and qualitative tiers, **not** proprietary internal regression weights. OpenRing therefore defines explicit, documented, open-source contributor weights and piecewise curves in [`Math_Logic.md`](Math_Logic.md) rather than attempting to reverse-engineer or copy proprietary cloud code.
+* **Rationale:** Grounds OpenRing's Sleep and Readiness scoring in established sleep/autonomic physiology and Oura's published conceptual model while remaining 100% deterministic, auditable, offline, and non-diagnostic (`DEC-005`). Waiting for one additional overnight Gen 3 capture avoids guessing `0x58` byte order and ensures multi-night validation before modifying SQLite schema or `SignalProcessor`.
+* **Consequences:** No Swift source or SQLite schema changes occur in `v0.3.1.1`. After the next overnight capture confirms `0x58` mapping and `0x76`/`0x5A` multi-night stability, `v0.3.2` will update [`SignalProcessor.swift`](Sources/OpenRingCore/DSP/SignalProcessor.swift), [`DailyEvaluationEngine.swift`](Sources/OpenRingStorage/DailyEvaluationEngine.swift), and [`DatabaseService.swift`](Sources/OpenRingStorage/DatabaseService.swift) (60-day slow EMA storage + lossless reprocess `v3`), with full equations tracked in [`Math_Logic.md`](Math_Logic.md).
 
