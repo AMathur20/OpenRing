@@ -63,13 +63,13 @@ public struct SleepArchitectureView: View {
                             )
 
                             HStack(spacing: 6) {
-                                Image(systemName: viewModel.isUsingHardwareStages ? "sensor.tag.radiowaves.forward" : "waveform.path.ecg")
+                                Image(systemName: viewModel.usedHardwareHypnogram ? "sensor.tag.radiowaves.forward" : "waveform.path.ecg")
                                     .font(.caption2)
-                                    .foregroundColor(viewModel.isUsingHardwareStages ? Theme.optimal : .secondary)
+                                    .foregroundColor(viewModel.usedHardwareHypnogram ? Theme.optimal : .secondary)
                                 Text(
-                                    viewModel.isUsingHardwareStages
+                                    viewModel.usedHardwareHypnogram
                                         ? "Hardware Hypnogram (Ring Firmware 0x4B/0x4E/0x5A)"
-                                        : "Heuristic Sleep Staging (Biometric Fallback)"
+                                        : "Heuristic Sleep Staging (Gen 3 Sensors: 0x5D / 0x6A / 0x72)"
                                 )
                                 .font(.caption2)
                                 .foregroundColor(.secondary)

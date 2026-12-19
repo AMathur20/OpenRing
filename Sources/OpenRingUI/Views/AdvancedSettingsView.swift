@@ -235,6 +235,20 @@ public struct AdvancedSettingsView: View {
                         .foregroundColor(Theme.critical)
                 }
 
+                Button {
+                    Task { _ = await viewModel.reprocessStoredRawPackets() }
+                } label: {
+                    HStack {
+                        Label("Reprocess Stored Raw Packets", systemImage: "arrow.triangle.2.circlepath.circle")
+                        Spacer()
+                        if viewModel.isReprocessingRawData {
+                            ProgressView()
+                                .scaleEffect(0.75)
+                        }
+                    }
+                }
+                .disabled(viewModel.isReprocessingRawData || viewModel.totalRawPackets == 0)
+
                 Button(role: .destructive) {
                     Task { _ = await viewModel.pruneOldRawPackets(olderThanDays: 30) }
                 } label: {

@@ -321,7 +321,8 @@ struct BLEEngineTests {
             pagesCompleted: 2,
             eventsReceived: 3,
             bytesRemaining: 0,
-            lastSyncedRingTimestamp: 3000
+            lastSyncedRingTimestamp: 3000,
+            progressFraction: 1.0
         ))
 
         let bleLogs = await logger.entries(subsystem: .ble)
@@ -378,7 +379,8 @@ struct BLEEngineTests {
             pagesCompleted: 1,
             eventsReceived: 1,
             bytesRemaining: 512,
-            lastSyncedRingTimestamp: 1000
+            lastSyncedRingTimestamp: 1000,
+            progressFraction: 0.0
         ))
 
         // Page 2: FULL page of 4 events, but bytesLeft == 0 -> MUST stop immediately (no wasted 3rd request!)
@@ -397,7 +399,8 @@ struct BLEEngineTests {
             pagesCompleted: 2,
             eventsReceived: 5,
             bytesRemaining: 0,
-            lastSyncedRingTimestamp: 5000
+            lastSyncedRingTimestamp: 5000,
+            progressFraction: 1.0
         ))
         #expect(await engine.lastSyncedTimestamp() == 5000)
     }
@@ -882,6 +885,130 @@ struct BLEEngineTests {
         } else {
             Issue.record("Expected second .hrv event after reset")
         }
+    }
+
+    @Test("HistorySyncStatus progressFraction and progressPercent track multi-page 0x11 drain (nil -> 0% -> 50% -> 100%)")
+    func testHistorySyncProgressPercentage() async {
+        let recorder = WriteRecorder()
+        let engine = BLEEngine(authKey: defaultKey, logger: DiagnosticLogger(capacity: 50))
+        await engine.setTestWriteHandler { recorder.record($0) }
+        await engine.setPaginationIdleTimeoutForTesting(nanoseconds: 5_000_000_000)
+
+        let statusesTask = Task<[HistorySyncStatus], Never> {
+            var collected: [HistorySyncStatus] = []
+            for await status in engine.syncStatuses {
+                collected.append(status)
+                if collected.count == 4 {
+                    break
+                }
+            }
+            return collected
+        }
+
+        // Start sync: before first 0x11 -> progressFraction == nil, progressPercent == nil
+        await engine.requestHistorySync(startTimestamp: 0, maxEventsPerPage: 2, maxPages: 8)
+
+        // Page 1: bytesLeft = 1000 (initial baseline) -> 0.0 / 0%
+        let ev1 = Packet(tag: 0x5D, payload: Data([0xE8, 0x03, 0x00, 0x00, 55, 60])) // ts = 1000
+        let page1 = Packet(tag: 0x11, payload: Data([1, 0x00, 0xE8, 0x03, 0x00, 0x00]))
+        await engine.handleIncomingNotification(data: ev1.encode() + page1.encode())
+
+        // Page 2: bytesLeft = 500 -> 0.5 / 50%
+        let ev2 = Packet(tag: 0x5D, payload: Data([0xD0, 0x07, 0x00, 0x00, 54, 62])) // ts = 2000
+        let page2 = Packet(tag: 0x11, payload: Data([1, 0x00, 0xF4, 0x01, 0x00, 0x00]))
+        await engine.handleIncomingNotification(data: ev2.encode() + page2.encode())
+
+        // Page 3: bytesLeft = 0 -> 1.0 / 100%
+        let ev3 = Packet(tag: 0x5D, payload: Data([0xB8, 0x0B, 0x00, 0x00, 53, 64])) // ts = 3000
+        let page3 = Packet(tag: 0x11, payload: Data([1, 0x00, 0x00, 0x00, 0x00, 0x00]))
+        await engine.handleIncomingNotification(data: ev3.encode() + page3.encode())
+
+        let statuses = await statusesTask.value
+        #expect(statuses.count == 4)
+
+        #expect(statuses[0].isSyncing == true)
+        #expect(statuses[0].progressFraction == nil)
+        #expect(statuses[0].progressPercent == nil)
+
+        #expect(statuses[1].isSyncing == true)
+        #expect(statuses[1].progressFraction == 0.0)
+        #expect(statuses[1].progressPercent == 0)
+
+        #expect(statuses[2].isSyncing == true)
+        #expect(statuses[2].progressFraction == 0.5)
+        #expect(statuses[2].progressPercent == 50)
+
+        #expect(statuses[3].isSyncing == false)
+        #expect(statuses[3].progressFraction == 1.0)
+        #expect(statuses[3].progressPercent == 100)
+    }
+
+    @Test("syncDataAndTelemetry sends battery (0x0C) spaced cleanly before history sync (0x10)")
+    func testSyncDataAndTelemetrySpacing() async {
+        let recorder = WriteRecorder()
+        let engine = BLEEngine(authKey: defaultKey, logger: DiagnosticLogger(capacity: 50))
+        await engine.setTestWriteHandler { recorder.record($0) }
+        await engine.setPaginationIdleTimeoutForTesting(nanoseconds: 5_000_000_000)
+
+        await engine.syncDataAndTelemetry(startTimestamp: 0, includeFirmware: false)
+
+        let writes = recorder.all()
+        #expect(writes.count == 2)
+        #expect(writes[0] == OuraProtocolRequests.battery())
+        #expect(writes[1] == OuraProtocolRequests.getEvents(startTimestamp: 0, maxEvents: 64))
+        #expect(await engine.currentSyncStatus().isSyncing == true)
+
+        // Duplicate call while active is ignored
+        await engine.syncDataAndTelemetry(startTimestamp: 0, includeFirmware: true)
+        #expect(recorder.all().count == 2)
+
+        await engine.disconnect()
+    }
+
+    @Test("autoSyncOnConnect fires 0x0C, 0x08, and 0x10 after auth 0x00 and cancels cleanly on disconnect")
+    func testAutoSyncOnConnectAndDisconnectCancellation() async {
+        // Case 1: auth 0x00 with autoSyncOnConnect: true -> sends 0x12, then 0x0C, 0x08, 0x10
+        let recorder = WriteRecorder()
+        let engine = BLEEngine(
+            authKey: defaultKey,
+            logger: DiagnosticLogger(capacity: 50),
+            autoSyncOnConnect: true
+        )
+        await engine.setTestWriteHandler { recorder.record($0) }
+        await engine.setPaginationIdleTimeoutForTesting(nanoseconds: 5_000_000_000)
+
+        let authSuccess = Packet(tag: 0x2F, payload: Data([0x2E, 0x00]))
+        await engine.handleIncomingNotification(data: authSuccess.encode())
+        #expect(await engine.state == .connected(authenticated: true))
+        #expect(recorder.all().count == 1) // 0x12 clock sync immediately
+
+        // Wait for 250ms delay + 150ms battery spacing + 150ms firmware spacing (+ margin)
+        try? await Task.sleep(for: .milliseconds(750))
+
+        let writes = recorder.all()
+        #expect(writes.count == 4)
+        #expect(writes[0].first == 0x12)
+        #expect(writes[1] == OuraProtocolRequests.battery())
+        #expect(writes[2] == OuraProtocolRequests.firmware())
+        #expect(writes[3] == OuraProtocolRequests.getEvents(startTimestamp: 0, maxEvents: 64))
+
+        await engine.disconnect()
+
+        // Case 2: disconnect before 250ms delay elapses -> autoSyncTask is cancelled (no 0x0C/0x08/0x10 sent)
+        let cancelRecorder = WriteRecorder()
+        let cancelEngine = BLEEngine(
+            authKey: defaultKey,
+            logger: DiagnosticLogger(capacity: 50),
+            autoSyncOnConnect: true
+        )
+        await cancelEngine.setTestWriteHandler { cancelRecorder.record($0) }
+
+        await cancelEngine.handleIncomingNotification(data: authSuccess.encode())
+        #expect(cancelRecorder.all().count == 1) // only 0x12
+        await cancelEngine.disconnect()
+
+        try? await Task.sleep(for: .milliseconds(450))
+        #expect(cancelRecorder.all().count == 1)
     }
 }
 

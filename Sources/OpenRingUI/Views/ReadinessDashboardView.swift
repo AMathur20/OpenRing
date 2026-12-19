@@ -80,7 +80,7 @@ public struct ReadinessDashboardView: View {
                             )
 
                             MetricDeltaCard(
-                                title: "HRV (rMSSD)",
+                                title: "HRV",
                                 iconName: "waveform.path.ecg",
                                 valueString: "\(viewModel.hrvValue) ms",
                                 baselineString: "14d Base: \(viewModel.hrvBaseline) ms",
@@ -149,66 +149,63 @@ public struct ReadinessDashboardView: View {
     // MARK: - Subviews
 
     private var bleStatusBar: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(bleStatusColor)
-                    .frame(width: 8, height: 8)
+        HStack(spacing: 8) {
+            Circle()
+                .fill(bleStatusColor)
+                .frame(width: 8, height: 8)
 
-                Text(bleStatusTitle)
-                    .font(.caption)
-                    .fontWeight(.medium)
-                    .foregroundColor(.primary)
+            Text(bleStatusTitle)
+                .font(.caption)
+                .fontWeight(.medium)
+                .foregroundColor(.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
 
-                Spacer()
-
-                if viewModel.isConnected {
-                    Button {
-                        Task { await viewModel.triggerSync() }
-                    } label: {
-                        HStack(spacing: 4) {
-                            if viewModel.isSyncing {
-                                ProgressView()
-                                    .scaleEffect(0.65)
-                                Text("Syncing")
-                            } else {
-                                Image(systemName: "arrow.triangle.2.circlepath")
-                                Text("Sync")
-                            }
-                        }
+            if let battery = viewModel.batteryPercent {
+                HStack(spacing: 3) {
+                    Image(systemName: batteryIcon(for: battery))
                         .font(.caption2)
-                        .fontWeight(.semibold)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Theme.nominal.opacity(0.14))
-                        .foregroundColor(Theme.nominal)
-                        .clipShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(viewModel.isSyncing)
-                    .accessibilityLabel("Sync ring history")
+                        .foregroundColor(battery > 20 ? .secondary : Theme.critical)
+                    Text("\(battery)%")
+                        .font(.caption2)
+                        .fontWeight(.medium)
+                        .foregroundColor(battery > 20 ? .secondary : Theme.critical)
                 }
-
-                if let battery = viewModel.batteryPercent {
-                    HStack(spacing: 4) {
-                        Image(systemName: batteryIcon(for: battery))
-                            .font(.caption)
-                            .foregroundColor(battery > 20 ? .secondary : Theme.critical)
-                        Text("\(battery)%")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Theme.tertiaryBackground)
-                    .cornerRadius(6)
-                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(Theme.tertiaryBackground)
+                .cornerRadius(6)
+                .fixedSize()
             }
 
-            if let progressText = viewModel.syncProgressText {
-                Text(progressText)
+            Spacer(minLength: 4)
+
+            if viewModel.isConnected {
+                Button {
+                    Task { await viewModel.triggerSync() }
+                } label: {
+                    HStack(spacing: 4) {
+                        if viewModel.isSyncing {
+                            ProgressView()
+                                .scaleEffect(0.65)
+                            Text(viewModel.syncProgressText ?? "Syncing...")
+                        } else {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                            Text("Sync")
+                        }
+                    }
                     .font(.caption2)
-                    .foregroundColor(.secondary)
+                    .fontWeight(.semibold)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Theme.nominal.opacity(0.14))
+                    .foregroundColor(Theme.nominal)
+                    .clipShape(Capsule())
+                    .fixedSize()
+                }
+                .buttonStyle(.plain)
+                .disabled(viewModel.isSyncing)
+                .accessibilityLabel("Sync ring data and battery")
             }
         }
         .padding(.horizontal, 12)
@@ -415,7 +412,7 @@ public struct ReadinessDashboardView: View {
                         if viewModel.isSyncing {
                             ProgressView()
                                 .tint(.white)
-                            Text("Syncing...")
+                            Text(viewModel.syncProgressText ?? "Syncing...")
                         } else {
                             Image(systemName: "arrow.triangle.2.circlepath")
                             Text("Sync Latest Data")

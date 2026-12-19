@@ -1,31 +1,32 @@
-# OpenRing Testing & Validation Guide (`v0.3`)
+# OpenRing Testing & Validation Guide (`v0.3.1`)
 
-This runbook provides step-by-step validation procedures for **OpenRing `v0.3`** (`0.3.0`, git tag `v0.3` — [`RELEASE_v0.3.md`](RELEASE_v0.3.md) / [GitHub Release](https://github.com/AMathur20/OpenRing/releases/tag/v0.3)) across three environments:
+This runbook provides step-by-step validation procedures for **OpenRing `v0.3.1`** (`0.3.1`, build `5`, git tag `v0.3.1` — [`RELEASE_v0.3.1.md`](RELEASE_v0.3.1.md) / [GitHub Release](https://github.com/AMathur20/OpenRing/releases/tag/v0.3.1)) across three environments:
 
-1. **Part 1 — Automated Build & Test Validation (macOS):** Swift 6 strict-concurrency compilation (0 errors, 0 warnings on **both Apple CLT / Swift `6.1.2` and Xcode 27.3 / Swift `6.4.4`**), SwiftPM Swift Testing suites (**113 tests across 9 suites**: `50/10/27/10/16`), standalone `TestRunner` (58 throwing tests + `InMemoryAuthKeyStore` + `< 10 ms` SQLite benchmark), and `OpenRing.xcodeproj` validation.
-2. **Part 2 — End-to-End Virtual Ring Validation (`MockRunner` on macOS + OpenRing on iPhone):** Full BLE discovery (or 3-step `PairingOnboardingSheet`), pre-paired hex key import, factory-reset `0x24`→`0x25` key provisioning with auto-reauth, Keychain persistence, odd Gen 3 response opcodes (`0x0D`/`0x09`/`0x11`/`0x13`/`0x25`), paginated `0x10`→`0x11` sync + incremental cursor + **Settings → Advanced Options → Full Re-Sync from Start (0x10)**, idle disconnect & foreground auto-reconnect, Readiness (Live Daytime Vitals, 1-tap Sync, 7d/14d/30d trends, `°F`/`°C` toggle), Sleep (floating 5-min `RectangleMark` hypnogram), Recovery (Markdown streaming), **Settings → About OpenRing** (`0.3.0` / clickable `v0.3` release link), diagnostic log & raw tag inspection, and file-based CSV/JSON export.
-3. **Part 3 — Physical Oura Ring Gen 3 Hardware Triage (iPhone):** Real-hardware BLE discovery, authentication, `64`-event/page `0x10`→`0x11` paginated sync, daytime `0x80` IBI & `0x46` temperature ingestion, `0x0D`/`0x09` battery/firmware readouts, timestamp alignment, and raw firmware event tag capture to scope **`v0.3.1` Overnight Gen 3 Decoders**.
-4. **Part 4 — Triage Reporting Template:** Copy-pasteable report template to record test outcomes, observed `.raw` firmware tags, and diagnostic logs for **`v0.3.1` Overnight Gen 3 Decoders** and **`v1.0`** production hardening.
+1. **Part 1 — Automated Build & Test Validation (macOS):** Swift 6 strict-concurrency compilation (0 errors, 0 warnings on **both Apple CLT / Swift `6.1.2` and Xcode 27.3 / Swift `6.4.4`**), SwiftPM Swift Testing suites (**125 tests across 9 suites**: `56/10/30/10/19`), standalone `TestRunner` (58 throwing tests + `InMemoryAuthKeyStore` + `< 10 ms` SQLite benchmark), and `OpenRing.xcodeproj` validation.
+2. **Part 2 — End-to-End Virtual Ring Validation (`MockRunner` on macOS + OpenRing on iPhone):** Full BLE discovery (or 3-step `PairingOnboardingSheet`), pre-paired hex key import, factory-reset `0x24`→`0x25` key provisioning with auto-reauth, Keychain persistence, odd Gen 3 response opcodes (`0x0D`/`0x09`/`0x11`/`0x13`/`0x25`), **`autoSyncOnConnect`**, unified data+battery sync (`syncDataAndTelemetry()`) with **`Syncing XX%`** progress + incremental cursor + **Settings → Advanced Options → Full Re-Sync from Start (0x10)** & **Reprocess Stored Raw Packets**, idle disconnect & foreground auto-reconnect, Readiness (single-row battery badge + Sync pill, Live Daytime Vitals, 7d/14d/30d trends, `°F`/`°C` toggle), Sleep (floating 5-min `RectangleMark` hypnogram), Recovery (Markdown streaming), **Settings → About OpenRing** (`0.3.1` / clickable `v0.3.1` release link / Roadmap `v1.0 – v3.0`), diagnostic log & Raw Event Tag Inspector Copy/Share `.txt`, and file-based CSV/JSON export.
+3. **Part 3 — Physical Oura Ring Gen 3 Hardware Triage (iPhone):** Real-hardware BLE discovery, authentication, `autoSyncOnConnect`, `64`-event/page `0x10`→`0x11` paginated sync (`Syncing XX%`), overnight Gen 3 binary decoders (`0x6A`, `0x72`, `0x60`, `0x75` @ 30s) & heuristic 4-stage sleep synthesis (`heuristic_sleep_...`), lossless raw-packet reprocessing, daytime `0x80` IBI & `0x46` temperature ingestion, `0x0D`/`0x09` battery/firmware readouts, timestamp alignment, and raw firmware event tag verification.
+4. **Part 4 — Triage Reporting Template:** Copy-pasteable report template to record test outcomes, observed `.raw` firmware tags, and diagnostic logs for future firmware & **`v1.0`** production hardening.
 
-See [Implementation Plan.md](Implementation%20Plan.md) for the T1–T5 engineering scope, [ROADMAP.md](ROADMAP.md) for the `v0.3 → v0.3.1 → v0.4 → v1.0 → v2.0` roadmap, [RELEASE_v0.3.md](RELEASE_v0.3.md) for `v0.3` release notes (and [RELEASE_v0.2.md](RELEASE_v0.2.md) for historical `v0.2-testable` notes), and [README.md](README.md) for project architecture details.
+See [Implementation Plan.md](Implementation%20Plan.md) for the T1–T5 engineering scope, [ROADMAP.md](ROADMAP.md) for the `v0.3.1 → v0.4 → v1.0 → v2.0 → v3.0` roadmap, [RELEASE_v0.3.1.md](RELEASE_v0.3.1.md) for `v0.3.1` release notes (plus [RELEASE_v0.3.md](RELEASE_v0.3.md) and [RELEASE_v0.2.md](RELEASE_v0.2.md) for historical notes), and [README.md](README.md) for project architecture details.
 
 ---
 
-## 1. Overview & Scope (`v0.3` / `0.3.0`)
+## 1. Overview & Scope (`v0.3.1` / `0.3.1`)
 
-### What This Guide Validates (T1–T5 + Phase A/B)
-- **T1 (Green Builds & Honest Tests):** Clean Swift 6 (`-swift-version 6`, `SWIFT_STRICT_CONCURRENCY = complete`) compilation across all 5 library targets, 2 executables, and 5 Swift Testing targets (**113 tests across 9 suites** + **58 `TestRunner` tests** using throwing `expect()`/`fail()` and `InMemoryAuthKeyStore`) with **0 errors and 0 warnings on both Swift `6.1.2` (Xcode 16) and Swift `6.4.4` (Xcode 27.3)**; `OpenRing.xcodeproj` builds and deploys to iPhone without a `.gguf` model file.
-- **T2 (End-to-End BLE, Odd Gen 3 Opcodes, Dual Key Flows & Diagnostics):** `BLEEngine.start()` on launch, strict FIFO RX notification/reset pump, GATT error forwarding, 15-second scan timeout, discovered ring picker with RSSI, 3-step `PairingOnboardingSheet`, AES-128-ECB-PKCS#7 challenge-response auth (`0x2F`), pre-paired 16-byte hex import, factory-reset `0x24`→`0x25` key provisioning (with automatic `0x2F/0x2B` re-auth), Keychain persistence (`AuthKeyStoring`/`KeychainAuthKeyStore`), local timezone clock sync (`0x12`→`0x13` ring uptime + reboot cursor reset), `64`-event/page × `512`-page `0x10`→`0x11` `bytesLeft`-driven sync with in-flight guard + persistent per-page incremental cursor + **Full Re-Sync from Start (0x10)**, 150ms-spaced battery (`0x0C`→`0x0D`) and 18-byte firmware (`0x08`→`0x09`, `bytes[3..<6]`) readouts, clean idle disconnect (`CBError.connectionTimeout`/`.peripheralDisconnected` → `.disconnected`) + foreground `reconnectLastRing()`, `< 0x41` catch-all + `didWriteValueFor:error:` logging, paginated `OuraRingMock`, and **Settings → Advanced Options** (keys, 4 file-based exports, Full Re-Sync, Local Diagnostics & Raw Event Tag Inspector, SQLite WAL stats + Raw Packet pruning).
-- **T3 (Sync, Evaluation & UI Bindings):** `0x42` time-sync decisecond-to-Unix timestamp anchoring (with host wall-clock fallback — never 1970/1975), live `0x80` (`green_ibi_quality`) daytime IBI ingestion (`300...2000 ms`, outlier-safe adjacent-pair rMSSD) into `biometric_samples`, `DatabaseStats.temperatureCount` & `rawPacketCount`, `v3_storage_hardening` raw deduplication & pruning, monotonic `sequenceId`, multi-night `SleepSessionAccumulator` seeding, enforced 3h `minimumPrimarySleepSeconds` nap guard + missing-biometric EMA protection + `recomputeEvaluations(from:)`, 4-stage-per-byte hardware sleep stage unpacking (`0x4B`/`0x4E`/`0x5A`), 64-event micro-batched SQLite WAL streaming (`SyncCoordinator.streamBatchSize = 64`), rolling 14-day thermal EMA baseline, daily AI isolation, reactive `SyncCoordinator.syncCompletions` & `BLEEngine.syncStatuses` UI auto-refresh, Live Daytime Vitals (Latest HR, Avg HR + range, Skin Temp — daytime HRV intentionally excluded), historical date steppers + 7d/14d/30d `TrendChartsView`, default US `°F` / `°C` toggle, and floating 5-min `RectangleMark` hardware Hypnogram rendering.
+### What This Guide Validates (T1–T5 + Phase A/B + `v0.3.1` Overnight Gen 3)
+- **T1 (Green Builds & Honest Tests):** Clean Swift 6 (`-swift-version 6`, `SWIFT_STRICT_CONCURRENCY = complete`) compilation across all 5 library targets, 2 executables, and 5 Swift Testing targets (**125 tests across 9 suites** + **58 `TestRunner` tests** using throwing `expect()`/`fail()` and `InMemoryAuthKeyStore`) with **0 errors and 0 warnings on both Swift `6.1.2` (Xcode 16) and Swift `6.4.4` (Xcode 27.3)**; `OpenRing.xcodeproj` builds and deploys to iPhone without a `.gguf` model file.
+- **T2 (End-to-End BLE, Odd Gen 3 Opcodes, Auto-Sync, Dual Key Flows & Diagnostics):** `BLEEngine.start()` on launch, strict FIFO RX notification/reset pump, GATT error forwarding, 15-second scan timeout, discovered ring picker with RSSI, 3-step `PairingOnboardingSheet`, AES-128-ECB-PKCS#7 challenge-response auth (`0x2F`), pre-paired 16-byte hex import, factory-reset `0x24`→`0x25` key provisioning (with automatic `0x2F/0x2B` re-auth), Keychain persistence (`AuthKeyStoring`/`KeychainAuthKeyStore`), local timezone clock sync (`0x12`→`0x13` ring uptime + reboot cursor reset), **`autoSyncOnConnect: true`** & unified **`syncDataAndTelemetry()`** (150ms-spaced battery `0x0C`→`0x0D` + optional 18-byte firmware `0x08`→`0x09` `bytes[3..<6]` + `64`-event/page × `512`-page `0x10`→`0x11` `bytesLeft`-driven sync with **`Syncing XX%`** progress + persistent per-page incremental cursor + **Full Re-Sync from Start (0x10)**), clean idle disconnect (`CBError.connectionTimeout`/`.peripheralDisconnected` → `.disconnected`) + foreground `reconnectLastRing()`, `< 0x41` catch-all + `didWriteValueFor:error:` logging, paginated `OuraRingMock`, and **Settings → Advanced Options** (keys, 4 file-based exports, Full Re-Sync, **Reprocess Stored Raw Packets**, Local Diagnostics + Raw Event Tag Inspector Copy/Share `.txt`, SQLite WAL stats + Raw Packet pruning).
+- **T3 (Sync, Gen 3 Overnight Synthesis, Evaluation & UI Bindings):** `0x42` time-sync decisecond-to-Unix timestamp anchoring (with host wall-clock fallback — never 1970/1975), real Gen 3 `fw 2.10.4` overnight decoders (`0x6A` `sleep_period_info`, `0x72` `sleep_acm_period` 6× `UInt16 LE`, `0x60` `ibi_and_amplitude`), `0x75` (`sleep_temp`) **30-second** sample spacing, live `0x80` (`green_ibi_quality`) daytime IBI ingestion (`300...2000 ms`, outlier-safe adjacent-pair rMSSD) into `biometric_samples`, `DatabaseStats.temperatureCount` & `rawPacketCount`, `v3_storage_hardening` raw deduplication & pruning, monotonic `sequenceId`, hardware-first `SleepSessionAccumulator` + **Gen 3 heuristic 4-stage sleep synthesis (`heuristic_sleep_...` calibrated on nocturnal median p50 HR)** + lossless **`reprocessStoredRawPackets()`** (automatic one-time launch unlock + manual Advanced Options button), enforced 3h `minimumPrimarySleepSeconds` nap guard + missing-biometric EMA protection + `recomputeEvaluations(from:)`, 4-stage-per-byte hardware sleep stage unpacking (`0x4B`/`0x4E`/`0x5A`), 64-event micro-batched SQLite WAL streaming (`SyncCoordinator.streamBatchSize = 64`), rolling 14-day thermal EMA baseline, daily AI isolation, reactive `SyncCoordinator.syncCompletions` & `BLEEngine.syncStatuses` UI auto-refresh, single-row Readiness status bar (battery badge next to `Oura Ring Connected` + `Sync` / `Syncing XX%` pill), Live Daytime Vitals (Latest HR, Avg HR + range, Skin Temp — daytime HRV intentionally excluded), historical date steppers + 7d/14d/30d `TrendChartsView`, default US `°F` / `°C` toggle, and floating 5-min `RectangleMark` Hypnogram rendering with honest hardware vs Gen 3 heuristic badge.
 - **T4 (Honest Simulated AI & Safe Lifecycle):** Explicit simulated AI labeling (`MockInferenceBackend`, model tag `simulated-mock-v0.1`), Markdown `TypewriterTextCard` with inline streaming cursor, zero inaccurate `"Llama-3.2-3B INT4"` / `"Apple Metal GPU"` claims, `isBusy` error recovery, date-matched SQLite persistence before stream termination, and `@Environment(\.scenePhase)` + memory warning lifecycle hooks.
-- **T5 (Hardware & Mock Triage):** Repeatable verification against `MockRunner` and physical Oura Ring Gen 3 hardware (daytime telemetry verified on `oura_A038F8A7331B` fw `2.10.4`; overnight sleep triage pending) to inventory firmware tags and BLE/sync edge cases.
+- **T5 (Hardware & Mock Triage):** Repeatable verification against `MockRunner` and physical Oura Ring Gen 3 hardware (both daytime and full 8h overnight telemetry verified on `oura_A038F8A7331B` fw `2.10.4` across 27,064 raw packets).
 
 > [!IMPORTANT]
-> ### What Is Intentionally Deferred (Not a Bug in `v0.3` / `0.3.0`)
-> Do **not** file defects for the following items — they are explicitly out of scope for `v0.3` and scheduled on the **`v0.3` → `v0.3.1` → `v0.4` → `v1.0` → `v2.0`** roadmap ([`ROADMAP.md`](ROADMAP.md)):
-> - **Overnight Gen 3 Binary Decoders — Scheduled for `v0.3.1` (Pending Overnight Captures):** Legacy IBI (`0x44`, `0x60`), SpO2 (`0x6F`, `0x70`), sleep summaries (`0x49`, `0x4C`, `0x4F`, `0x58`), debug/BLE diagnostic tags (`0x43`, `0x45`, `0x5B`, `0x61`), and true 3-axis/MAD motion layout refinement (`0x47`, `0x6B`, `0x72`). Seeing these tags marked `Unrecognized (.raw)` in the Raw Event Tag Inspector during physical ring testing is **expected** and is the primary data-gathering goal of Part 3.
-> - **Real On-Device LLM (`llama.cpp` + Metal GPU + GGUF) — Scheduled for `v0.4` (Phase 6B):** `v0.3` intentionally runs `MockInferenceBackend` (`simulated-mock-v0.1`) and displays `"Simulated AI (Mock Backend — On-Device llama.cpp Deferred)"` in the UI. No `.gguf` file is bundled or required (`v0.4` introduces the explicit user-triggered SHA-256 `.gguf` downloader).
-> - **Production Sideload Hardening — Scheduled for `v1.0` (Phase 8):** Background BLE `willRestoreState` reconnection/sync validation, native Apple SQLite encryption at rest (`SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN` + `FileProtectionType.completeUnlessOpen` per `DEC-021` — zero external deps), `Assets.xcassets`/`AppIcon`, and formal biometric air-gap verification (`Settings` honestly states `"Offline-First Architecture"`). Ring sync retains the non-destructive client-side incremental cursor in `v1.0` (no ring-side flash pointer mutation, `DEC-021`). **`v2.0`** covers opt-in newer model updates and platform expansions.
+> ### What Is Intentionally Deferred (Not a Bug in `v0.3.1` / `0.3.1`)
+> Do **not** file defects for the following items — they are explicitly out of scope for `v0.3.1` and scheduled on the **`v0.3.1` → `v0.4` → `v1.0` → `v2.0` → `v3.0`** roadmap ([`ROADMAP.md`](ROADMAP.md)):
+> - **Real On-Device LLM (`llama.cpp` + Metal GPU + GGUF) — Scheduled for `v0.4` (Phase 6B):** `v0.3.1` intentionally runs `MockInferenceBackend` (`simulated-mock-v0.1`) and displays `"Simulated AI (Mock Backend — On-Device llama.cpp Deferred)"` in the UI. No `.gguf` file is bundled or required (`v0.4` introduces the explicit user-triggered SHA-256 `.gguf` downloader).
+> - **Production Sideload Hardening — Scheduled for `v1.0` (Phase 8):** Background BLE `willRestoreState` reconnection/sync validation, native Apple SQLite encryption at rest (`SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN` + `FileProtectionType.completeUnlessOpen` per `DEC-021` — zero external deps), `Assets.xcassets`/`AppIcon`, and formal biometric air-gap verification (`Settings` honestly states `"Offline-First Architecture"`). Ring sync retains the non-destructive client-side incremental cursor in `v1.0` (no ring-side flash pointer mutation, `DEC-021`).
+> - **`v2.0` (Future) & `v3.0` (Ecosystem Integrations):** Opt-in similar-size model updater, custom GGUF via Files, **Daily Steps Counter**, 5th Workout Tracking tab, iPad/macOS & Android (`v2.0`), and **Write to Apple Health (HealthKit)** (`v3.0`, opt-in local on-device write with zero cloud egress).
+> - **Non-Primary `.raw` Firmware Tags:** Seeing Gen 3 auxiliary tags (`0x4A` `ppg_amplitude`, `0x50` `activity_info`, `0x5C` `sleep_session_meta`, `0x6C` `meas_quality`, `0x6D` `spo2_ibi_and_amplitude`, and debug/BLE tags `0x43`/`0x45`/`0x5B`/`0x61`) marked `Unrecognized (.raw)` in the Raw Event Tag Inspector is **expected** — they are archived losslessly in `raw_ingestion_log` and cleanly labeled.
 
 ---
 
@@ -33,7 +34,7 @@ See [Implementation Plan.md](Implementation%20Plan.md) for the T1–T5 engineeri
 
 ### macOS Host (Required for Parts 1 & 2, and Xcode Deployment)
 - **OS:** macOS 14.0+ (Apple Silicon recommended).
-- **Toolchain:** Xcode 16+ / Swift **6.1.2** OR Xcode 27.3+ / Swift **6.4.4** (`.swift-version`). **Both toolchains build and pass all 113 Swift Testing tests + 58 `TestRunner` tests with 0 errors and 0 warnings.** Confirm with:
+- **Toolchain:** Xcode 16+ / Swift **6.1.2** OR Xcode 27.3+ / Swift **6.4.4** (`.swift-version`). **Both toolchains build and pass all 125 Swift Testing tests + 58 `TestRunner` tests with 0 errors and 0 warnings.** Confirm with:
   ```bash
   swift --version
   ```
@@ -43,7 +44,7 @@ See [Implementation Plan.md](Implementation%20Plan.md) for the T1–T5 engineeri
 - **OS:** iOS 17.0+.
 - **Developer Mode:** Enabled under **Settings → Privacy & Security → Developer Mode** (device must reboot after enabling).
 - **Code Signing:** Connect iPhone via USB (or Wi-Fi debugging), open [OpenRing.xcodeproj](OpenRing.xcodeproj) in Xcode, select the **OpenRing** target → **Signing & Capabilities**, and choose your Apple Developer Team (and a unique Bundle Identifier if needed).
-- **No `.gguf` Model Required:** You do **not** need to run `scripts/download_model.sh` or place any `.gguf` file in `Models/` to build, install, or test `v0.3` (`0.3.0`).
+- **No `.gguf` Model Required:** You do **not** need to run `scripts/download_model.sh` or place any `.gguf` file in `Models/` to build, install, or test `v0.3.1` (`0.3.1`).
 
 ### Physical Oura Ring Gen 3 (Optional — Required Only for Part 3)
 - **Option A (Pre-Paired Ring):** Your ring's existing 16-byte (32 hexadecimal character) AES-128 authentication key.
@@ -75,7 +76,7 @@ On managed macOS machines with Google Santa binary allowlisting or restricted cl
 **Expected Results:**
 - `swift package dump-package` exits `0`, 0 errors, 0 warnings.
 - All **5 library targets** (`OpenRingCore`, `OpenRingStorage`, `OpenRingMock`, `OpenRingAI`, `OpenRingUI`), **2 executables** (`OpenRingApp`, `MockRunner` / product `openring-mock`), and **5 test targets** (`OpenRingCoreTests`, `OpenRingStorageTests`, `OpenRingMockTests`, `OpenRingAITests`, `OpenRingUITests`) compile cleanly under Swift 6 (`6.1.2` and `6.4.4`) with **0 errors and 0 warnings**.
-- **113 Swift Testing tests across 9 suites pass, 0 failed** (`OpenRingCoreTests`: 50, `OpenRingMockTests`: 10, `OpenRingStorageTests`: 27, `OpenRingAITests`: 10, `OpenRingUITests`: 16).
+- **125 Swift Testing tests across 9 suites pass, 0 failed** (`OpenRingCoreTests`: 56, `OpenRingMockTests`: 10, `OpenRingStorageTests`: 30, `OpenRingAITests`: 10, `OpenRingUITests`: 19).
 
 - [ ] Pass &nbsp;&nbsp; - [ ] Fail &nbsp;&nbsp; *(Notes: __________________________)*
 
@@ -158,7 +159,7 @@ DYLD_LIBRARY_PATH=.build swift -swift-version 6 -module-cache-path .build/cache 
 - `plutil -lint OpenRing.xcodeproj/project.pbxproj` prints `OpenRing.xcodeproj/project.pbxproj: OK`.
 - `xmllint --noout OpenRing.xcodeproj/xcshareddata/xcschemes/OpenRing.xcscheme` exits `0` with no output.
 - Xcode builds the `OpenRing` iOS app cleanly with **0 errors** and **no missing `.gguf` resource error**.
-- *(If running `Cmd+U`)* All 5 test targets are discovered and pass (**113 tests across 9 suites, 0 failed**: `50/10/27/10/16`).
+- *(If running `Cmd+U`)* All 5 test targets are discovered and pass (**125 tests across 9 suites, 0 failed**: `56/10/30/10/19`).
 
 - [ ] Pass &nbsp;&nbsp; - [ ] Fail &nbsp;&nbsp; *(Notes: __________________________)*
 
@@ -251,7 +252,7 @@ Keep this terminal visible throughout Part 2 to observe live BLE logs.
    Tap **Save Key to BLE Engine & Keychain**.
 5. Dismiss the confirmation alert and verify **Active 16-Byte Secret Key** displays `0102030405060708090a0b0c0d0e0f10`.
 6. Return to **Settings → My Oura Ring**, tap **Scan for Oura Ring**, then tap **Connect** next to **`Oura Ring Gen3 Mock`**.
-7. Once authenticated, tap **Read Battery (0x0C) & Firmware (0x08)**.
+7. Observe **`autoSyncOnConnect`** automatically reading battery (`0x0C`→`0x0D`), firmware (`0x08`→`0x09`), and starting incremental history sync (`0x10`→`0x11`) without tapping any separate Battery/Firmware button.
 
 **Expected Results:**
 - Both invalid inputs are rejected with the alert: `Invalid key: must be exactly 32 hex characters (16 bytes).` and the sheet stays open.
@@ -262,7 +263,7 @@ Keep this terminal visible throughout Part 2 to observe live BLE logs.
   - `Generated 15-byte challenge nonce. Emitting notify challenge (0x2F/0x2C)...`
   - `Handshake SUCCESS! Auth result: 0x00 (authenticated=true)`
   - `TimeSync (0x12) acknowledged: hostUnix=... (...), tz=<N> half-hours (UTC±HH:MM)` matching your iPhone's local timezone offset.
-- After tapping **Read Battery (0x0C) & Firmware (0x08)** (sent 150 ms apart to avoid Nordic GATT write collisions), **Settings** displays:
+- Automatically after authentication (via `autoSyncOnConnect`, spaced `150 ms` apart to avoid Nordic GATT write collisions), **Settings** displays (with no separate Battery/Firmware button):
   - **Ring Battery:** **`87%`** *(from odd response tag `0x0D`)*
   - **Firmware:** **`3.0.1`** *(from `bytes[3..<6]` of 18-byte odd response tag `0x09`)*
 
@@ -274,8 +275,8 @@ Keep this terminal visible throughout Part 2 to observe live BLE logs.
 **Preconditions:** TC-MOCK-02 passed; ring status is `Connected (Authenticated)`.
 
 **Steps:**
-1. In **Settings → My Oura Ring** (or via the 1-tap Sync button on the **Readiness** tab), tap **Sync History (0x10)**.
-2. While syncing, observe the **Sync History (0x10)** button disabled state, trailing spinner, and live progress caption (`Page <N> • <E> events • <K.K> KB left`).
+1. In **Settings → My Oura Ring** (or via the 1-tap Sync pill on the **Readiness** tab), tap **Sync History (0x10)** (which invokes unified `syncDataAndTelemetry()` to refresh battery and history together).
+2. While syncing, observe the **Sync History (0x10)** button disabled state, trailing spinner, and live percentage progress (**`Syncing XX%`** from `bytesLeft`, or **`Syncing...`** before the first `0x11`).
 3. Observe the `MockRunner` terminal output while the 190-event stream drains across 3 pages (`64 + 64 + 62` events with default `maxEventsPerPage = 64`).
 4. Wait 1–2 seconds for the 64-event micro-batched SQLite flush to complete and observe **Last Sync** in **My Oura Ring** and **Local Database (SQLite WAL)** under **Settings → Advanced Options**.
 5. Tap **Sync History (0x10)** a second time to verify incremental cursor resume (requests from `lastSyncedRingTimestamp + 1` → 0 new events, fast completion).
@@ -283,7 +284,7 @@ Keep this terminal visible throughout Part 2 to observe live BLE logs.
 7. Without pulling to refresh, tap through the **Readiness**, **Sleep**, and **Recovery** tabs.
 
 **Expected Results:**
-- While syncing, both **Sync History (0x10)** and **Full Re-Sync from Start (0x10)** are disabled, a trailing spinner appears on **Sync History (0x10)**, and live progress renders (`Page <N> • <E> events • <K.K> KB left`) until clearing on completion.
+- While syncing, both **Sync History (0x10)** and **Full Re-Sync from Start (0x10)** are disabled, a trailing spinner appears on **Sync History (0x10)**, and live percentage progress renders (`Syncing XX%` / `Syncing...`) until clearing on completion.
 - `MockRunner` logs paginated `0x10` requests (`maxEvents=64`) followed by `0x11` summaries with decreasing `bytesLeft` down to `0` (`3` pages for `190` events), with MTU-safe chunk draining and zero stalls.
 - **Settings → My Oura Ring → Last Sync** updates to **`<N> events synced (YYYY-MM-DD)`**, where `YYYY-MM-DD` is **today's local date** (confirm it is **NOT** `1970-01-01` or `1975-06-XX`).
 - **Settings → Advanced Options → Local Database (SQLite WAL)** auto-updates to:
@@ -308,7 +309,7 @@ Keep this terminal visible throughout Part 2 to observe live BLE logs.
 2. Inspect the top BLE status bar, `Evaluation Date:` label, radial **Readiness** gauge, all four metric cards, and the **Autonomic Balance** card.
 
 **Expected Results:**
-- Top status bar shows a green indicator dot, **`Oura Ring Connected`**, battery badge **`87%`**, and a **1-tap Sync** button.
+- Top status bar renders on one crisp row with a green indicator dot, **`Oura Ring Connected`**, dynamic battery badge (`battery.100`/`75`/`50`/`25` + **`87%`**) right next to it, and a trailing **1-tap Sync** pill (`Sync` / `Syncing XX%`).
 - `Evaluation Date: YYYY-MM-DD` matches **today's local date** (with date stepper arrows and `7d`/`14d`/`30d` `TrendChartsView` once $\ge 2$ days exist).
 - Central **Readiness** radial gauge renders a non-zero score (`0–100`) with a tier subtitle (e.g. `Optimal Recovery` / `Good Recovery`).
 - All 4 metric cards show real synced values (no zeroed-out placeholders):
@@ -336,7 +337,7 @@ Keep this terminal visible throughout Part 2 to observe live BLE logs.
 **Expected Results:**
 - **Sleep Score** gauge renders a non-zero score.
 - Stage source indicator beneath the chart displays the green sensor icon and exact text:
-  **`Hardware Hypnogram (Ring Firmware 0x4B/0x4E/0x5A)`** *(must NOT say `Heuristic Sleep Staging (Biometric Fallback)`)*.
+  **`Hardware Hypnogram (Ring Firmware 0x4B/0x4E/0x5A)`** *(must NOT say `Heuristic Sleep Staging (Gen 3 Sensors: 0x5D / 0x6A / 0x72)`)*.
 - Chart plots **84 five-minute epochs** spanning today's **`12:00 AM`–`7:00 AM`** local window across 4 realistic sleep cycles.
 - Drag-scrubbing updates the chart header pill smoothly (replacing `Touch to inspect`) across all 4 stages: **`Awake`**, **`Light Sleep`**, **`Deep Sleep`**, and **`REM Sleep`**, along with each epoch's timestamp.
 - **Stage Breakdown** header shows **`7h 0m`** with exact mock stage durations (zero spurious `.deep` padding):
@@ -411,9 +412,9 @@ Keep this terminal visible throughout Part 2 to observe live BLE logs.
    - Tap through the filter pills: **All**, **BLEEngine**, **SyncCoordinator**, **DatabaseService**, **LLMInferenceService**, **OpenRingApp**.
    - Tap **Copy Logs** (verify label toggles to **Copied**) and tap **Share** to verify the iOS share sheet opens.
 3. Switch the segmented picker at the top to **Raw Event Tag Inspector**.
-4. Inspect **Observed Packet Tags** and **Recent Raw Packets**.
+4. Inspect **Observed Packet Tags** and **Recent Raw Packets**, then test **Copy Report** (toggles to **Copied**) and **Share** (`openring-raw-tags.txt`).
 5. Tap **Done** to dismiss **Local Diagnostics**.
-6. In **Settings → About OpenRing**, verify **App Version (`0.3.0`)**, clickable **Release Tag (`v0.3`)** (linking to GitHub Releases), the `v0.3 → v0.3.1 → v0.4 → v1.0 → v2.0` Roadmap summary, and the offline posture text; in **Settings → Advanced Options → Local Database (SQLite WAL)**, verify **Local Database Engine**, **Raw Packets Stored**, and **Prune Raw Packets (> 30 Days)**.
+6. In **Settings → About OpenRing**, verify **App Version (`0.3.1`)**, clickable **Release Tag (`v0.3.1`)** (linking to GitHub Releases), **Product Roadmap (v1.0 – v3.0)** (`v0.3.1 → v0.4 → v1.0 → v2.0` [Daily Steps] `→ v3.0` [Apple Health]), and the offline posture text; in **Settings → Advanced Options → Local Database (SQLite WAL)**, verify **Local Database Engine**, **Raw Packets Stored**, **Reprocess Stored Raw Packets**, and **Prune Raw Packets (> 30 Days)**.
 7. In **Settings → Advanced Options → Data Export**:
    - Tap **Export Biometric Samples (CSV)**, **Export Temperature Telemetry (CSV)**, **Export Sleep Episodes (JSON)**, and **Export Daily Evaluations (JSON)** → inspect each capped preview sheet and tap **Share / Save** (verifying a real `.csv`/`.json` file is shared via `ShareLink`).
 
@@ -424,13 +425,13 @@ Keep this terminal visible throughout Part 2 to observe live BLE logs.
   - `DatabaseService`: WAL initialization/migrations.
   - `LLMInferenceService`: simulated synthesis start/completion.
   - `OpenRingApp`: launch Keychain load and `OpenRing` initialization.
-- **Raw Event Tag Inspector** displays **`Observed Packet Tags (4)`**, all with green **`Recognized`** badges and counts proportional to sync runs (for 1 sync):
+- **Raw Event Tag Inspector** supports **Copy Report** & **Share** (`openring-raw-tags.txt`) and displays **`Observed Packet Tags (4)`**, all with green **`Recognized`** badges and counts proportional to sync runs (for 1 sync):
   - `0x42` `time_sync` — `1x`
   - `0x46` `temp_event` — `84x`
   - `0x4B` `sleep_phase_info` — `21x`
   - `0x5D` `hrv_event` — `84x`
 - **Recent Raw Packets** lists packet tags, sequence numbers, current dates/times, and hex payloads.
-- **Settings → About OpenRing** displays **App Version (`0.3.0`)**, clickable **Release Tag (`v0.3`)** linking to `https://github.com/AMathur20/OpenRing/releases/tag/v0.3`, and the `Offline-First Architecture` posture; **Settings → Advanced Options → Local Database (SQLite WAL)** displays engine `SQLite 3 (WAL Mode)` alongside live table & raw packet counts.
+- **Settings → About OpenRing** displays **App Version (`0.3.1`)**, clickable **Release Tag (`v0.3.1`)** linking to `https://github.com/AMathur20/OpenRing/releases/tag/v0.3.1`, **Product Roadmap (v1.0 – v3.0)**, and the `Offline-First Architecture` posture; **Settings → Advanced Options → Local Database (SQLite WAL)** displays engine `SQLite 3 (WAL Mode)` alongside live table & raw packet counts, **Reprocess Stored Raw Packets**, and **Prune Raw Packets (> 30 Days)**.
 - **CSV / JSON exports** (Biometrics CSV, Temperature CSV, Sleep Episodes JSON, Daily Evaluations JSON) write real `.csv`/`.json` files to temp storage, display a capped preview sheet, and share the complete file via iOS `ShareLink` (Biometrics CSV starts with `timestamp_ms,heart_rate_bpm,rmssd_ms,motion_intensity,signal_quality` with current `17...` epoch-ms timestamps; Evaluations JSON includes `"evaluationDate"`, `"readinessScore"`, `"sleepScore"`, `"temperatureBaseline"`, and `"aiModelTag" : "simulated-mock-v0.1"`).
 
 - [ ] Pass &nbsp;&nbsp; - [ ] Fail &nbsp;&nbsp; *(Notes: __________________________)*
@@ -450,7 +451,7 @@ Keep this terminal visible throughout Part 2 to observe live BLE logs.
 7. Open **Settings → Advanced Options → View Local Diagnostic Logs & Raw Packets**, filter by **OpenRingApp** and **LLMInferenceService**.
 
 **Expected Results:**
-- After **Disconnect Ring**, Settings **Status** becomes `Disconnected`, **Sync History (0x10)**, **Full Re-Sync from Start (0x10)**, and **Read Battery (0x0C) & Firmware (0x08)** become disabled, **Readiness** banner reads `Ring Disconnected`, returning to foreground does **not** override the manual disconnect, and `MockRunner` logs `Central ... unsubscribed ... Reset authentication state.`
+- After **Disconnect Ring**, Settings **Status** becomes `Disconnected`, **Sync History (0x10)** and **Full Re-Sync from Start (0x10)** become disabled, **Readiness** banner reads `Ring Disconnected`, returning to foreground does **not** override the manual disconnect, and `MockRunner` logs `Central ... unsubscribed ... Reset authentication state.`
 - After force-quit/relaunch (or an idle BLE timeout) without manual disconnect, `BLEEngine.reconnectLastRing()` automatically reconnects to the persisted ring UUID via `retrievePeripherals(withIdentifiers:)` and authenticates to **`Connected (Authenticated)`** without displaying an error banner.
 - Connecting with a mismatched key causes `MockRunner` to log `Handshake FAILED: Nonce mismatch (check active AES-128 key)` and Settings **Status** to display `Error: Authentication failed with code: ...` without crashing or hanging; **Sync History (0x10)** remains disabled.
 - Returning from background logs `ScenePhase changed to inactive (isForeground=false)` / `ScenePhase changed to background (isForeground=false)` and `ScenePhase changed to active (isForeground=true)` under `OpenRingApp` (and foreground state updates under `LLMInferenceService`), confirming the Jetsam foreground gate is wired.
@@ -462,7 +463,7 @@ Keep this terminal visible throughout Part 2 to observe live BLE logs.
 ## 5. Part 3 — Physical Oura Ring Gen 3 Hardware Triage (iPhone)
 
 > [!NOTE]
-> **Goal of Part 3:** Validate what works on real Oura Ring Gen 3 hardware and systematically capture every unknown `.raw` firmware event tag, byte layout, pagination quirk, or timestamp offset to drive **`v0.3.1` Overnight Gen 3 Decoders** and **`v1.0`** reliability work.
+> **Goal of Part 3:** Validate real Oura Ring Gen 3 daytime & overnight decoding (`0x6A`, `0x72`, `0x60`, `0x5D`, `0x75` @ 30s), Gen 3 heuristic 4-stage sleep synthesis, lossless raw-packet reprocessing, `autoSyncOnConnect`, and `%` sync progress, while capturing any newly observed `.raw` firmware tags for future releases and **`v1.0`** reliability work.
 >
 > Stop `MockRunner` on macOS before starting Part 3 so it does not appear alongside your physical ring.
 
@@ -530,11 +531,11 @@ Keep this terminal visible throughout Part 2 to observe live BLE logs.
 **Preconditions:** Physical Oura Ring Gen 3 is `Connected (Authenticated)` (worn 15–30+ minutes for daytime triage, or overnight for sleep verification).
 
 **Steps:**
-1. In **Settings → My Oura Ring**, tap **Read Battery (0x0C) & Firmware (0x08)**.
-2. Verify **Ring Battery** and **Firmware** appear in **Settings** (and battery appears in **Readiness**).
-3. Tap **Sync History (0x10)** (or the 1-tap Sync button on **Readiness**) and observe live progress (`Page <N> • <E> events • <K.K> KB left`) and button disabled state until syncing completes.
+1. Upon connecting from disconnected status, confirm **`autoSyncOnConnect`** automatically populates **Ring Battery** (`0x0D`), **Firmware** (`0x09`), and starts incremental history sync (`0x10`→`0x11`).
+2. Verify **Ring Battery** and **Firmware** appear in **Settings → My Oura Ring** (and the battery badge appears right next to `Oura Ring Connected` in **Readiness**).
+3. Tap **Sync History (0x10)** (or the 1-tap Sync pill on **Readiness**, invoking unified `syncDataAndTelemetry()`) and observe live **`Syncing XX%`** progress and button disabled state until syncing completes.
 4. Tap **Sync History (0x10)** a second time immediately afterward to confirm incremental cursor resume finishes quickly (only new events since `lastSyncedRingTimestamp + 1`).
-5. *(Optional)* Navigate to **Settings → Advanced Options → Sync Maintenance** and tap **Full Re-Sync from Start (0x10)** to verify resetting the cursor to `0` re-drains stored history cleanly (with `v3_storage_hardening` deduplicating raw rows).
+5. *(Optional)* Navigate to **Settings → Advanced Options → Sync Maintenance** and tap **Full Re-Sync from Start (0x10)** to verify resetting the cursor to `0` re-drains stored history cleanly (with `v3_storage_hardening` deduplicating raw rows), or tap **Reprocess Stored Raw Packets** under **Local Database (SQLite WAL)** to verify lossless sleep/evaluation regeneration from `raw_ingestion_log`.
 6. **Idle Disconnect & Foreground Auto-Reconnect:** Background OpenRing long enough for an idle BLE disconnect (or briefly move out of range and return), then bring OpenRing back to the foreground. Confirm no red error banner appears and `BLEEngine.reconnectLastRing()` reconnects automatically.
 7. Open **Settings → Advanced Options → View Local Diagnostic Logs & Raw Packets** (`BLEEngine` and `SyncCoordinator` filters) and inspect:
    - `Battery response (0x0D): <percent>% (charging=0xXX)` and `Firmware response (0x09): ...` (verifying 18-byte `bytes[3..<6]` firmware version alongside API/bootloader/BT versions).
@@ -559,25 +560,27 @@ Keep this terminal visible throughout Part 2 to observe live BLE logs.
 1. Open **Settings → Advanced Options → View Local Diagnostic Logs & Raw Packets**.
 2. Switch the segmented picker to **Raw Event Tag Inspector**.
 3. Scroll through every entry under **Observed Packet Tags** and **Recent Raw Packets**.
-4. Compare all observed tags against the reference table below and record counts + hex previews in the Part 4 Triage Template.
-5. Switch back to **Subsystem Logs**, select **All**, and tap **Share** to save a full local copy of the diagnostic log for **`v0.3.1` / `v1.0`** analysis.
+4. Compare all observed tags against the reference table below and use **Copy Report** or **Share** (`openring-raw-tags.txt`) in the Raw Event Tag Inspector toolbar to capture counts + hex previews in the Part 4 Triage Template.
+5. Switch back to **Subsystem Logs**, select **All**, and tap **Share** to save a full local copy of the diagnostic log for **`v1.0`** analysis.
 
-#### Reference Table: Currently Recognized vs Target `.raw` Tags (`RawTagSummary`)
+#### Reference Table: Currently Recognized vs Labeled `.raw` Tags (`RawTagSummary`, `v0.3.1`)
 
-| Hex Tag | Inspector Name | Current Status | Notes / What to Capture on Gen 3 |
+| Hex Tag | Inspector Name | Current Status | Notes / Observed on Gen 3 (`fw 2.10.4`) |
 | :--- | :--- | :--- | :--- |
 | `0x41` | `ring_start` | **Recognized** | Boot reason & firmware version |
 | `0x42` | `time_sync` | **Recognized** | 8B payload (`ringDeciseconds` + `unixSeconds`) — verify anchor accuracy |
-| `0x46`, `0x69`, `0x75` | `temp_event`, `temp_period`, `sleep_temp` | **Recognized** | Series of `i16` LE centi-°C — verify actual values are realistic (~30–38 °C) |
-| `0x4B`, `0x4E`, `0x5A` | `sleep_phase_info`, `sleep_phase_details`, `sleep_phase_data` | **Recognized** | 2-bit hypnogram stages (4/byte) — confirm which tag(s) Gen 3 emits |
-| `0x5D` | `hrv_event` | **Recognized** | `(avgHR: u8, avgRMSSD: u8)` pairs |
-| `0x80` | `green_ibi_quality` | **Recognized (Ingested)** | Packed daytime optical IBI ms + quality bits — ingested directly into `biometric_samples` (mean HR + outlier-safe adjacent-pair rMSSD) |
-| `0x47`, `0x6B`, `0x72` | `motion_event`, `motion_period`, `sleep_acm_period` | **Recognized (Layout Triage)** | Currently decoded byte-by-byte (`0..255`); capture hex payloads to verify true 3-axis/MAD layout for `v0.3.1` |
-| `0x43`, `0x45`, `0x5B`, `0x61` | `debug_log (raw)`, `debug_state (raw)`, `ble_connection (raw)`, `debug_data (raw)` | **Unrecognized (`.raw`, Labeled)** | Observed on physical Gen 3 (`fw 2.10.4`); archived losslessly in `raw_ingestion_log` (non-biometric firmware/BLE telemetry) |
-| `0x44`, `0x60` | `ibi_event (raw)`, `ibi_and_amplitude (raw)` | **Unrecognized (`.raw`)** | **`v0.3.1` target:** capture payload length & sample hex |
-| `0x6F`, `0x70` | `spo2_event (raw)`, `spo2_event_alt (raw)` | **Unrecognized (`.raw`)** | **`v0.3.1` target:** capture payload length & sample hex |
-| `0x49`, `0x4C`, `0x4F`, `0x58` | `sleep_summary_1..4 (raw)` | **Unrecognized (`.raw`)** | **`v0.3.1` target:** capture bedtime, stage durations & lowest HR bytes |
-| Any other `0xXX` | `unknown_0xXX` | **Unrecognized (`.raw`)** | Record tag, count, and full hex preview for `v0.3.1` |
+| `0x46`, `0x69`, `0x75` | `temp_event`, `temp_period`, `sleep_temp` | **Recognized** | Series of `i16` LE centi-°C (`~30–38 °C`); `0x75` steps every **30s** (7×30s = 3.5 min/packet) |
+| `0x5D` | `hrv_event` | **Recognized** | `(avgHR: u8, avgRMSSD: u8)` 5-min nocturnal pairs (6 pairs = 30 min/packet) |
+| `0x6A` | `sleep_period_info` | **Recognized (`v0.3.1`)** | 10B per 30s nocturnal window: HR/2, trend, mzci, dzci, breath/8, breathVar/8, motionCount, sleepState, cv (`u16 LE`) |
+| `0x72` | `sleep_acm_period` | **Recognized (`v0.3.1`)** | 12B per 30s nocturnal window: `6× u16 LE` MAD/angle stats (`normalizedMotionIntensity = madTmean / 200.0`) |
+| `0x60` | `ibi_and_amplitude` | **Recognized (`v0.3.1`)** | 14B nocturnal PPG beats (6× 10-bit IBIs @ 2 ms ticks + shifted amplitude quality; raw-archived) |
+| `0x4B`, `0x4E`, `0x5A` | `sleep_phase_info`, `sleep_phase_details`, `sleep_phase_data` | **Recognized (Hardware Priority)** | 2-bit hypnogram stages (4/byte); emitted by legacy Gen 2 / `MockRunner` (Gen 3 `fw 2.10.4` stages off-ring via NSSA) |
+| `0x80` | `green_ibi_quality` | **Recognized (Ingested)** | Packed daytime optical IBI ms + quality bits — ingested directly into `biometric_samples` |
+| `0x47`, `0x6B` | `motion_event`, `motion_period` | **Recognized** | Daytime/general accelerometer motion events |
+| `0x4A`, `0x50`, `0x5C`, `0x6C`, `0x6D` | `ppg_amplitude (raw)`, `activity_info (raw)`, `sleep_session_meta (raw)`, `meas_quality (raw)`, `spo2_ibi_and_amplitude (raw)` | **Unrecognized (`.raw`, Labeled)** | Observed overnight on physical Gen 3 (`fw 2.10.4`); archived losslessly (`0x50` MET bins inform `v2.0` Daily Steps) |
+| `0x43`, `0x45`, `0x5B`, `0x61` | `debug_log (raw)`, `debug_state (raw)`, `ble_connection (raw)`, `debug_data (raw)` | **Unrecognized (`.raw`, Labeled)** | Observed on physical Gen 3 (`fw 2.10.4`); archived losslessly (non-biometric firmware/BLE telemetry) |
+| `0x44`, `0x6F`, `0x70`, `0x49`, `0x4C`, `0x4F`, `0x58` | Legacy `ibi_event`, `spo2_event*`, `sleep_summary_1..4` | **Unrecognized (`.raw`)** | Not emitted by Gen 3 `fw 2.10.4`; archived losslessly if present on other firmware |
+| Any other `0xXX` | `unknown_0xXX` | **Unrecognized (`.raw`)** | Export via **Copy Report** / **Share** for future triage |
 
 **Expected Results:**
 - `raw_ingestion_log` losslessly captures 100% of synced packets (both recognized and unrecognized tags).
@@ -596,14 +599,14 @@ Keep this terminal visible throughout Part 2 to observe live BLE logs.
    - Verify `Evaluation Date:` matches today's wake-up date (NOT 1970/1975).
    - Compare **Resting HR**, **HRV (rMSSD)**, **Temperature**, and **Sleep Efficiency** against your expected physiological range (or official Oura app readout).
 3. Open **Sleep** tab:
-   - Check whether the indicator shows **`Hardware Hypnogram (Ring Firmware 0x4B/0x4E/0x5A)`** or fell back to **`Heuristic Sleep Staging (Biometric Fallback)`**.
+   - Check whether the indicator shows **`Hardware Hypnogram (Ring Firmware 0x4B/0x4E/0x5A)`** (Mock/Gen 2) or **`Heuristic Sleep Staging (Gen 3 Sensors: 0x5D / 0x6A / 0x72)`** (expected on physical Gen 3 `fw 2.10.4`).
    - Scrub the start and end of the hypnogram and compare timestamps against your actual bedtime and wake time.
    - Check **Stage Breakdown** total duration and Deep/REM/Light/Awake proportions.
 4. Open **Recovery** tab and tap **Synthesize Morning Recovery** to verify simulated coaching generates cleanly on real ring data.
 
 **Expected Results:**
-- Dates and sleep start/end timestamps align with your actual local bedtime and wake time (no 1970/1975 dates, no timezone shift).
-- Readiness vitals and Sleep stage durations are physiologically plausible; any discrepancy (e.g. missing `0x4B` stages, skewed temperature offset, or timestamp drift) is logged in Part 4 for **`v0.3.1` / `v1.0`**.
+- Dates and sleep start/end timestamps align with your actual local bedtime and wake time (no 1970/1975 dates, no timezone shift), and overnight `0x5D`/`0x75` readings are excluded from **Live Daytime Vitals**.
+- Readiness vitals and Sleep stage durations are physiologically plausible; any discrepancy (e.g. skewed temperature offset or timestamp drift) is logged in Part 4 for **`v1.0`** polish.
 
 - [ ] Pass &nbsp;&nbsp; - [ ] Fail &nbsp;&nbsp; *(Notes: __________________________)*
 
@@ -611,10 +614,10 @@ Keep this terminal visible throughout Part 2 to observe live BLE logs.
 
 ## 6. Part 4 — Hardware & Mock Triage Reporting Template
 
-Copy the template below after completing your test run and fill in observed values, `.raw` firmware tags, and diagnostic log excerpts to feed directly into **`v0.3.1` Overnight Gen 3 Decoders** and **`v1.0`** scoping.
+Copy the template below after completing your test run and fill in observed values, `.raw` firmware tags, and diagnostic log excerpts to feed directly into future firmware & **`v1.0`** scoping.
 
 ```markdown
-# OpenRing v0.3 Validation & Hardware Triage Report
+# OpenRing v0.3.1 Validation & Hardware Triage Report
 
 ## Environment
 - **Date:** YYYY-MM-DD
@@ -629,39 +632,39 @@ Copy the template below after completing your test run and fill in observed valu
 
 | Test ID | Description | Status (Pass / Fail / N/A) | Key Metric / Notes |
 | :--- | :--- | :---: | :--- |
-| TC-AUTO-01 | SwiftPM `swift build` & `swift test` (113 tests / 9 suites: `50/10/27/10/16`, Swift `6.1.2` & `6.4.4`) | | |
+| TC-AUTO-01 | SwiftPM `swift build` & `swift test` (125 tests / 9 suites: `56/10/30/10/19`, Swift `6.1.2` & `6.4.4`) | | |
 | TC-AUTO-02 | Standalone `Tests/TestRunner/main.swift` (58 tests, 30d query < 10 ms) | | |
 | TC-AUTO-03 | `OpenRing.xcodeproj` lint, scheme XML, iOS build w/o `.gguf` | | |
 | TC-MOCK-01 | Bluetooth permission, `MockRunner` discovery, RSSI & 15s timeout | | |
-| TC-MOCK-02 | Hex key validation/import, Auth `0x00`, Clock `0x12`→`0x13`, Battery `0x0D` (`87%`) / FW `0x09` (`3.0.1`) | | |
-| TC-MOCK-03 | Paginated `0x10`→`0x11` sync (190 events / 3 pages @ 64, temp `84`), progress UI, incremental & Full Re-Sync | | |
-| TC-MOCK-04 | Readiness Dashboard non-zero vitals & live BLE banner | | |
+| TC-MOCK-02 | Hex key validation/import, Auth `0x00`, Clock `0x12`→`0x13`, `autoSyncOnConnect` (`0x0D` `87%` / `0x09` `3.0.1`) | | |
+| TC-MOCK-03 | Paginated `0x10`→`0x11` sync (`Syncing XX%`, 190 events / 3 pages @ 64, temp `84`), incremental & Full Re-Sync | | |
+| TC-MOCK-04 | Readiness Dashboard single-row battery/sync bar & non-zero vitals | | |
 | TC-MOCK-05 | Sleep Architecture hardware hypnogram (84 epochs = 7h 0m) & scrubbing | | |
 | TC-MOCK-06 | Recovery Coach simulated AI banner, streaming, persistence & honest labels | | |
 | TC-MOCK-07 | Factory-reset `0x24`→`0x25` provisioning, auto-reauth & Keychain survival | | |
-| TC-MOCK-08 | Diagnostic Logs, Raw Event Tag Inspector (4 tags) & CSV/JSON export | | |
+| TC-MOCK-08 | Diagnostic Logs, Raw Event Tag Inspector Copy/Share `.txt` (4 tags), About (`0.3.1`/`v0.3.1`), CSV/JSON export | | |
 | TC-MOCK-09 | Disconnect, foreground auto-reconnect, wrong-key auth failure & `scenePhase` gate | | |
 | TC-HW-01 | Physical iPhone deploy (no `.gguf`) & physical ring discovery | | |
 | TC-HW-02A | Physical ring pre-paired hex import, auth & Keychain survival | | |
 | TC-HW-02B | Physical ring factory-reset `0x24`→`0x25` provisioning, auto-reauth & Keychain survival | | |
-| TC-HW-03 | Physical ring `0x10`→`0x11` (`64`/page, `bytesLeft`), incremental cursor, auto-reconnect, `0x0D`/`0x09` | | |
-| TC-HW-04 | Physical ring Raw Event Tag Inventory & `.raw` payload capture | | |
-| TC-HW-05 | Physical ring `0x42` timestamp alignment & vitals/hypnogram sanity check | | |
+| TC-HW-03 | Physical ring `autoSyncOnConnect`, `0x10`→`0x11` (`Syncing XX%`), incremental cursor, reprocess, `0x0D`/`0x09` | | |
+| TC-HW-04 | Physical ring Raw Event Tag Inventory & Copy/Share `.txt` capture | | |
+| TC-HW-05 | Physical ring `0x42` timestamp alignment, Gen 3 heuristic hypnogram & vitals sanity check | | |
 
 ## Observed Raw Event Tag Inventory (Physical Ring — `TC-HW-04`)
 
 | Tag (Hex) | Inspector Name | Recognized vs `.raw` | Count | Sample Hex Preview (from Raw Event Tag Inspector) | Notes |
 | :--- | :--- | :---: | :---: | :--- | :--- |
 | `0x42` | `time_sync` | Recognized | | | |
-| `0x46` | `temp_event` | Recognized | | | |
-| `0x4B` | `sleep_phase_info` | Recognized | | | |
+| `0x46` / `0x69` / `0x75` | temp tags (`0x75` @ 30s) | Recognized | | | |
 | `0x5D` | `hrv_event` | Recognized | | | |
+| `0x6A` | `sleep_period_info` | Recognized | | | |
+| `0x72` | `sleep_acm_period` | Recognized | | | |
+| `0x60` | `ibi_and_amplitude` | Recognized | | | |
 | `0x80` | `green_ibi_quality` | Recognized (Ingested) | | | |
-| `0x47` / `0x6B` / `0x72` | motion tags | Recognized (layout check) | | | |
+| `0x47` / `0x6B` | motion tags | Recognized | | | |
+| `0x4A` / `0x50` / `0x5C` / `0x6C` / `0x6D` | Gen 3 auxiliary tags | `.raw` (Labeled) | | | |
 | `0x43` / `0x45` / `0x5B` / `0x61` | Gen 3 debug/BLE tags | `.raw` (Labeled) | | | |
-| `0x44` / `0x60` | IBI tags | `.raw` | | | |
-| `0x6F` / `0x70` | SpO2 tags | `.raw` | | | |
-| `0x49` / `0x4C` / `0x4F` / `0x58` | sleep summary tags | `.raw` | | | |
 | `0x__` | `unknown_0x__` | `.raw` | | | |
 
 ## Diagnostic Log Excerpts (`[BLEEngine]` / `[SyncCoordinator]` / `[DatabaseService]` / `[LLMInferenceService]`)
@@ -669,9 +672,9 @@ Copy the template below after completing your test run and fill in observed valu
 <Paste exported entries from Settings -> View Local Diagnostic Logs & Raw Packets -> Share / Copy Logs>
 ```
 
-## Discrepancies & `v0.3.1` / `v1.0` Action Items
+## Discrepancies & `v1.0` Action Items
 - **BLE / Pagination / MTU Issues:**
 - **Timestamp Anchor / Timezone Drift (`0x42` vs Actual Bedtime/Wake):**
 - **Vitals / Hypnogram Discrepancies (vs Actual / Oura App):**
-- **New Firmware Decoders Needed for `v0.3.1`:**
+- **New Firmware Tags Observed:**
 ```

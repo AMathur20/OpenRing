@@ -41,41 +41,48 @@ public struct MetricDeltaCard: View {
     }
     
     public var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            // Header: Icon + Title
+        VStack(alignment: .leading, spacing: 8) {
+            // Row 1: Icon + Title (single-line, never wraps mid-word)
             HStack(spacing: 6) {
                 Image(systemName: iconName)
                     .font(.subheadline)
                     .foregroundColor(status.color)
-                
+
                 Text(title)
                     .font(.subheadline)
                     .foregroundColor(.secondary)
-                
-                Spacer()
-                
-                // Delta Pill
-                Text(deltaString)
-                    .font(.caption)
-                    .fontWeight(.semibold)
-                    .foregroundColor(status.color)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(status.color.opacity(0.12))
-                    .clipShape(Capsule())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
-            
-            // Value
+
+            // Row 2: Measured Value
             Text(valueString)
                 .font(.system(size: 22, weight: .bold, design: .rounded))
                 .foregroundColor(.primary)
-            
-            // Baseline Reference
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+
+            // Row 3: Status Pill (single-line, zero hyphenation)
+            Text(deltaString)
+                .font(.caption2)
+                .fontWeight(.semibold)
+                .foregroundColor(status.color)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(status.color.opacity(0.12))
+                .clipShape(Capsule())
+
+            // Row 4: Baseline Reference
             Text(baselineString)
                 .font(.caption2)
                 .foregroundColor(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
         }
         .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Theme.secondaryBackground)
         .cornerRadius(14)
         .overlay(

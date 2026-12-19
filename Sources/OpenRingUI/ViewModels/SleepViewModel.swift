@@ -36,6 +36,9 @@ public final class SleepViewModel: ObservableObject {
     @Published public private(set) var hypnogramEpochs: [HypnogramEpoch] = []
     @Published public private(set) var isUsingHardwareStages: Bool = false
     @Published public var selectedEpoch: HypnogramEpoch? = nil
+
+    /// Convenience alias indicating whether the rendered hypnogram came directly from hardware stage packets (`0x4B`/`0x4E`/`0x5A`).
+    public var usedHardwareHypnogram: Bool { isUsingHardwareStages }
     @Published public private(set) var isLoading: Bool = false
     @Published public private(set) var hasSleepSession: Bool = false
     @Published public var lastErrorMessage: String? = nil
@@ -182,15 +185,16 @@ public final class SleepViewModel: ObservableObject {
     }
 
     private func loadHypnogramData(for episode: SleepEpisodeRecord) async {
-        // Prefer persisted hardware sleep stages (0x4B / 0x4E / 0x5A), 5 minutes (300s) per epoch from startTime.
-        if let hardwareStages = episode.sleepStages, !hardwareStages.isEmpty {
+        // Render persisted 5-minute (300s) sleep stages directly when available.
+        // Mark hardware status strictly from sessionId so Gen 3 synthesized heuristic sessions are labeled honestly.
+        if let persistedStages = episode.sleepStages, !persistedStages.isEmpty {
             let startSeconds = Double(episode.startTime) / 1000.0
-            let epochs = hardwareStages.enumerated().map { index, stage in
+            let epochs = persistedStages.enumerated().map { index, stage in
                 let timestamp = Date(timeIntervalSince1970: startSeconds + Double(index) * 300.0)
                 return HypnogramEpoch(timestamp: timestamp, stage: stage)
             }
             self.hypnogramEpochs = epochs
-            self.isUsingHardwareStages = true
+            self.isUsingHardwareStages = !episode.sessionId.hasPrefix("heuristic_sleep_")
             return
         }
 

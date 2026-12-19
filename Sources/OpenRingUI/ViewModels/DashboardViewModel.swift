@@ -253,22 +253,23 @@ public final class DashboardViewModel: ObservableObject {
     public func updateSyncStatus(_ status: HistorySyncStatus) {
         self.isSyncing = status.isSyncing
         if status.isSyncing {
-            var summary = "Page \(status.pagesCompleted) • \(status.eventsReceived) events"
-            if let bytes = status.bytesRemaining {
-                summary += " • \(String(format: "%.1f", Double(bytes) / 1024.0)) KB left"
+            if let pct = status.progressPercent {
+                self.syncProgressText = "Syncing \(pct)%"
+            } else {
+                self.syncProgressText = "Syncing..."
             }
-            self.syncProgressText = summary
         } else {
             self.syncProgressText = nil
         }
     }
 
-    /// Triggers an incremental `0x10` history sync directly from the Readiness tab.
+    /// Triggers an incremental data + battery sync directly from the Readiness tab.
     public func triggerSync() async {
         guard !isSyncing, let engine = bleEngine else { return }
         isSyncing = true
-        await diagnosticLogger.log(.app, level: .info, "User triggered quick 0x10 history sync from Readiness tab")
-        await engine.requestHistorySync()
+        syncProgressText = "Syncing..."
+        await diagnosticLogger.log(.app, level: .info, "User triggered quick data & battery sync from Readiness tab")
+        await engine.syncDataAndTelemetry()
         let currentStatus = await engine.currentSyncStatus()
         updateSyncStatus(currentStatus)
     }

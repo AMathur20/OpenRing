@@ -130,30 +130,19 @@ public struct SettingsView: View {
                     Button {
                         Task { await viewModel.requestHistorySync() }
                     } label: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Label("Sync History (0x10)", systemImage: "arrow.down.circle")
-                                Spacer()
-                                if viewModel.isSyncing {
-                                    ProgressView()
-                                        .scaleEffect(0.75)
-                                }
-                            }
-                            if let progressText = viewModel.syncProgressText {
-                                Text(progressText)
-                                    .font(.caption2)
-                                    .foregroundColor(.secondary)
+                        HStack {
+                            Label(
+                                viewModel.isSyncing ? (viewModel.syncProgressText ?? "Syncing...") : "Sync History (0x10)",
+                                systemImage: "arrow.down.circle"
+                            )
+                            Spacer()
+                            if viewModel.isSyncing {
+                                ProgressView()
+                                    .scaleEffect(0.75)
                             }
                         }
                     }
                     .disabled(!viewModel.isConnected || viewModel.isSyncing)
-
-                    Button {
-                        Task { await viewModel.readBatteryAndFirmware() }
-                    } label: {
-                        Label("Read Battery & Firmware", systemImage: "battery.100.bolt")
-                    }
-                    .disabled(!viewModel.isConnected)
 
                     Button(role: .destructive) {
                         Task { await viewModel.disconnect() }
@@ -276,9 +265,9 @@ public struct SettingsView: View {
                         roadmapView
                     } label: {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Product Roadmap (v1.0 & v2.0)")
+                            Text("Product Roadmap (v1.0 – v3.0)")
                                 .foregroundColor(.primary)
-                            Text("Milestones to v1.0 & future v2.0")
+                            Text("Milestones to v1.0, v2.0 & v3.0")
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                         }
@@ -391,13 +380,14 @@ public struct SettingsView: View {
                 roadmapMilestoneRow(
                     icon: "checkmark.seal.fill",
                     color: Theme.optimal,
-                    title: "v0.3 — Current Release",
+                    title: "v0.3.1 — Current Release",
                     badge: "Shipped",
                     items: [
-                        "CoreBluetooth GATT 98ED + AES-128-ECB PKCS#7 auth + iOS Keychain key persistence, with real Gen 3 odd response tags (0x0D / 0x09 / 0x11 / 0x13 / 0x25), strict FIFO BLE framing & GATT error recovery.",
+                        "Gen 3 overnight binary decoders (0x6A sleep_period_info, 0x72 sleep_acm_period 6× UInt16 LE, 0x60 ibi_and_amplitude), 0x75 30-second temperature spacing fix, heuristic 4-stage Gen 3 sleep synthesis, and lossless stored raw-packet reprocessing.",
+                        "CoreBluetooth GATT 98ED + AES-128-ECB PKCS#7 auth + iOS Keychain key persistence, real Gen 3 odd response tags (0x0D / 0x09 / 0x11 / 0x13 / 0x25), strict FIFO BLE framing & GATT error recovery.",
                         "Native zero-dependency SQLite WAL storage + lossless raw_ingestion_log (with v3 raw dedupe & pruning) and fast 64-event incremental sync with persistent per-page cursor & foreground auto-reconnect.",
                         "Deterministic DSP Sleep & Readiness scoring with 14-day RHR / HRV / Temp EMA baselines, live daytime HR & skin temperature vitals, 7d / 14d / 30d trend charts, floating 5-minute hypnogram bands, and °F / °C toggle.",
-                        "4-tab SwiftUI app (Readiness, Sleep, Recovery, Settings), offline simulated Edge AI prompt & lifecycle framework, DiagnosticLogger + Raw Packet Tag Inspector, decluttered Settings + Advanced Options, 3-step Pairing Onboarding Wizard, file-based CSV/JSON exports, dual Swift 6.1 / 6.4 parity, and CI."
+                        "4-tab SwiftUI app (Readiness, Sleep, Recovery, Settings), offline simulated Edge AI prompt & lifecycle framework, DiagnosticLogger + Copy/Share Raw Packet Tag Inspector, decluttered Settings + Advanced Options, 3-step Pairing Onboarding Wizard, file-based CSV/JSON exports, dual Swift 6.1 / 6.4 parity, and CI."
                     ]
                 )
             } header: {
@@ -406,21 +396,10 @@ public struct SettingsView: View {
 
             Section {
                 roadmapMilestoneRow(
-                    icon: "moon.stars.fill",
-                    color: Theme.deepSleep,
-                    title: "v0.3.1 — Overnight Decoders",
-                    badge: "Next",
-                    items: [
-                        "Physical overnight sleep packet triage on real Gen 3 hardware.",
-                        "Binary decoders for 0x44 / 0x60 (nocturnal IBI), 0x49 / 0x4C / 0x4F / 0x58 (sleep summaries), 0x6F / 0x70 (SpO2), and 0x47 / 0x6B / 0x72 (motion / MAD) + overnight fixture replay tests."
-                    ]
-                )
-
-                roadmapMilestoneRow(
                     icon: "cpu.fill",
                     color: Theme.nominal,
                     title: "v0.4 — On-Device Edge AI (Phase 6B)",
-                    badge: "Planned",
+                    badge: "Next",
                     items: [
                         "Real llama.cpp + Apple Metal GPU inference replacing the simulated mock backend.",
                         "User-triggered, RAM-recommended in-app .gguf download (~2.02 GB Llama-3.2-3B for 8 GB+ iPhones vs ~0.80 GB Llama-3.2-1B for 4–6 GB iPhones, SHA-256 verified, zero biometric egress)."
@@ -449,9 +428,20 @@ public struct SettingsView: View {
                     title: "v2.0 — Future",
                     badge: "v2.0",
                     items: [
+                        "Daily Steps Counter derived from on-ring motion & activity packets.",
                         "Opt-in in-app model updater for similar-size model upgrades.",
                         "Custom .gguf model swapping via the iOS Files app.",
                         "5th Workout Tracking tab, iPad / macOS adaptive layouts, and native Android client."
+                    ]
+                )
+
+                roadmapMilestoneRow(
+                    icon: "heart.text.square.fill",
+                    color: Theme.critical,
+                    title: "v3.0 — Ecosystem Integrations",
+                    badge: "v3.0",
+                    items: [
+                        "Write to Apple Health (HealthKit): opt-in on-device sync of sleep stages, resting heart rate, HRV, skin temperature, and daily steps while preserving zero cloud egress."
                     ]
                 )
             } header: {

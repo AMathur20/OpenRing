@@ -108,15 +108,21 @@ public struct RawTagSummary: Sendable, Identifiable, Equatable {
         case 0x6B: return ("motion_period", true)
         case 0x72: return ("sleep_acm_period", true)
         case 0x5D: return ("hrv_event", true)
+        case 0x60: return ("ibi_and_amplitude", true)
+        case 0x6A: return ("sleep_period_info", true)
         case 0x80: return ("green_ibi_quality", true)
 
         // Known Oura Gen 3 tags currently captured as `.raw` (triage targets for Phase 8)
         case 0x43: return ("debug_log (raw)", false)
         case 0x44: return ("ibi_event (raw)", false)
         case 0x45: return ("debug_state (raw)", false)
+        case 0x4A: return ("ppg_amplitude (raw)", false)
+        case 0x50: return ("activity_info (raw)", false)
         case 0x5B: return ("ble_connection (raw)", false)
-        case 0x60: return ("ibi_and_amplitude (raw)", false)
+        case 0x5C: return ("sleep_session_meta (raw)", false)
         case 0x61: return ("debug_data (raw)", false)
+        case 0x6C: return ("meas_quality (raw)", false)
+        case 0x6D: return ("spo2_ibi_and_amplitude (raw)", false)
         case 0x6F: return ("spo2_event (raw)", false)
         case 0x70: return ("spo2_event_alt (raw)", false)
         case 0x49: return ("sleep_summary_1 (raw)", false)
@@ -314,5 +320,28 @@ public struct DaytimeBiometricsSummary: Sendable, Equatable {
         self.temperatureSampleCount = temperatureSampleCount
         self.latestSampleTimestampMs = latestSampleTimestampMs
         self.samples = samples
+    }
+}
+
+/// Summary returned by `SyncCoordinator.reprocessStoredRawPackets(recomputeEvaluations:)`.
+public struct RawReprocessSummary: Sendable, Equatable {
+    public let rawPacketsScanned: Int
+    public let biometricSamplesUpdated: Int
+    public let temperatureSamplesUpdated: Int
+    public let sleepEpisodesSynthesized: Int
+    public let dailyEvaluationsUpdated: Int
+
+    public init(
+        rawPacketsScanned: Int,
+        biometricSamplesUpdated: Int,
+        temperatureSamplesUpdated: Int,
+        sleepEpisodesSynthesized: Int,
+        dailyEvaluationsUpdated: Int
+    ) {
+        self.rawPacketsScanned = rawPacketsScanned
+        self.biometricSamplesUpdated = biometricSamplesUpdated
+        self.temperatureSamplesUpdated = temperatureSamplesUpdated
+        self.sleepEpisodesSynthesized = sleepEpisodesSynthesized
+        self.dailyEvaluationsUpdated = dailyEvaluationsUpdated
     }
 }

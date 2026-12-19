@@ -65,7 +65,8 @@ struct OpenRingApp: App {
                 authKey: authKey,
                 logger: logger,
                 syncCursorDefaultsKey: "org.openring.ble.lastSyncedRingTimestamp",
-                lastRingUUIDDefaultsKey: "org.openring.ble.lastRingUUID"
+                lastRingUUIDDefaultsKey: "org.openring.ble.lastRingUUID",
+                autoSyncOnConnect: true
             )
 
             // 3. Initialize Daily Evaluation Engine & Sync Coordinator
@@ -95,7 +96,7 @@ struct OpenRingApp: App {
             )
             self.databaseInitError = nil
 
-            logger.logAsync(.app, level: .info, "Initialized OpenRing v0.3 (0.3.0.1) with MockInferenceBackend")
+            logger.logAsync(.app, level: .info, "Initialized OpenRing v0.3.1 (0.3.1) with MockInferenceBackend")
 
             // 5. Connect BLE event stream to SyncCoordinator immediately before BLE events arrive
             Task {
@@ -124,6 +125,12 @@ struct OpenRingApp: App {
                     await subsystem.bleEngine.start()
                     _ = await subsystem.bleEngine.reconnectLastRing()
                     await subsystem.inferenceService.setForeground(scenePhase == .active)
+                }
+                .task {
+                    await runOneTimeRawReprocessIfNeeded(
+                        database: subsystem.database,
+                        syncCoordinator: subsystem.syncCoordinator
+                    )
                 }
                 .onChange(of: scenePhase) { _, newPhase in
                     let isForeground = (newPhase == .active)
@@ -160,6 +167,42 @@ struct OpenRingApp: App {
                     .frame(minWidth: 500, minHeight: 400)
                     #endif
             }
+        }
+    }
+
+    /// Runs a one-time local raw-packet reprocessing pass on upgrade to v0.3.1 when raw Gen 3 packets
+    /// are already stored in SQLite without synthesized sleep episodes yet.
+    private func runOneTimeRawReprocessIfNeeded(
+        database: DatabaseService,
+        syncCoordinator: SyncCoordinator
+    ) async {
+        let defaultsKey = "org.openring.rawReprocessVersion"
+        guard UserDefaults.standard.integer(forKey: defaultsKey) < 1 else { return }
+
+        do {
+            let stats = try await database.fetchDatabaseStats()
+            if stats.rawPacketCount > 0 && stats.sleepCount == 0 {
+                await diagnosticLogger.log(
+                    .app,
+                    level: .info,
+                    "Starting one-time v0.3.1 raw packet reprocess (\(stats.rawPacketCount) raw packets, 0 sleep episodes)"
+                )
+                let summary = try await syncCoordinator.reprocessStoredRawPackets()
+                await diagnosticLogger.log(
+                    .app,
+                    level: .info,
+                    "Completed one-time v0.3.1 raw reprocess: scanned=\(summary.rawPacketsScanned), sleepEpisodes=\(summary.sleepEpisodesSynthesized), dailyEvaluations=\(summary.dailyEvaluationsUpdated)"
+                )
+                UserDefaults.standard.set(1, forKey: defaultsKey)
+            } else if stats.sleepCount > 0 {
+                UserDefaults.standard.set(1, forKey: defaultsKey)
+            }
+        } catch {
+            await diagnosticLogger.log(
+                .app,
+                level: .error,
+                "One-time v0.3.1 raw packet reprocess failed: \(error.localizedDescription)"
+            )
         }
     }
 }

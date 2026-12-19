@@ -119,5 +119,134 @@ struct EventDecoderTests {
         let (_, ibiPayload) = RingEvent.decodeEventBody(tag: 0x80, body: ibiBody)
         #expect(ibiPayload == .interBeatIntervals(ibiMs: [854, 829], quality: [1, 1]))
     }
+
+    @Test("Decode Sleep Period Info (Tag 0x6A) from real Gen 3 fw 2.10.4 captures")
+    func testDecodeSleepPeriodInfo0x6A() {
+        let s1 = Data([0x97, 0x7F, 0x3D, 0x2A, 0x76, 0x21, 0x1B, 0x01, 0x71, 0x3E])
+        let (n1, p1) = RingEvent.decodeEventBody(tag: 0x6A, body: s1)
+        #expect(n1 == "sleep_period_info")
+        #expect(p1 == .sleepPeriodInfo(SleepPeriodInfo(
+            averageHeartRateBpm: 75.5,
+            heartRateTrend: 127,
+            mzci: 61,
+            dzci: 42,
+            breathRatePerMin: 14.75,
+            breathVariability: 4.125,
+            motionCount: 27,
+            sleepState: 1,
+            cv: 0x3E71
+        )))
+
+        let s2 = Data([0x85, 0x08, 0x59, 0x35, 0x75, 0x22, 0x0E, 0x01, 0x03, 0x46])
+        let (_, p2) = RingEvent.decodeEventBody(tag: 0x6A, body: s2)
+        #expect(p2 == .sleepPeriodInfo(SleepPeriodInfo(
+            averageHeartRateBpm: 66.5,
+            heartRateTrend: 8,
+            mzci: 89,
+            dzci: 53,
+            breathRatePerMin: 14.625,
+            breathVariability: 4.25,
+            motionCount: 14,
+            sleepState: 1,
+            cv: 0x4603
+        )))
+
+        // Slice safety test (non-zero startIndex) with sample 3 (heartRateTrend 0xD7 = -41)
+        let prefixed = Data([0xAA, 0xBB, 0x7F, 0xD7, 0x46, 0x21, 0x6A, 0x0F, 0x00, 0x01, 0xC4, 0x4B])
+        let s3Slice = prefixed[2...]
+        #expect(s3Slice.startIndex == 2)
+        let (_, p3) = RingEvent.decodeEventBody(tag: 0x6A, body: s3Slice)
+        #expect(p3 == .sleepPeriodInfo(SleepPeriodInfo(
+            averageHeartRateBpm: 63.5,
+            heartRateTrend: -41,
+            mzci: 70,
+            dzci: 33,
+            breathRatePerMin: 13.25,
+            breathVariability: 1.875,
+            motionCount: 0,
+            sleepState: 1,
+            cv: 0x4BC4
+        )))
+
+        // Short payload falls back to .raw
+        let shortBody = Data([0x97, 0x7F, 0x3D])
+        let (nShort, pShort) = RingEvent.decodeEventBody(tag: 0x6A, body: shortBody)
+        #expect(nShort == "sleep_period_info")
+        #expect(pShort == .raw(bytes: shortBody))
+    }
+
+    @Test("Decode Sleep ACM Period (Tag 0x72) from real Gen 3 fw 2.10.4 captures")
+    func testDecodeSleepAcmPeriod0x72() {
+        let s1 = Data([0xC1, 0x00, 0xE8, 0x01, 0xD8, 0x01, 0x2E, 0x00, 0x5C, 0x00, 0x2B, 0x00])
+        let (n1, p1) = RingEvent.decodeEventBody(tag: 0x72, body: s1)
+        #expect(n1 == "sleep_acm_period")
+        let expected1 = SleepAcmPeriod(
+            madTmean: 193, madMax: 488, madIqr: 472,
+            angleTmean: 46, angleMax: 92, angleIqr: 43
+        )
+        #expect(p1 == .sleepAcmPeriod(expected1))
+        #expect(abs(expected1.normalizedMotionIntensity - 0.965) < 1e-6)
+
+        let s2 = Data([0x07, 0x00, 0x0C, 0x00, 0x06, 0x00, 0x1C, 0x00, 0x20, 0x00, 0x03, 0x00])
+        let (_, p2) = RingEvent.decodeEventBody(tag: 0x72, body: s2)
+        let expected2 = SleepAcmPeriod(
+            madTmean: 7, madMax: 12, madIqr: 6,
+            angleTmean: 28, angleMax: 32, angleIqr: 3
+        )
+        #expect(p2 == .sleepAcmPeriod(expected2))
+        #expect(abs(expected2.normalizedMotionIntensity - 0.035) < 1e-6)
+
+        // Slice safety test with sample 3 (non-zero startIndex)
+        let prefixed = Data([0xFF, 0xEE, 0x04, 0x00, 0x06, 0x00, 0x02, 0x00, 0x1B, 0x00, 0x20, 0x00, 0x03, 0x00])
+        let s3Slice = prefixed[2...]
+        #expect(s3Slice.startIndex == 2)
+        let (_, p3) = RingEvent.decodeEventBody(tag: 0x72, body: s3Slice)
+        let expected3 = SleepAcmPeriod(
+            madTmean: 4, madMax: 6, madIqr: 2,
+            angleTmean: 27, angleMax: 32, angleIqr: 3
+        )
+        #expect(p3 == .sleepAcmPeriod(expected3))
+        #expect(abs(expected3.normalizedMotionIntensity - 0.020) < 1e-6)
+
+        // Short (< 12B) payload falls back cleanly to .motion
+        let shortBody = Data([10, 20, 30])
+        let (nShort, pShort) = RingEvent.decodeEventBody(tag: 0x72, body: shortBody)
+        #expect(nShort == "sleep_acm_period")
+        #expect(pShort == .motion(intensityValues: [10.0, 20.0, 30.0]))
+    }
+
+    @Test("Decode Nocturnal IBI and Amplitude (Tag 0x60) from real Gen 3 fw 2.10.4 captures")
+    func testDecodeIbiAndAmplitude0x60() {
+        let s1 = Data([0x5E, 0x61, 0x67, 0x6C, 0x69, 0x5F, 0xB9, 0xC4, 0xD5, 0xC7, 0xA8, 0xB1, 0x0C, 0x74])
+        let (n1, p1) = RingEvent.decodeEventBody(tag: 0x60, body: s1)
+        #expect(n1 == "ibi_and_amplitude")
+        #expect(p1 == .interBeatIntervals(
+            ibiMs: [752, 782, 824, 864, 846, 762],
+            quality: [3, 3, 3, 3, 3, 3]
+        ))
+
+        let s2 = Data([0x61, 0x61, 0x64, 0x65, 0x63, 0x60, 0xA6, 0xBB, 0xB5, 0x9B, 0x97, 0x7C, 0x12, 0x14])
+        let (_, p2) = RingEvent.decodeEventBody(tag: 0x60, body: s2)
+        #expect(p2 == .interBeatIntervals(
+            ibiMs: [780, 776, 802, 808, 794, 768],
+            quality: [3, 3, 3, 3, 3, 3]
+        ))
+
+        // Slice safety test with sample 3 (non-zero startIndex)
+        let prefixed = Data([0xDE, 0xAD, 0x62, 0x63, 0x64, 0x65, 0x68, 0x65, 0xAE, 0xBB, 0xB8, 0xAC, 0xA6, 0xA6, 0xA3, 0x64])
+        let s3Slice = prefixed[2...]
+        #expect(s3Slice.startIndex == 2)
+        let (_, p3) = RingEvent.decodeEventBody(tag: 0x60, body: s3Slice)
+        #expect(p3 == .interBeatIntervals(
+            ibiMs: [790, 792, 804, 812, 836, 810],
+            quality: [3, 3, 3, 3, 3, 3]
+        ))
+
+        // Short (< 14B) payload falls back to .raw
+        let shortBody = Data([0x5E, 0x61, 0x67])
+        let (nShort, pShort) = RingEvent.decodeEventBody(tag: 0x60, body: shortBody)
+        #expect(nShort == "ibi_and_amplitude")
+        #expect(pShort == .raw(bytes: shortBody))
+    }
 }
 

@@ -123,6 +123,72 @@ public struct RingEvent: Sendable, Equatable {
             let name = (tag == 0x4B ? "sleep_phase_info" : (tag == 0x4E ? "sleep_phase_details" : "sleep_phase_data"))
             return (name, .sleepPhases(stages: stages))
             
+        case 0x60:
+            // Nocturnal IBI and amplitude (14 bytes: 6x IBI high bytes, 6x amplitude bytes, 12-bit IBI LSBs + 4-bit shift)
+            guard body.count >= 14 else {
+                return ("ibi_and_amplitude", .raw(bytes: body))
+            }
+            let b = Array(body)
+            let ampShift = min(Int(b[13] & 0x0F), 12)
+            let extra12 = UInt16(b[12]) | (UInt16(b[13] >> 4) << 8)
+            var ibis: [UInt16] = []
+            var qualities: [UInt8] = []
+            ibis.reserveCapacity(6)
+            qualities.reserveCapacity(6)
+            for i in 0..<6 {
+                let lsb2 = (extra12 >> (2 * i)) & 0x03
+                let ibi = ((UInt16(b[i]) << 2) | lsb2) * 2
+                let amp = UInt32(b[6 + i]) << ampShift
+                let quality: UInt8
+                if amp == 0 {
+                    quality = 0
+                } else if amp < 500 {
+                    quality = 1
+                } else if amp < 1500 {
+                    quality = 2
+                } else {
+                    quality = 3
+                }
+                ibis.append(ibi)
+                qualities.append(quality)
+            }
+            return ("ibi_and_amplitude", .interBeatIntervals(ibiMs: ibis, quality: qualities))
+
+        case 0x6A:
+            // Sleep period info (10 bytes): [hr*2][trend][mzci][dzci][breath*8][breathVar*8][motion][state][cv u16 LE]
+            guard body.count >= 10 else {
+                return ("sleep_period_info", .raw(bytes: body))
+            }
+            let b = Array(body)
+            let info = SleepPeriodInfo(
+                averageHeartRateBpm: Double(b[0]) / 2.0,
+                heartRateTrend: Int8(bitPattern: b[1]),
+                mzci: b[2],
+                dzci: b[3],
+                breathRatePerMin: Double(b[4]) / 8.0,
+                breathVariability: Double(b[5]) / 8.0,
+                motionCount: b[6],
+                sleepState: b[7],
+                cv: UInt16(b[8]) | (UInt16(b[9]) << 8)
+            )
+            return ("sleep_period_info", .sleepPeriodInfo(info))
+
+        case 0x72:
+            // Sleep ACM period (12 bytes): 6x UInt16 LE [madTmean, madMax, madIqr, angleTmean, angleMax, angleIqr]
+            guard body.count >= 12 else {
+                return ("sleep_acm_period", .motion(intensityValues: body.map { Double($0) }))
+            }
+            let b = Array(body)
+            let acm = SleepAcmPeriod(
+                madTmean: UInt16(b[0]) | (UInt16(b[1]) << 8),
+                madMax: UInt16(b[2]) | (UInt16(b[3]) << 8),
+                madIqr: UInt16(b[4]) | (UInt16(b[5]) << 8),
+                angleTmean: UInt16(b[6]) | (UInt16(b[7]) << 8),
+                angleMax: UInt16(b[8]) | (UInt16(b[9]) << 8),
+                angleIqr: UInt16(b[10]) | (UInt16(b[11]) << 8)
+            )
+            return ("sleep_acm_period", .sleepAcmPeriod(acm))
+
         case 0x80:
             // Green IBI + quality: pairs of bytes (ibi_ms = (b1 & 7) | (b0 << 3), q = (b1 >> 3) & 3)
             var ibis: [UInt16] = []
@@ -141,13 +207,13 @@ public struct RingEvent: Sendable, Equatable {
             }
             return ("green_ibi_quality", .interBeatIntervals(ibiMs: ibis, quality: qualities))
             
-        case 0x47, 0x6B, 0x72:
+        case 0x47, 0x6B:
             // Motion events: scaled motion intensity values
             var intensities: [Double] = []
             for byte in body {
                 intensities.append(Double(byte))
             }
-            let name = (tag == 0x47 ? "motion_event" : (tag == 0x6B ? "motion_period" : "sleep_acm_period"))
+            let name = (tag == 0x47 ? "motion_event" : "motion_period")
             return (name, .motion(intensityValues: intensities))
             
         default:

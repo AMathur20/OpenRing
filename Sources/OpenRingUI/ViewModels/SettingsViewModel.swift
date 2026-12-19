@@ -51,6 +51,7 @@ public final class SettingsViewModel: ObservableObject {
     @Published public private(set) var totalSleepEpisodes: Int = 0
     @Published public private(set) var totalDailyEvaluations: Int = 0
     @Published public var totalRawPackets: Int = 0
+    @Published public var isReprocessingRawData: Bool = false
     @Published public private(set) var databaseSizeKB: Int = 0
     @Published public private(set) var lastDatabaseError: String?
     @Published public private(set) var zeroNetworkVerified: Bool = false
@@ -93,6 +94,7 @@ public final class SettingsViewModel: ObservableObject {
     private let database: DatabaseService
     private let bleEngine: BLEEngine?
     private let keyStore: any AuthKeyStoring
+    private let syncCoordinator: SyncCoordinator?
     private let inferenceService: LLMInferenceService?
     private let diagnosticLogger: DiagnosticLogger
     private var bleObservationTasks: [Task<Void, Never>] = []
@@ -110,7 +112,7 @@ public final class SettingsViewModel: ObservableObject {
         self.database = database
         self.bleEngine = bleEngine
         self.keyStore = keyStore
-        _ = syncCoordinator
+        self.syncCoordinator = syncCoordinator
         self.inferenceService = inferenceService
         self.diagnosticLogger = diagnosticLogger
     }
@@ -205,6 +207,40 @@ public final class SettingsViewModel: ObservableObject {
         }
     }
 
+    /// Re-decodes stored packets from `raw_ingestion_log` into biometrics, temperature, sleep episodes,
+    /// and daily evaluations without duplicating raw rows, then refreshes DB stats and diagnostics.
+    @discardableResult
+    public func reprocessStoredRawPackets() async -> RawReprocessSummary? {
+        guard !isReprocessingRawData else { return nil }
+        guard let coordinator = syncCoordinator else {
+            let message = "Cannot reprocess raw packets: sync coordinator is unavailable."
+            await diagnosticLogger.log(.app, level: .warning, message)
+            presentAlert(message)
+            return nil
+        }
+
+        isReprocessingRawData = true
+        defer { isReprocessingRawData = false }
+
+        do {
+            let summary = try await coordinator.reprocessStoredRawPackets()
+            await refreshDatabaseStats()
+            await loadDiagnostics()
+            let episodeWord = summary.sleepEpisodesSynthesized == 1 ? "sleep episode" : "sleep episodes"
+            let evalWord = summary.dailyEvaluationsUpdated == 1 ? "daily evaluation" : "daily evaluations"
+            let message = "Reprocessed \(summary.rawPacketsScanned) raw packets: \(summary.sleepEpisodesSynthesized) \(episodeWord), \(summary.dailyEvaluationsUpdated) \(evalWord) updated."
+            await diagnosticLogger.log(.sync, level: .info, message)
+            presentAlert(message)
+            return summary
+        } catch {
+            let message = "Failed to reprocess raw packets: \(error.localizedDescription)"
+            self.lastDatabaseError = message
+            await diagnosticLogger.log(.sync, level: .error, message)
+            presentAlert(message)
+            return nil
+        }
+    }
+
     // MARK: - BLE Observation
 
     /// Subscribes to `bleEngine.states`, `bleEngine.discoveredRings`, `bleEngine.telemetry`, and `bleEngine.syncStatuses`.
@@ -274,11 +310,11 @@ public final class SettingsViewModel: ObservableObject {
     public func updateSyncStatus(_ status: HistorySyncStatus) {
         self.isSyncing = status.isSyncing
         if status.isSyncing {
-            var summary = "Page \(status.pagesCompleted) • \(status.eventsReceived) events"
-            if let bytes = status.bytesRemaining {
-                summary += " • \(String(format: "%.1f", Double(bytes) / 1024.0)) KB left"
+            if let pct = status.progressPercent {
+                self.syncProgressText = "Syncing \(pct)%"
+            } else {
+                self.syncProgressText = "Syncing..."
             }
-            self.syncProgressText = summary
         } else {
             self.syncProgressText = nil
         }
@@ -350,8 +386,9 @@ public final class SettingsViewModel: ObservableObject {
             return
         }
         isSyncing = true
-        await diagnosticLogger.log(.app, level: .info, "User triggered 0x10 history sync from Settings")
-        await engine.requestHistorySync()
+        syncProgressText = "Syncing..."
+        await diagnosticLogger.log(.app, level: .info, "User triggered unified 0x10 history + telemetry sync from Settings")
+        await engine.syncDataAndTelemetry(includeFirmware: firmwareVersion == nil)
         let currentStatus = await engine.currentSyncStatus()
         updateSyncStatus(currentStatus)
     }

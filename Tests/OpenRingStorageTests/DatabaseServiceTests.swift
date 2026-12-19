@@ -1592,4 +1592,231 @@ struct DatabaseServiceTests {
         #expect(emptySummary.latestTemperatureCelsius == nil)
         #expect(emptySummary.latestSampleTimestampMs == nil)
     }
+
+    // MARK: - v0.3.1: Gen 3 Overnight Heuristic Sleep Synthesis, 0x75 30s Spacing & Raw Reprocessing
+
+    @Test("Gen 3 fw 2.10.4 overnight capture (0x5D/0x6A/0x72/0x75/0x60, zero 0x4B) synthesizes heuristic sleep, fixes 0x75 30s spacing, excludes overnight from daytime vitals, and reprocesses cleanly")
+    func testGen3OvernightHeuristicSleepSynthesisAndReprocess() async throws {
+        let dbService = try DatabaseService(inMemory: true)
+        let coordinator = SyncCoordinator(
+            database: dbService,
+            streamFlushDebounceNanoseconds: 50_000_000,
+            streamBatchSize: 64
+        )
+
+        let utc = TimeZone(secondsFromGMT: 0)!
+        // Anchor a 6-hour overnight sleep window: 2026-12-19 01:00:00 UTC -> 07:00:00 UTC (72 five-minute epochs)
+        let nightStartMs = Self.utcTimestampMs(year: 2026, month: 12, day: 19, hour: 1, minute: 0)
+        let nightStartUnix = UInt32(nightStartMs / 1000)
+        let baseRingDs: UInt32 = 1_000_000
+
+        func makePacket(tag: UInt8, ringDs: UInt32, body: Data) -> RingEvent {
+            var payload = Data(count: 4)
+            payload.withUnsafeMutableBytes { ptr in
+                ptr.storeBytes(of: ringDs.littleEndian, as: UInt32.self)
+            }
+            payload.append(body)
+            return RingEvent.from(packet: Packet(tag: tag, payload: payload))
+        }
+
+        // Real captured Gen 3 fw 2.10.4 hex bodies
+        let acmMovingBody = Data([0xc1, 0x00, 0xe8, 0x01, 0xd8, 0x01, 0x2e, 0x00, 0x5c, 0x00, 0x2b, 0x00]) // madTmean=193 -> 0.965
+        let acmStillBody = Data([0x04, 0x00, 0x06, 0x00, 0x02, 0x00, 0x1b, 0x00, 0x20, 0x00, 0x03, 0x00])  // madTmean=4 -> 0.020
+        let periodMovingBody = Data([0x97, 0x7f, 0x3d, 0x2a, 0x76, 0x21, 0x1b, 0x01, 0x71, 0x3e]) // HR 75.5, motion 27
+        let periodStillBody = Data([0x7f, 0xd7, 0x46, 0x21, 0x6a, 0x0f, 0x00, 0x01, 0xc4, 0x4b])  // HR 63.5, motion 0
+        let ibi60Body = Data([0x5e, 0x61, 0x67, 0x6c, 0x69, 0x5f, 0xb9, 0xc4, 0xd5, 0xc7, 0xa8, 0xb1, 0x0c, 0x74])
+        let daytime80Body = Data([0x6a, 0x0e, 0x67, 0x0d, 0x6c, 0x0f, 0x6d, 0x0f, 0x72, 0x0c, 0x6d, 0x0d, 0x6f, 0x0a])
+
+        var timeSyncBody = Data(count: 4)
+        timeSyncBody.withUnsafeMutableBytes { $0.storeBytes(of: nightStartUnix.littleEndian, as: UInt32.self) }
+
+        var events: [RingEvent] = [
+            makePacket(tag: 0x42, ringDs: baseRingDs, body: timeSyncBody)
+        ]
+
+        // 12x 0x5D hrv_event packets = 72 five-minute epochs (6 hours) with balanced Deep (59-61), Light (65-67), REM (72-75), Awake
+        let epochCycleHR: [UInt8] = [74, 66, 60, 59, 60, 66, 67, 73, 74, 65, 61, 66]
+        let epochCycleRmssd: [UInt8] = [28, 42, 54, 58, 52, 44, 40, 34, 30, 45, 50, 42]
+        for pktIdx in 0..<12 {
+            let pktRingDs = baseRingDs + UInt32(pktIdx * 6 * 300 * 10)
+            var hrvBody = Data(capacity: 12)
+            for sub in 0..<6 {
+                let epIdx = pktIdx * 6 + sub
+                hrvBody.append(epochCycleHR[epIdx % epochCycleHR.count])
+                hrvBody.append(epochCycleRmssd[epIdx % epochCycleRmssd.count])
+            }
+            events.append(makePacket(tag: 0x5D, ringDs: pktRingDs, body: hrvBody))
+        }
+
+        // 72x 0x72 sleep_acm_period + 72x 0x6A sleep_period_info (1 per 5-min bin; first 3 and last 3 bins moving -> Awake, rest still)
+        for epIdx in 0..<72 {
+            let epRingDs = baseRingDs + UInt32(epIdx * 300 * 10)
+            let isMoving = (epIdx < 3 || epIdx >= 69)
+            events.append(makePacket(tag: 0x72, ringDs: epRingDs, body: isMoving ? acmMovingBody : acmStillBody))
+            events.append(makePacket(tag: 0x6A, ringDs: epRingDs, body: isMoving ? periodMovingBody : periodStillBody))
+        }
+
+        // 4x consecutive 0x75 sleep_temp packets (7x Int16 LE centi-C each, 210s = 2100 ds apart -> 28 distinct 30s samples!)
+        for tempPktIdx in 0..<4 {
+            let tempRingDs = baseRingDs + UInt32(tempPktIdx * 210 * 10)
+            var tempBody = Data(capacity: 14)
+            for s in 0..<7 {
+                let centi: Int16 = Int16(3610 + tempPktIdx * 2 + s)
+                var le = centi.littleEndian
+                withUnsafeBytes(of: &le) { tempBody.append(contentsOf: $0) }
+            }
+            events.append(makePacket(tag: 0x75, ringDs: tempRingDs, body: tempBody))
+        }
+
+        // 10x nocturnal 0x60 ibi_and_amplitude packets (must be raw-archived only, NOT written to biometric_samples!)
+        for i in 0..<10 {
+            let ibiRingDs = baseRingDs + UInt32(i * 60 * 10)
+            events.append(makePacket(tag: 0x60, ringDs: ibiRingDs, body: ibi60Body))
+        }
+
+        // 1x daytime 0x80 green_ibi_quality packet at 10:00 UTC (3h after wake) — MUST appear in Live Daytime Vitals!
+        let daytimeRingDs = baseRingDs + UInt32(9 * 3600 * 10) // 01:00 + 9h = 10:00 UTC
+        events.append(makePacket(tag: 0x80, ringDs: daytimeRingDs, body: daytime80Body))
+
+        // Stream all 172 events through micro-batched SyncCoordinator (64 + 64 + 44)
+        let (stream, continuation) = AsyncStream.makeStream(of: RingEvent.self)
+        await coordinator.startSync(from: stream)
+
+        let totalExpected = events.count
+        let doneTask = Task<Int, Never> {
+            var processed = 0
+            for await completion in coordinator.syncCompletions {
+                processed += completion.eventsProcessed
+                if processed >= totalExpected { break }
+            }
+            return processed
+        }
+
+        for event in events {
+            continuation.yield(event)
+        }
+        continuation.finish()
+        let streamedTotal = await doneTask.value
+        #expect(streamedTotal == totalExpected)
+        await coordinator.stopSync()
+
+        // 1. Verify 0x75 30-second spacing: 4x7 = 28 distinct temperature records with 30,000ms steps (zero overwrites!)
+        let temps = try await dbService.fetchAllTemperatureRecords()
+        #expect(temps.count == 28)
+        #expect(temps[1].timestamp - temps[0].timestamp == 30_000)
+        #expect(temps[7].timestamp - temps[6].timestamp == 30_000)
+
+        // 2. Verify 0x60 did NOT bloat biometric_samples (only 72x 0x5D + 1x daytime 0x80 = 73 samples!)
+        let allBiometrics = try await dbService.fetchBiometrics(from: 0, to: Int64.max)
+        #expect(allBiometrics.count == 73)
+
+        // 3. Verify single heuristic_sleep_ episode synthesized with all 4 stages & DailyEvaluationRecord created
+        let episodes = try await dbService.fetchAllSleepEpisodes()
+        #expect(episodes.count == 1)
+        let ep = try #require(episodes.first)
+        #expect(ep.sessionId.hasPrefix("heuristic_sleep_"))
+        #expect(ep.durationSeconds == 72 * 300) // 6 hours
+        #expect(ep.sleepStages?.count == 72)
+        #expect(ep.awakeSeconds > 0)
+        #expect(ep.deepSleepSeconds > 0)
+        #expect(ep.remSleepSeconds > 0)
+        #expect(ep.lightSleepSeconds > 0)
+        #expect(ep.lowestHeartRate == 59)
+
+        let wakeDate = DailyEvaluationEngine.calculateWakeDate(forEndTimeMs: ep.endTime)
+        let evaluation = try #require(try await dbService.fetchDailyEvaluation(for: wakeDate))
+        #expect(evaluation.sleepScore > 0)
+        #expect(evaluation.readinessScore > 0)
+
+        // 4. Verify Live Daytime Vitals excludes all 72 overnight 0x5D samples and keeps ONLY the 10:00 UTC 0x80 sample!
+        let daytime = try await dbService.fetchDaytimeBiometricsSummary(forDate: "2026-12-19", timeZone: utc)
+        #expect(daytime.sampleCount == 1)
+        #expect(daytime.latestHeartRateBpm == 68.7)
+        #expect(daytime.temperatureSampleCount == 0) // all 28x 0x75 temps fell inside the overnight sleep window
+
+        // 5. Attach AI synthesis, run reprocessStoredRawPackets(), verify exact reproduction without duplicating raw rows & preserving AI!
+        let evalWithAI = DailyEvaluationRecord(
+            evaluationDate: evaluation.evaluationDate,
+            readinessScore: evaluation.readinessScore,
+            sleepScore: evaluation.sleepScore,
+            rhrBaseline: evaluation.rhrBaseline,
+            hrvBaseline: evaluation.hrvBaseline,
+            temperatureBaseline: evaluation.temperatureBaseline,
+            aiSynthesisMarkdown: "Preserved overnight Gen 3 recovery insight.",
+            aiModelTag: "simulated-mock-v0.1",
+            generatedAt: evaluation.generatedAt
+        )
+        try await dbService.saveDailyEvaluation(evalWithAI)
+        let rawCountBefore = try await dbService.fetchDatabaseStats().rawPacketCount
+
+        let reprocessSummary = try await coordinator.reprocessStoredRawPackets()
+        #expect(reprocessSummary.rawPacketsScanned == totalExpected)
+        #expect(reprocessSummary.temperatureSamplesUpdated == 28)
+        #expect(reprocessSummary.sleepEpisodesSynthesized == 1)
+        #expect(reprocessSummary.dailyEvaluationsUpdated == 1)
+
+        // Raw packet count must NOT increase on reprocess
+        let rawCountAfter = try await dbService.fetchDatabaseStats().rawPacketCount
+        #expect(rawCountAfter == rawCountBefore)
+
+        // Sleep episode and AI synthesis must remain intact
+        let reprocessedEpisodes = try await dbService.fetchAllSleepEpisodes()
+        #expect(reprocessedEpisodes.count == 1)
+        #expect(reprocessedEpisodes[0].sessionId == ep.sessionId)
+        #expect(reprocessedEpisodes[0].durationSeconds == 72 * 300)
+
+        let reprocessedEval = try #require(try await dbService.fetchDailyEvaluation(for: wakeDate))
+        #expect(reprocessedEval.aiSynthesisMarkdown == "Preserved overnight Gen 3 recovery insight.")
+        #expect(reprocessedEval.aiModelTag == "simulated-mock-v0.1")
+    }
+
+    @Test("Hardware 0x4B sleep phases supersede overlapping heuristic_sleep_ episode")
+    func testHardwareSleepPhasesSupersedeHeuristicEpisode() async throws {
+        let dbService = try DatabaseService(inMemory: true)
+        let coordinator = SyncCoordinator(database: dbService)
+        let generator = MockDataGenerator()
+
+        let anchorUnix = UInt32(Self.utcTimestampMs(year: 2026, month: 12, day: 19, hour: 1) / 1000)
+        let baseRingDs: UInt32 = 500_000
+        let tsEvent = RingEvent.from(packet: generator.generateTimeSyncPacket(timestampDeciseconds: baseRingDs, unixSeconds: anchorUnix))
+
+        // Step 1: Ingest 0x5D HRV only (no 0x4B) -> creates heuristic_sleep_ episode
+        var hrvEvents: [RingEvent] = [tsEvent]
+        for i in 0..<4 {
+            let ds = baseRingDs + UInt32(i * 300 * 10)
+            hrvEvents.append(RingEvent(
+                tag: 0x5D,
+                name: "hrv_event",
+                timestampDeciseconds: ds,
+                rawBody: Data([62, 50]),
+                payload: .hrv(samples: [HRVSample(averageHeartRateBpm: 62, averageRmssdMs: 50)])
+            ))
+        }
+        try await coordinator.processEvents(hrvEvents)
+
+        let episodesBefore = try await dbService.fetchAllSleepEpisodes()
+        #expect(episodesBefore.count == 1)
+        #expect(episodesBefore[0].sessionId.hasPrefix("heuristic_sleep_"))
+
+        // Step 2: Hardware 0x4B packet arrives for the same window -> MUST delete heuristic row and store hardware "sleep_..." row
+        let hwPacket = generator.generateSleepPhasePacket(timestampDeciseconds: baseRingDs, stages: [.awake, .light, .deep, .rem])
+        try await coordinator.processEvents([RingEvent.from(packet: hwPacket)])
+
+        let episodesAfter = try await dbService.fetchAllSleepEpisodes()
+        #expect(episodesAfter.count == 1)
+        #expect(episodesAfter[0].sessionId.hasPrefix("sleep_"))
+        #expect(!episodesAfter[0].sessionId.hasPrefix("heuristic_sleep_"))
+        #expect(episodesAfter[0].sleepStages == [.awake, .light, .deep, .rem])
+    }
+
+    @Test("RawTagSummary.tagMetadata reflects v0.3.1 Gen 3 recognized and raw tags")
+    func testGen3V031TagMetadata() {
+        #expect(RawTagSummary.tagMetadata(for: 0x6A) == ("sleep_period_info", true))
+        #expect(RawTagSummary.tagMetadata(for: 0x60) == ("ibi_and_amplitude", true))
+        #expect(RawTagSummary.tagMetadata(for: 0x4A) == ("ppg_amplitude (raw)", false))
+        #expect(RawTagSummary.tagMetadata(for: 0x50) == ("activity_info (raw)", false))
+        #expect(RawTagSummary.tagMetadata(for: 0x5C) == ("sleep_session_meta (raw)", false))
+        #expect(RawTagSummary.tagMetadata(for: 0x6C) == ("meas_quality (raw)", false))
+        #expect(RawTagSummary.tagMetadata(for: 0x6D) == ("spo2_ibi_and_amplitude (raw)", false))
+    }
 }

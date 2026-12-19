@@ -90,12 +90,12 @@ struct OpenRingUITests {
         #expect(TemperatureUnit.current == .celsius)
     }
 
-    @Test("OpenRingVersion exposes canonical v0.3.0.1 app version, v0.3 release tag, and GitHub release URL")
+    @Test("OpenRingVersion exposes canonical v0.3.1 app version, release tag, and GitHub release URL")
     func testOpenRingVersionMetadata() {
-        #expect(OpenRingVersion.appVersion == "0.3.0.1")
-        #expect(OpenRingVersion.releaseTag == "v0.3")
+        #expect(OpenRingVersion.appVersion == "0.3.1")
+        #expect(OpenRingVersion.releaseTag == "v0.3.1")
         #expect(OpenRingVersion.githubRepoURL.absoluteString == "https://github.com/AMathur20/OpenRing")
-        #expect(OpenRingVersion.githubReleaseURL.absoluteString == "https://github.com/AMathur20/OpenRing/releases/tag/v0.3")
+        #expect(OpenRingVersion.githubReleaseURL.absoluteString == "https://github.com/AMathur20/OpenRing/releases/tag/v0.3.1")
     }
 
     // MARK: - DashboardViewModel Tests
@@ -349,6 +349,62 @@ struct OpenRingUITests {
         #expect(vm.hypnogramEpochs.map(\.stage) == [.awake, .deep, .rem, .light])
     }
 
+    @Test("SleepViewModel marks heuristic_sleep_ episodes as heuristic while rendering stages and sleep_ episodes as hardware")
+    @MainActor
+    func testSleepViewModelHeuristicPrefixVsHardwarePrefix() async throws {
+        let db = try DatabaseService(inMemory: true, logger: DiagnosticLogger(capacity: 50))
+        let vm = SleepViewModel(database: db)
+
+        let stages: [SleepStage] = [.light, .deep, .rem, .light]
+        let day1WakeMs = try wakeTimestampMs(forDate: "2026-06-18", hour: 7, minute: 0)
+        let heuristicEpisode = SleepEpisodeRecord(
+            sessionId: "heuristic_sleep_\(day1WakeMs - 1_200_000)",
+            startTime: day1WakeMs - 1_200_000,
+            endTime: day1WakeMs,
+            durationSeconds: 1_200,
+            efficiencyRatio: 0.90,
+            deepSleepSeconds: 300,
+            remSleepSeconds: 300,
+            lightSleepSeconds: 600,
+            awakeSeconds: 0,
+            lowestHeartRate: 52,
+            averageHeartRate: 56.0,
+            averageRmssd: 60.0,
+            temperatureDeviation: 0.0,
+            sleepStages: stages
+        )
+        try await db.saveSleepEpisode(heuristicEpisode)
+
+        let day2WakeMs = try wakeTimestampMs(forDate: "2026-06-19", hour: 7, minute: 0)
+        let hardwareEpisode = SleepEpisodeRecord(
+            sessionId: "sleep_\(day2WakeMs - 1_200_000)",
+            startTime: day2WakeMs - 1_200_000,
+            endTime: day2WakeMs,
+            durationSeconds: 1_200,
+            efficiencyRatio: 0.92,
+            deepSleepSeconds: 300,
+            remSleepSeconds: 300,
+            lightSleepSeconds: 600,
+            awakeSeconds: 0,
+            lowestHeartRate: 50,
+            averageHeartRate: 54.0,
+            averageRmssd: 64.0,
+            temperatureDeviation: -0.05,
+            sleepStages: stages
+        )
+        try await db.saveSleepEpisode(hardwareEpisode)
+
+        await vm.selectDate("2026-06-18")
+        #expect(vm.hasSleepSession)
+        #expect(vm.isUsingHardwareStages == false)
+        #expect(vm.hypnogramEpochs.map(\.stage) == stages)
+
+        await vm.selectDate("2026-06-19")
+        #expect(vm.hasSleepSession)
+        #expect(vm.isUsingHardwareStages == true)
+        #expect(vm.hypnogramEpochs.map(\.stage) == stages)
+    }
+
     // MARK: - CoachViewModel Tests
 
     @Test("CoachViewModel exposes MockInferenceBackend simulated status and streams/persists synthesis")
@@ -518,7 +574,7 @@ struct OpenRingUITests {
         #expect(vm.discoveredRings[0].rssi == -48)
     }
 
-    @Test("SettingsViewModel.updateSyncStatus toggles isSyncing and formats syncProgressText")
+    @Test("SettingsViewModel.updateSyncStatus toggles isSyncing and formats percentage syncProgressText")
     @MainActor
     func testSettingsSyncStatusUpdates() async throws {
         let db = try DatabaseService(inMemory: true, logger: DiagnosticLogger(capacity: 50))
@@ -533,23 +589,25 @@ struct OpenRingUITests {
                 pagesCompleted: 3,
                 eventsReceived: 48,
                 bytesRemaining: 2_560,
-                lastSyncedRingTimestamp: 120_000
+                lastSyncedRingTimestamp: 120_000,
+                progressFraction: 0.50
             )
         )
         #expect(vm.isSyncing == true)
-        #expect(vm.syncProgressText == "Page 3 • 48 events • 2.5 KB left")
+        #expect(vm.syncProgressText == "Syncing 50%")
 
         vm.updateSyncStatus(
             HistorySyncStatus(
                 isSyncing: true,
-                pagesCompleted: 4,
-                eventsReceived: 64,
+                pagesCompleted: 0,
+                eventsReceived: 0,
                 bytesRemaining: nil,
-                lastSyncedRingTimestamp: 140_000
+                lastSyncedRingTimestamp: 140_000,
+                progressFraction: nil
             )
         )
         #expect(vm.isSyncing == true)
-        #expect(vm.syncProgressText == "Page 4 • 64 events")
+        #expect(vm.syncProgressText == "Syncing...")
 
         vm.updateSyncStatus(
             HistorySyncStatus(
@@ -557,7 +615,8 @@ struct OpenRingUITests {
                 pagesCompleted: 4,
                 eventsReceived: 64,
                 bytesRemaining: 0,
-                lastSyncedRingTimestamp: 140_000
+                lastSyncedRingTimestamp: 140_000,
+                progressFraction: 1.0
             )
         )
         #expect(vm.isSyncing == false)
@@ -729,7 +788,7 @@ struct OpenRingUITests {
 
         let report = vm.formattedRawTagInspectorReport()
         #expect(report.contains("OpenRing Raw Event Tag Inspector Report"))
-        #expect(report.contains("Release Tag: v0.3"))
+        #expect(report.contains("Release Tag: v0.3.1"))
         #expect(report.contains("Ring Firmware: 3.0.1 | Battery: 84%"))
         #expect(report.contains("=== Observed Packet Tags (2) ==="))
         #expect(report.contains("0x80 green_ibi_quality [Recognized] | 2x"))
@@ -745,6 +804,75 @@ struct OpenRingUITests {
         #expect(fileContents.contains("0x80 green_ibi_quality [Recognized] | 2x"))
         #expect(fileContents.contains("de ad be ef"))
         #expect(vm.rawTagReportFileURL == fileURL)
+    }
+
+    @Test("SettingsViewModel.reprocessStoredRawPackets invokes SyncCoordinator and refreshes DB stats")
+    @MainActor
+    func testSettingsReprocessStoredRawPacketsRefreshesStats() async throws {
+        let logger = DiagnosticLogger(capacity: 50)
+        let db = try DatabaseService(inMemory: true, logger: logger)
+        let coordinator = SyncCoordinator(database: db, logger: logger)
+        let vm = SettingsViewModel(
+            database: db,
+            keyStore: InMemoryAuthKeyStore(),
+            syncCoordinator: coordinator,
+            diagnosticLogger: logger
+        )
+
+        // Seed 8 x 0x5D (4 hours of overnight 5-min HR/RMSSD) + 0x72 still motion + 0x75 sleep temp directly into raw_ingestion_log
+        let wakeMs = try wakeTimestampMs(forDate: "2026-06-20", hour: 7, minute: 0)
+        let sleepStartMs = wakeMs - Int64(4 * 3600 * 1000)
+        let baseRingDecisec: Int64 = 100_000
+        var rawPackets: [RawIngestionRecord] = []
+
+        // 0x5D payload: 6 x (avgHR, avgRMSSD) pairs
+        let hrvPayload = Data([0x40, 0x30, 0x3C, 0x38, 0x3A, 0x3C, 0x42, 0x2E, 0x3E, 0x34, 0x3C, 0x36])
+        let stillAcmPayload = Data([0x04, 0x00, 0x06, 0x00, 0x02, 0x00, 0x1B, 0x00, 0x20, 0x00, 0x03, 0x00])
+        let tempPayload = Data([0x22, 0x0E, 0x1D, 0x0E, 0x20, 0x0E, 0x21, 0x0E, 0x1F, 0x0E, 0x1E, 0x0E, 0x22, 0x0E])
+
+        for block in 0..<8 {
+            let blockOffsetMs = Int64(block * 1800 * 1000)
+            let blockRingTs = baseRingDecisec + Int64(block * 18_000)
+            rawPackets.append(RawIngestionRecord(
+                receivedTimestamp: sleepStartMs + blockOffsetMs,
+                packetType: 0x5D,
+                sequenceId: block * 3 + 1,
+                framePayload: hrvPayload,
+                ringTimestampDecisec: blockRingTs
+            ))
+            rawPackets.append(RawIngestionRecord(
+                receivedTimestamp: sleepStartMs + blockOffsetMs,
+                packetType: 0x72,
+                sequenceId: block * 3 + 2,
+                framePayload: stillAcmPayload,
+                ringTimestampDecisec: blockRingTs
+            ))
+            rawPackets.append(RawIngestionRecord(
+                receivedTimestamp: sleepStartMs + blockOffsetMs,
+                packetType: 0x75,
+                sequenceId: block * 3 + 3,
+                framePayload: tempPayload,
+                ringTimestampDecisec: blockRingTs
+            ))
+        }
+        try await db.saveRawPackets(rawPackets)
+
+        await vm.refreshDatabaseStats()
+        #expect(vm.totalRawPackets == rawPackets.count)
+        #expect(vm.totalSleepEpisodes == 0)
+        #expect(vm.totalDailyEvaluations == 0)
+
+        let summary = try #require(await vm.reprocessStoredRawPackets())
+        #expect(vm.isReprocessingRawData == false)
+        #expect(summary.rawPacketsScanned == rawPackets.count)
+        #expect(summary.sleepEpisodesSynthesized >= 1)
+        #expect(summary.dailyEvaluationsUpdated >= 1)
+        #expect(vm.totalSleepEpisodes >= 1)
+        #expect(vm.totalDailyEvaluations >= 1)
+        #expect(vm.totalBiometricSamples >= 48)
+        #expect(vm.totalTemperatureSamples >= 56)
+        #expect(vm.showAlert == true)
+        #expect(vm.alertMessage?.contains("Reprocessed \(rawPackets.count) raw packets") == true)
     }
 
     // MARK: - TypewriterTextCard Markdown Tests

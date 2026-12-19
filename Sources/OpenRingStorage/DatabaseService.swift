@@ -1140,6 +1140,116 @@ public actor DatabaseService {
         return results
     }
 
+    /// Deletes a single sleep episode by `sessionId` (e.g., when hardware `0x4B`/`0x4E`/`0x5A` stages
+    /// supersede an overlapping `"heuristic_sleep_..."` episode).
+    public func deleteSleepEpisode(sessionId: String) throws {
+        guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
+        let sql = "DELETE FROM \(SleepEpisodeRecord.databaseTableName) WHERE sessionId = ?;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "deleteSleepEpisode prepare failed: \(msg)")
+            throw DatabaseError.prepareFailed(msg)
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_text(stmt, 1, (sessionId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "deleteSleepEpisode step failed: \(msg)")
+            throw DatabaseError.stepFailed(msg)
+        }
+    }
+
+    /// Deletes all heuristic-synthesized sleep episodes (`sessionId LIKE 'heuristic_sleep_%'`) prior to raw reprocessing.
+    public func deleteHeuristicSleepEpisodes() throws {
+        try execute(sql: "DELETE FROM \(SleepEpisodeRecord.databaseTableName) WHERE sessionId LIKE 'heuristic_sleep_%';")
+    }
+
+    /// Pages through `raw_ingestion_log` in ascending `id` order for memory-bounded offline reprocessing.
+    /// When `tags` is provided, filters strictly to those `packetType` values.
+    public func fetchRawPacketsForReprocessing(
+        tags: [UInt8]? = nil,
+        afterId: Int64 = 0,
+        limit: Int = 2000
+    ) throws -> [RawIngestionRecord] {
+        guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
+        if let tags = tags, tags.isEmpty { return [] }
+
+        let sql: String
+        if let tags = tags {
+            let placeholders = Array(repeating: "?", count: tags.count).joined(separator: ", ")
+            sql = """
+                SELECT id, receivedTimestamp, packetType, sequenceId, framePayload, ringTimestampDecisec
+                FROM \(RawIngestionRecord.databaseTableName)
+                WHERE id > ? AND packetType IN (\(placeholders))
+                ORDER BY id ASC
+                LIMIT ?;
+            """
+        } else {
+            sql = """
+                SELECT id, receivedTimestamp, packetType, sequenceId, framePayload, ringTimestampDecisec
+                FROM \(RawIngestionRecord.databaseTableName)
+                WHERE id > ?
+                ORDER BY id ASC
+                LIMIT ?;
+            """
+        }
+
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchRawPacketsForReprocessing prepare failed: \(msg)")
+            throw DatabaseError.prepareFailed(msg)
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        var bindIndex: Int32 = 1
+        sqlite3_bind_int64(stmt, bindIndex, afterId)
+        bindIndex += 1
+        if let tags = tags {
+            for tag in tags {
+                sqlite3_bind_int(stmt, bindIndex, Int32(tag))
+                bindIndex += 1
+            }
+        }
+        sqlite3_bind_int(stmt, bindIndex, Int32(limit))
+
+        var results: [RawIngestionRecord] = []
+        var rc = sqlite3_step(stmt)
+        while rc == SQLITE_ROW {
+            let id = sqlite3_column_int64(stmt, 0)
+            let ts = sqlite3_column_int64(stmt, 1)
+            let type = UInt8(clamping: Int(sqlite3_column_int(stmt, 2)))
+            let seq = Int(sqlite3_column_int(stmt, 3))
+
+            var payload = Data()
+            if let blobBytes = sqlite3_column_blob(stmt, 4) {
+                let byteCount = sqlite3_column_bytes(stmt, 4)
+                payload = Data(bytes: blobBytes, count: Int(byteCount))
+            }
+
+            let ringTs: Int64? = (sqlite3_column_type(stmt, 5) == SQLITE_NULL) ? nil : sqlite3_column_int64(stmt, 5)
+
+            results.append(RawIngestionRecord(
+                id: id,
+                receivedTimestampMs: ts,
+                packetType: type,
+                sequenceId: seq,
+                hexPayload: RawIngestionRecord.formatHexPreview(payload, maxBytes: 32),
+                framePayload: payload,
+                ringTimestampDecisec: ringTs
+            ))
+            rc = sqlite3_step(stmt)
+        }
+        guard rc == SQLITE_DONE else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchRawPacketsForReprocessing step failed (rc=\(rc)): \(msg)")
+            throw DatabaseError.queryFailed(msg)
+        }
+        return results
+    }
+
     // MARK: - Database Diagnostics & Sovereignty Statistics
 
     public struct DatabaseStats: Sendable, Equatable {

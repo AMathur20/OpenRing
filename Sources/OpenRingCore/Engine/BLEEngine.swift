@@ -46,19 +46,26 @@ public struct HistorySyncStatus: Sendable, Equatable {
     public let eventsReceived: Int
     public let bytesRemaining: UInt32?
     public let lastSyncedRingTimestamp: UInt32
+    public let progressFraction: Double?
+
+    public var progressPercent: Int? {
+        progressFraction.map { min(100, max(0, Int(($0 * 100.0).rounded()))) }
+    }
 
     public init(
         isSyncing: Bool,
         pagesCompleted: Int,
         eventsReceived: Int,
         bytesRemaining: UInt32?,
-        lastSyncedRingTimestamp: UInt32
+        lastSyncedRingTimestamp: UInt32,
+        progressFraction: Double? = nil
     ) {
         self.isSyncing = isSyncing
         self.pagesCompleted = pagesCompleted
         self.eventsReceived = eventsReceived
         self.bytesRemaining = bytesRemaining
         self.lastSyncedRingTimestamp = lastSyncedRingTimestamp
+        self.progressFraction = progressFraction
     }
 }
 
@@ -93,6 +100,7 @@ public actor BLEEngine {
         var totalEventsReceived: Int = 0
         var lastEventTimestamp: UInt32 = 0
         var lastPageStartTimestamp: UInt32 = 0
+        var initialBytesRemaining: UInt32? = nil
         var lastBytesRemaining: UInt32? = nil
     }
 
@@ -111,6 +119,7 @@ public actor BLEEngine {
     private let logger: DiagnosticLogger
     private let syncCursorDefaultsKey: String?
     private let lastRingUUIDDefaultsKey: String?
+    private let autoSyncOnConnect: Bool
     private var lastSyncedRingTimestamp: UInt32 = 0
     private var lastRingUUID: UUID?
     private var userInitiatedDisconnect: Bool = false
@@ -134,6 +143,8 @@ public actor BLEEngine {
     // Background Tasks, Ordered RX Pump & Pagination
     private var scanTimeoutTask: Task<Void, Never>?
     private var paginationIdleTask: Task<Void, Never>?
+    private var autoSyncTask: Task<Void, Never>?
+    private var isStartingUnifiedSync: Bool = false
     private var paginationState = HistoryPaginationState()
     private let incomingActionContinuation: AsyncStream<IncomingBLEAction>.Continuation
     private var incomingActionPumpTask: Task<Void, Never>?
@@ -172,13 +183,15 @@ public actor BLEEngine {
         authKey: Data = Data(repeating: 0x01, count: 16),
         logger: DiagnosticLogger = .shared,
         syncCursorDefaultsKey: String? = nil,
-        lastRingUUIDDefaultsKey: String? = nil
+        lastRingUUIDDefaultsKey: String? = nil,
+        autoSyncOnConnect: Bool = false
     ) {
         precondition(authKey.count == 16, "Auth key must be exactly 16 bytes")
         self.authKey = authKey
         self.logger = logger
         self.syncCursorDefaultsKey = syncCursorDefaultsKey
         self.lastRingUUIDDefaultsKey = lastRingUUIDDefaultsKey
+        self.autoSyncOnConnect = autoSyncOnConnect
 
         let initialCursor: UInt32
         if let defaultsKey = syncCursorDefaultsKey,
@@ -236,6 +249,7 @@ public actor BLEEngine {
     deinit {
         scanTimeoutTask?.cancel()
         paginationIdleTask?.cancel()
+        autoSyncTask?.cancel()
         incomingActionContinuation.finish()
         incomingActionPumpTask?.cancel()
         stateContinuation?.finish()
@@ -386,12 +400,46 @@ public actor BLEEngine {
         pendingAutoReconnect = false
         scanTimeoutTask?.cancel()
         scanTimeoutTask = nil
+        autoSyncTask?.cancel()
+        autoSyncTask = nil
         cancelPagination(reason: "disconnect")
         bridge?.disconnect()
         clearPeripheralState()
         enqueueReassemblyReset()
         log(.info, "Disconnected from ring")
         updateState(.disconnected)
+    }
+
+    /// Unified sync that reads battery (and optionally firmware) spaced by 150ms before starting paginated history sync (`0x10`).
+    /// Ignores duplicate requests while a sync is already in flight.
+    public func syncDataAndTelemetry(
+        startTimestamp: UInt32? = nil,
+        includeFirmware: Bool = false
+    ) async {
+        guard !paginationState.isActive, !isStartingUnifiedSync else {
+            log(.info, "Ignoring duplicate syncDataAndTelemetry request while sync is already in progress")
+            return
+        }
+        guard canWriteToRing else {
+            log(.warning, "Ignoring syncDataAndTelemetry: ring not connected or write characteristic unavailable")
+            return
+        }
+
+        isStartingUnifiedSync = true
+        defer { isStartingUnifiedSync = false }
+
+        requestBatteryStatus()
+        try? await Task.sleep(for: .milliseconds(150))
+        guard !Task.isCancelled, canWriteToRing else { return }
+
+        if includeFirmware {
+            requestFirmwareVersion()
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled, canWriteToRing else { return }
+        }
+
+        guard !Task.isCancelled, canWriteToRing, !paginationState.isActive else { return }
+        requestHistorySync(startTimestamp: startTimestamp)
     }
 
     /// Triggers a paginated history telemetry flash dump (Command `0x10`).
@@ -430,6 +478,7 @@ public actor BLEEngine {
             totalEventsReceived: 0,
             lastEventTimestamp: resolvedStart,
             lastPageStartTimestamp: resolvedStart,
+            initialBytesRemaining: nil,
             lastBytesRemaining: nil
         )
 
@@ -437,7 +486,8 @@ public actor BLEEngine {
             isSyncing: true,
             pagesCompleted: 0,
             eventsReceived: 0,
-            bytesRemaining: nil
+            bytesRemaining: nil,
+            progressFraction: nil
         )
 
         let request = OuraProtocolRequests.getEvents(
@@ -543,6 +593,8 @@ public actor BLEEngine {
     fileprivate func handleConnected(peripheral: CBPeripheral) {
         scanTimeoutTask?.cancel()
         scanTimeoutTask = nil
+        autoSyncTask?.cancel()
+        autoSyncTask = nil
         resetConnectionHandshakeState()
         latestTelemetry = RingTelemetry()
         self.activePeripheral = peripheral
@@ -558,6 +610,8 @@ public actor BLEEngine {
     internal func handleDidFailToConnect(error: (any Error)?) {
         scanTimeoutTask?.cancel()
         scanTimeoutTask = nil
+        autoSyncTask?.cancel()
+        autoSyncTask = nil
         cancelPagination(reason: "connect_failed")
         clearPeripheralState()
         if let error = error {
@@ -572,6 +626,8 @@ public actor BLEEngine {
     internal func handleDisconnected(error: (any Error)?) {
         scanTimeoutTask?.cancel()
         scanTimeoutTask = nil
+        autoSyncTask?.cancel()
+        autoSyncTask = nil
         cancelPagination(reason: "peripheral_disconnected")
         clearPeripheralState()
         enqueueReassemblyReset()
@@ -757,6 +813,14 @@ public actor BLEEngine {
                 await logger.log(.ble, level: .info, "Authentication succeeded (status=0x00)")
                 updateState(.connected(authenticated: true))
                 synchronizeClock()
+                if autoSyncOnConnect {
+                    autoSyncTask?.cancel()
+                    autoSyncTask = Task { [weak self] in
+                        try? await Task.sleep(for: .milliseconds(250))
+                        guard !Task.isCancelled else { return }
+                        await self?.runAutoSyncAfterConnect()
+                    }
+                }
             } else {
                 await logger.log(.ble, level: .error, "Authentication failed: \(result) (0x\(String(format: "%02X", statusByte)))")
                 updateState(.error("Authentication failed with code: \(result)"))
@@ -954,23 +1018,48 @@ public actor BLEEngine {
                 isSyncing: latestSyncStatus.isSyncing,
                 pagesCompleted: latestSyncStatus.pagesCompleted,
                 eventsReceived: latestSyncStatus.eventsReceived,
-                bytesRemaining: latestSyncStatus.bytesRemaining
+                bytesRemaining: latestSyncStatus.bytesRemaining,
+                progressFraction: latestSyncStatus.progressFraction
             )
         }
+    }
+
+    private func computeProgressFraction(bytesLeft: UInt32?) -> Double? {
+        guard let rem = bytesLeft else { return nil }
+        if rem == 0 {
+            return 1.0
+        }
+        if let initial = paginationState.initialBytesRemaining, initial > 0 {
+            let drained = Double(initial - min(initial, rem))
+            return min(0.99, max(0.0, drained / Double(initial)))
+        }
+        return nil
+    }
+
+    private func runAutoSyncAfterConnect() async {
+        guard !Task.isCancelled,
+              state == .connected(authenticated: true),
+              !paginationState.isActive else {
+            return
+        }
+        log(.info, "Auto-sync on connect: syncing battery, firmware, and incremental history")
+        await syncDataAndTelemetry(includeFirmware: true)
     }
 
     private func emitSyncStatus(
         isSyncing: Bool,
         pagesCompleted: Int,
         eventsReceived: Int,
-        bytesRemaining: UInt32?
+        bytesRemaining: UInt32?,
+        progressFraction: Double? = nil
     ) {
         let updated = HistorySyncStatus(
             isSyncing: isSyncing,
             pagesCompleted: pagesCompleted,
             eventsReceived: eventsReceived,
             bytesRemaining: bytesRemaining,
-            lastSyncedRingTimestamp: lastSyncedRingTimestamp
+            lastSyncedRingTimestamp: lastSyncedRingTimestamp,
+            progressFraction: progressFraction
         )
         latestSyncStatus = updated
         syncStatusContinuation?.yield(updated)
@@ -1042,7 +1131,11 @@ public actor BLEEngine {
         paginationIdleTask = nil
 
         paginationState.pagesCompleted += 1
+        if paginationState.initialBytesRemaining == nil, let remaining = bytesLeft, remaining > 0 {
+            paginationState.initialBytesRemaining = remaining
+        }
         paginationState.lastBytesRemaining = bytesLeft
+        let progress = computeProgressFraction(bytesLeft: bytesLeft)
 
         // Checkpoint & persist incremental cursor after every completed page so mid-sync disconnects resume cleanly
         if paginationState.eventsInCurrentPage > 0 && paginationState.lastEventTimestamp > 0 {
@@ -1082,7 +1175,8 @@ public actor BLEEngine {
                 isSyncing: true,
                 pagesCompleted: paginationState.pagesCompleted,
                 eventsReceived: paginationState.totalEventsReceived,
-                bytesRemaining: bytesLeft
+                bytesRemaining: bytesLeft,
+                progressFraction: progress
             )
 
             let request = OuraProtocolRequests.getEvents(
@@ -1110,7 +1204,8 @@ public actor BLEEngine {
                 isSyncing: false,
                 pagesCompleted: pages,
                 eventsReceived: total,
-                bytesRemaining: bytesLeft
+                bytesRemaining: bytesLeft,
+                progressFraction: progress
             )
             await logger.log(
                 .ble,
@@ -1139,7 +1234,8 @@ public actor BLEEngine {
             isSyncing: false,
             pagesCompleted: pages,
             eventsReceived: total,
-            bytesRemaining: nil
+            bytesRemaining: nil,
+            progressFraction: nil
         )
     }
 
