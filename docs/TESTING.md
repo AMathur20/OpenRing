@@ -1,6 +1,6 @@
 # Testing & Verification Guide
 
-OpenRing ships with **141 Swift Testing tests across 5 SwiftPM test targets (9 suites)** plus a **58-test standalone `TestRunner`** — all hermetic, zero-network, and Keychain-isolated (`InMemoryAuthKeyStore`). Every build and test suite compiles and passes with **0 errors and 0 warnings** on **both** Apple Command Line Tools (`Swift 6.1.2` / Xcode 16) and Xcode 27.3 (`Swift 6.4.4`).
+OpenRing ships with **144 Swift Testing tests across 5 SwiftPM test targets (9 suites)** plus a **58-test standalone `TestRunner`** — all hermetic, zero-network, and Keychain-isolated (`InMemoryAuthKeyStore`). Every build and test suite compiles and passes with **0 errors and 0 warnings** on **both** Apple Command Line Tools (`Swift 6.1.2` / Xcode 16) and Xcode 27.3 (`Swift 6.4.4`).
 
 This guide covers automated tests, virtual BLE mock testing (`MockRunner`), CI verification, and physical iPhone + Oura Ring Gen 3 sideloading & pairing.
 
@@ -14,7 +14,7 @@ This guide covers automated tests, virtual BLE mock testing (`MockRunner`), CI v
 
 ---
 
-## Automated Test Suite Overview (`v0.3.2`)
+## Automated Test Suite Overview (`v0.3.3`)
 
 | Target / Runner | Suites | Tests | Coverage Highlights |
 | :--- | :-: | :-: | :--- |
@@ -22,13 +22,13 @@ This guide covers automated tests, virtual BLE mock testing (`MockRunner`), CI v
 | [`OpenRingMockTests`](../Tests/OpenRingMockTests) | 1 | **10** | MTU-chunked FIFO notifications, odd Gen 3 response opcodes (`0x0D`/`0x09`/`0x11`/`0x13`/`0x25`), today-anchored `0x42` stream, 4-stage packing |
 | [`OpenRingStorageTests`](../Tests/OpenRingStorageTests) | 1 | **36** | SQLite WAL `v1`/`v2`/`v3`/`v4_dec024_scoring_v2` migrations, contributor JSON persistence, Recovery Index hammock vs. downward-slope, 14d vs. 60d EMA cascade, `0x58` metadata, `0x5A`+`0x76` bedtime-anchored hypnograms, `0x80` `|diff| <= 300 ms` filter, lossless reprocess, 30-day query benchmark (`< 1 ms`) |
 | [`OpenRingAITests`](../Tests/OpenRingAITests) | 1 | **11** | Foreground Jetsam gate, `isBusy` throw/cancel recovery, `DEC-024` prompt enrichment & `v4` column preservation on AI commit |
-| [`OpenRingUITests`](../Tests/OpenRingUITests) | 1 | **20** | `OpenRingVersion` (`0.3.2` / `v0.3.2`), `ScoreTier` & `SleepContributors`/`ReadinessContributors` ViewModel hydration, unified sync+battery, `%` progress, `.txt` Raw Inspector export, `°F`/`°C` preference |
-| **SwiftPM Total (`swift test`)** | **9** | **141** | **0 errors, 0 warnings** on Swift `6.1.2` & Swift `6.4.4` |
+| [`OpenRingUITests`](../Tests/OpenRingUITests) | 1 | **23** | `OpenRingVersion` (`0.3.3` / `v0.3.3`), `TrendRange` date domains (`7d`/`14d`/`30d`), all-4-stage sleep percentages, `OvernightDataSource` (`Raw Sensors` vs. `Ring Burst`), `ScoreTier` & contributor ViewModel hydration, unified sync+battery, `.txt` Raw Inspector export, `°F`/`°C` |
+| **SwiftPM Total (`swift test`)** | **9** | **144** | **0 errors, 0 warnings** on Swift `6.1.2` & Swift `6.4.4` |
 | [`TestRunner`](../Tests/TestRunner/main.swift) | 11 sections | **58** | Consolidated end-to-end Swift 6 runner (`expect()`/`fail()`, `DEC-024` contributors & `ScoreTier`, `InMemoryAuthKeyStore`) |
 
 ---
 
-## 1. Run SwiftPM Tests (`swift test` — 141 Tests)
+## 1. Run SwiftPM Tests (`swift test` — 144 Tests)
 
 Run the full Swift Testing suite from the repository root:
 
@@ -126,7 +126,7 @@ DYLD_LIBRARY_PATH=.build .build/openring-mock
 GitHub Actions CI ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) runs on `macos-15` for every push and PR:
 1. **Repo Hygiene Guards:** Rejects committed personal `DEVELOPMENT_TEAM` values, `*.gguf` model weights, and `*.pkg` installers.
 2. **Manifest & Project Lint:** Validates [`Package.swift`](../Package.swift), [`Sources/OpenRingApp/Info.plist`](../Sources/OpenRingApp/Info.plist), `OpenRing.xcodeproj/project.pbxproj` (`plutil -lint`), and `OpenRing.xcscheme` (`xmllint --noout`).
-3. **Full Swift Testing Suite:** Executes `swift test` (**141/141**).
+3. **Full Swift Testing Suite:** Executes `swift test` (**144/144**).
 4. **iOS Simulator Build:** Runs `xcodebuild` (`CODE_SIGNING_ALLOWED=NO`) to verify clean iOS app compilation.
 
 ---
@@ -136,7 +136,7 @@ GitHub Actions CI ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) ru
 ### 5.1 Build & Deploy to iPhone (Xcode Sideload)
 1. **Enable iOS Developer Mode:** On your iPhone, go to **Settings → Privacy & Security → Developer Mode**, toggle it ON, and restart if prompted.
 2. **Sign & Run in Xcode:** Open [`OpenRing.xcodeproj`](../OpenRing.xcodeproj), select the **`OpenRing`** target → **Signing & Capabilities**, check **Automatically manage signing**, and select your Apple ID / Personal Team *(keep personal `DEVELOPMENT_TEAM` changes uncommitted; CI rejects committed team IDs)*.
-3. Connect your iPhone via USB, select it as the run destination, and press **`Cmd+R`**. **No `.gguf` download is required** to build or launch `v0.3.2`. *(If prompted on first launch, trust your developer certificate under iPhone **Settings → General → VPN & Device Management**.)*
+3. Connect your iPhone via USB, select it as the run destination, and press **`Cmd+R`**. **No `.gguf` download is required** to build or launch `v0.3.3`. *(If prompted on first launch, trust your developer certificate under iPhone **Settings → General → VPN & Device Management**.)*
 
 ### 5.2 Re-Pairing a Ring Previously Used with the Official Oura App
 If your Gen 3 ring is still bonded to the official Oura app, iOS CoreBluetooth can reject reads/writes with **`CBError 14` (`peerRemovedPairingInformation`)** or auth failures (`inFactoryReset`):

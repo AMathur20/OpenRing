@@ -35,7 +35,7 @@ public struct ScoreGaugeView: View {
     }
     
     public var body: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 14) {
             ZStack {
                 // Background Track
                 Circle()
@@ -60,7 +60,7 @@ public struct ScoreGaugeView: View {
                     .animation(.easeOut(duration: 0.8), value: targetProgress)
                 
                 // Central Score Typography
-                VStack(spacing: 2) {
+                VStack(spacing: 4) {
                     Text("\(clampedScore)")
                         .font(.system(size: size * 0.28, weight: .bold, design: .rounded))
                         .foregroundColor(.primary)
@@ -72,6 +72,7 @@ public struct ScoreGaugeView: View {
                 }
             }
             .frame(width: size, height: size)
+            .padding(lineWidth / 2)
             
             // Subtitle / Status Tier Pill
             if let subtitle = subtitle {
@@ -79,12 +80,14 @@ public struct ScoreGaugeView: View {
                     .font(.footnote)
                     .fontWeight(.semibold)
                     .foregroundColor(scoreColor)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 4)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 5)
                     .background(scoreColor.opacity(0.12))
                     .clipShape(Capsule())
+                    .padding(.top, 2)
             }
         }
+        .padding(.bottom, 6)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(title) score")
         .accessibilityValue("\(clampedScore) out of 100\(subtitle.map { ", \($0)" } ?? "")")

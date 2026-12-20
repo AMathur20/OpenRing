@@ -273,9 +273,10 @@ public struct SettingsView: View {
                 roadmapMilestoneRow(
                     icon: "checkmark.seal.fill",
                     color: Theme.optimal,
-                    title: "v0.3.2 — Current Release",
+                    title: "v0.3.3 — Current Release",
                     badge: "Shipped",
                     items: [
+                        "UI polish pass: generous gauge & tier badge spacing on Readiness & Sleep, interactive 7d / 14d / 30d trend chart window scaling, explicit sleep stage percentages across all 4 stages (Deep, REM, Light, Awake), and Raw Sensors vs. Ring Burst overnight data-source pill.",
                         "DEC-024 scoring calibration: 7-contributor Sleep Score (Total, Efficiency, Deep, REM, Latency U-curve, Timing, Restfulness), Recovery Index 6-hour rule, ±2.5 bpm RHR deadband, two-sided ±0.5 °C temperature deviation, 14d/60d dual-window HRV & Sleep Balance, 85/70/60 qualitative tiers, 0x58 contributor decoder, and v3 launch auto-recompute.",
                         "Gen 3 0x5A MSB-first 30-second hardware hypnogram chunk decoder + 0x76 bedtime-period anchoring, 0x80 adjacent-beat HRV artifact filter, v2 auto-heal raw packet reprocessing, and dedicated Ring Connection sub-page in Settings.",
                         "Gen 3 overnight binary decoders (0x6A sleep_period_info, 0x72 sleep_acm_period 6× UInt16 LE, 0x60 ibi_and_amplitude), 0x75 30-second temperature spacing fix, heuristic 4-stage Gen 3 sleep synthesis, and lossless stored raw-packet reprocessing.",

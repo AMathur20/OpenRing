@@ -46,6 +46,29 @@ public final class SleepViewModel: ObservableObject {
 
     /// Convenience alias indicating whether the rendered hypnogram came directly from hardware stage packets (`0x4B`/`0x4E`/`0x5A`).
     public var usedHardwareHypnogram: Bool { isUsingHardwareStages }
+
+    /// Overnight data source pill state aligned with `usedHardwareHypnogram`.
+    public var overnightDataSource: OvernightDataSource? {
+        hasSleepSession ? OvernightDataSource(isHardwareBurst: usedHardwareHypnogram) : nil
+    }
+
+    /// Total time in bed (sum of all 4 sleep stages, falling back to `durationSeconds`).
+    public var totalTimeInBedSeconds: Int {
+        let stageSum = deepSleepSeconds + remSleepSeconds + lightSleepSeconds + awakeSeconds
+        return stageSum > 0 ? stageSum : durationSeconds
+    }
+
+    /// Percentage (`0...100`) of total time in bed spent in a given stage duration.
+    public func stagePercentage(for stageSeconds: Int) -> Int {
+        let total = totalTimeInBedSeconds
+        guard total > 0, stageSeconds > 0 else { return 0 }
+        return Int(round((Double(stageSeconds) / Double(total)) * 100.0))
+    }
+
+    public var deepSleepPercent: Int { stagePercentage(for: deepSleepSeconds) }
+    public var remSleepPercent: Int { stagePercentage(for: remSleepSeconds) }
+    public var lightSleepPercent: Int { stagePercentage(for: lightSleepSeconds) }
+    public var awakePercent: Int { stagePercentage(for: awakeSeconds) }
     @Published public private(set) var isLoading: Bool = false
     @Published public private(set) var hasSleepSession: Bool = false
     @Published public var lastErrorMessage: String? = nil

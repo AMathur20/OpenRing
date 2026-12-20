@@ -1,10 +1,10 @@
-# OpenRing Roadmap: `v0.3.2` → `v1.0` (and `v2.0` / `v3.0`)
+# OpenRing Roadmap: `v0.3.3` → `v1.0` (and `v2.0` / `v3.0`)
 
-This roadmap synthesizes every requirement, bug, architectural gap, and release gate across `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`/`OpenRingApp`, `OpenRing.xcodeproj`, and the project docs ([`Implementation Plan.md`](Implementation%20Plan.md), [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md), [`Decisions Log.md`](Decisions%20Log.md), [`RELEASE_v0.3.2.md`](releases/RELEASE_v0.3.2.md), [`RELEASE_v0.3.1.1.md`](releases/RELEASE_v0.3.1.1.md)).
+This roadmap synthesizes every requirement, bug, architectural gap, and release gate across `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`/`OpenRingApp`, `OpenRing.xcodeproj`, and the project docs ([`Implementation Plan.md`](Implementation%20Plan.md), [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md), [`Decisions Log.md`](Decisions%20Log.md), [`RELEASE_v0.3.3.md`](releases/RELEASE_v0.3.3.md), [`RELEASE_v0.3.2.md`](releases/RELEASE_v0.3.2.md)).
 
 > [!TIP]
-> **Current Release (`v0.3.2` / `0.3.2`, build `7`, `DEC-024`) & Next Up (`v0.4` Phase 6B On-Device Edge AI):**
-> **[`v0.3.2`](https://github.com/AMathur20/OpenRing/releases/tag/v0.3.2)** ships the full **`DEC-024`** scoring calibration after Night 2 physical Gen 3 (`fw 2.10.4`) validation (`2026-12-20`: 181-page incremental sync, `51,199` raw packets, zero BLE errors) — delivering a **7-contributor Sleep Score**, **3-pillar multi-window Readiness Score** (6-Hour Recovery Index, `±2.5 bpm` RHR deadband, two-sided `±0.50 °C` temperature symmetry, 14d vs. 60d slow EMA baselines), `85/70/60` qualitative `ScoreTier` labels, Gen 3 **`0x58`** contributor decoding, idempotent **`v4_dec024_scoring_v2`** SQLite migration, Readiness/Sleep contributor breakdown cards, and lossless `v3` launch auto-recompute — verified with **141/141 Swift Testing tests across 9 suites (`64/10/36/11/20`)** + **58/58 `TestRunner` tests** (0 errors, 0 warnings on **both** Apple CLT Swift `6.1.2` / Xcode 16 and Xcode 27.3 / Swift `6.4.4`). **Next up is `v0.4` (Phase 6B): real `llama.cpp` + Apple Metal GPU inference** with the opt-in, RAM-recommended in-app `.gguf` downloader.
+> **Current Release (`v0.3.3` / `0.3.3`, build `8`) & Next Up (`v0.4` Phase 6B On-Device Edge AI):**
+> **[`v0.3.3`](https://github.com/AMathur20/OpenRing/releases/tag/v0.3.3)** polishes the Readiness and Sleep tabs on top of `v0.3.2`'s `DEC-024` scoring calibration — improving circular score gauge & tier spacing, fixing 7d / 14d / 30d trend chart window scaling (`TrendRange.dateDomain(endingAt:)`), displaying explicit percentages for all 4 sleep stages (`Deep`, `REM`, `Light`, `Awake`), and adding the shared **`OvernightSourceBadge`** pill distinguishing **`Raw Sensors`** from **`Ring Burst`** — verified with **144/144 Swift Testing tests across 9 suites (`64/10/36/11/23`)** + **58/58 `TestRunner` tests** (0 errors, 0 warnings on **both** Apple CLT Swift `6.1.2` / Xcode 16 and Xcode 27.3 / Swift `6.4.4`). **Next up is `v0.4` (Phase 6B): real `llama.cpp` + Apple Metal GPU inference** with the opt-in, RAM-recommended in-app `.gguf` downloader.
 
 ---
 
@@ -12,9 +12,9 @@ This roadmap synthesizes every requirement, bug, architectural gap, and release 
 
 ```mermaid
 flowchart LR
-    V031["v0.3.1 (36ab9d4)"] --> V0311["v0.3.1.1 (88c3a95)"]
-    V0311 --> V032["v0.3.2 Current Release (DEC-024)"]
-    V032 --> V04["v0.4 Phase 6B On-Device Edge AI (Next)"]
+    V0311["v0.3.1.1 (88c3a95)"] --> V032["v0.3.2 (8e1ca28)"]
+    V032 --> V033["v0.3.3 Current Release (UI Polish)"]
+    V033 --> V04["v0.4 Phase 6B On-Device Edge AI (Next)"]
     V04 --> V10["v1.0 Production Sideload Release"]
     V10 --> V20["v2.0 Model Updater, Steps & Workouts"]
     V20 --> V30["v3.0 Write to Apple Health (HealthKit)"]
@@ -82,7 +82,7 @@ flowchart LR
 
 ---
 
-## Phase B.3 — `v0.3.2`: `DEC-016` v2 Scoring Calibration (SHIPPED — Current Release `0.3.2`, build `7`, `DEC-024`)
+## Phase B.3 — `v0.3.2`: `DEC-016` v2 Scoring Calibration (COMPLETED — `8e1ca28`, `DEC-024`)
 *Upgrades OpenRing's transparent Sleep Score and Readiness Score models to align with Oura's published methodology ([`Math_Logic.md`](Math_Logic.md), [`Decisions Log.md`](Decisions%20Log.md) `DEC-024`) following Night 2 physical Gen 3 `fw 2.10.4` validation.*
 
 - [x] **Night 2 Physical Hardware Capture & `0x58` Decoder (`P0`, [`EventPayloads.swift`](../Sources/OpenRingCore/Decoders/EventPayloads.swift), [`RingEvent.swift`](../Sources/OpenRingCore/Decoders/RingEvent.swift)):**
@@ -99,6 +99,15 @@ flowchart LR
 - [x] **Readiness & Sleep Contributor UI & Expanded Verification Gate ([`ReadinessDashboardView.swift`](../Sources/OpenRingUI/Views/ReadinessDashboardView.swift), [`SleepArchitectureView.swift`](../Sources/OpenRingUI/Views/SleepArchitectureView.swift)):**
   - Surfaced `ScoreTier` labels and single-line **`Readiness Contributors`** & **`Sleep Contributors`** cards on Readiness & Sleep tabs (preserving the top 2×2 Readiness grid).
   - Verified **141 Swift Testing tests across 9 suites (`64/10/36/11/20`)** + **58 standalone `TestRunner` tests** (0 errors/0 warnings on both Swift `6.1.2` and Swift `6.4.4`).
+
+---
+
+## Phase B.4 — `v0.3.3`: Readiness & Sleep UI Polish, Trend Window Scaling & Overnight Source Pill (SHIPPED — Current Release `0.3.3`, build `8`)
+- [x] **Gauge & Tier Breathing Room ([`ScoreGaugeView.swift`](../Sources/OpenRingUI/Components/ScoreGaugeView.swift), [`ReadinessDashboardView.swift`](../Sources/OpenRingUI/Views/ReadinessDashboardView.swift), [`SleepArchitectureView.swift`](../Sources/OpenRingUI/Views/SleepArchitectureView.swift)):** Contained circular stroke overhang (`lineWidth / 2`) and added vertical padding beneath score circles and tier pills on both Readiness and Sleep tabs.
+- [x] **Interactive 7d / 14d / 30d Trend Window Scaling ([`TrendChartsView.swift`](../Sources/OpenRingUI/Components/TrendChartsView.swift), [`DashboardViewModel.swift`](../Sources/OpenRingUI/ViewModels/DashboardViewModel.swift)):** Added `TrendRange.dateDomain(endingAt:)` + `.chartXScale(domain:)` with per-range X-axis strides (`2` / `3` / `7` days), active-window filtering, dynamic `"Last X days · N recorded"` subtitles, and smooth range animations (visibly rescales even with 1–2 nights recorded).
+- [x] **All-4-Stage Sleep Percentages ([`SleepArchitectureView.swift`](../Sources/OpenRingUI/Views/SleepArchitectureView.swift), [`SleepViewModel.swift`](../Sources/OpenRingUI/ViewModels/SleepViewModel.swift)):** Added a 4-chip percentage summary strip (`Deep`, `REM`, `Light`, `Awake`) below the hypnogram plus tinted `%` capsule pills on all 4 Stage Breakdown rows (`stagePercentage(for:)` against `totalTimeInBedSeconds`).
+- [x] **Overnight Data-Source Pill ([`OvernightSourceBadge.swift`](../Sources/OpenRingUI/Views/OvernightSourceBadge.swift)):** Added shared capsule pill with SF Symbols on both Readiness and Sleep distinguishing **`Raw Sensors`** (`waveform.path.ecg`) vs. **`Ring Burst`** (`checkmark.seal.fill`).
+- [x] **Expanded Verification Gate:** **144 Swift Testing tests across 9 suites (`64/10/36/11/23`)** + **58 standalone `TestRunner` tests**, 0 errors/0 warnings on both Swift `6.1.2` and Swift `6.4.4`.
 - [ ] **Optional Remaining Firmware Tags (Deferred to `v1.0` / as observed):** Structural decoding of `0x49`/`0x4C`/`0x4F` sleep summaries (layouts documented in [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md)), `0x44` IBI, and `0x6F`/`0x70` SpO2 if needed.
 
 ---

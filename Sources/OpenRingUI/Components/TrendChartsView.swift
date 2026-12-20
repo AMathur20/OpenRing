@@ -32,7 +32,7 @@ public struct TrendChartsView: View {
         let temperatureBaseline: Double?
     }
 
-    private var points: [TrendPoint] {
+    private var allPoints: [TrendPoint] {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd"
         formatter.timeZone = .current
@@ -52,23 +52,48 @@ public struct TrendChartsView: View {
         .sorted { $0.date < $1.date }
     }
 
+    private var windowEndDate: Date {
+        allPoints.last?.date ?? Date()
+    }
+
+    private var windowDomain: ClosedRange<Date> {
+        selectedRange.dateDomain(endingAt: windowEndDate)
+    }
+
+    private var visiblePoints: [TrendPoint] {
+        let domain = windowDomain
+        return allPoints.filter { $0.date >= domain.lowerBound && $0.date <= domain.upperBound }
+    }
+
     private var temperaturePoints: [(date: Date, deltaDisplay: Double)] {
-        let validTemps = points.compactMap(\.temperatureBaseline)
+        let validTemps = visiblePoints.compactMap(\.temperatureBaseline)
         guard let anchor = validTemps.first else { return [] }
-        return points.compactMap { point in
+        return visiblePoints.compactMap { point in
             guard let temp = point.temperatureBaseline else { return nil }
             return (date: point.date, deltaDisplay: temperatureUnit.convertDelta(temp - anchor))
         }
     }
 
+    private var rangeSubtitle: String {
+        let count = visiblePoints.count
+        return "\(selectedRange.windowTitle) · \(count) recorded"
+    }
+
     public var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Label("Multi-Day Trends", systemImage: "chart.xyaxis.line")
-                    .font(.headline)
-                    .foregroundColor(.primary)
+            HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Label("Multi-Day Trends", systemImage: "chart.xyaxis.line")
+                        .font(.headline)
+                        .foregroundColor(.primary)
 
-                Spacer()
+                    Text(rangeSubtitle)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
 
                 Picker("Trend Window", selection: $selectedRange) {
                     ForEach(TrendRange.allCases) { range in
@@ -76,14 +101,14 @@ public struct TrendChartsView: View {
                     }
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 150)
+                .frame(width: 148)
                 .onChange(of: selectedRange) { _, newValue in
                     onRangeChanged?(newValue)
                 }
             }
 
-            if points.count < 2 {
-                Text("Sync at least 2 days to view \(selectedRange.label) rolling trends.")
+            if visiblePoints.isEmpty {
+                Text("No evaluations recorded in the \(selectedRange.windowTitle.lowercased()).")
                     .font(.footnote)
                     .foregroundColor(.secondary)
                     .frame(maxWidth: .infinity, alignment: .center)
@@ -92,12 +117,13 @@ public struct TrendChartsView: View {
                 scoresTrendSection
                 Divider().background(Theme.cardBorder)
                 autonomicBaselineTrendSection
-                if temperaturePoints.count >= 2 {
+                if !temperaturePoints.isEmpty {
                     Divider().background(Theme.cardBorder)
                     temperatureTrendSection
                 }
             }
         }
+        .animation(.easeInOut(duration: 0.22), value: selectedRange)
         .padding(16)
         .background(Theme.secondaryBackground)
         .cornerRadius(16)
@@ -122,41 +148,46 @@ public struct TrendChartsView: View {
             }
 
             Chart {
-                ForEach(points) { pt in
-                    LineMark(
-                        x: .value("Date", pt.date, unit: .day),
-                        y: .value("Score", pt.readinessScore),
-                        series: .value("Metric", "Readiness")
-                    )
-                    .foregroundStyle(Theme.optimal)
-                    .interpolationMethod(.catmullRom)
+                ForEach(visiblePoints) { pt in
+                    if visiblePoints.count >= 2 {
+                        LineMark(
+                            x: .value("Date", pt.date, unit: .day),
+                            y: .value("Score", pt.readinessScore),
+                            series: .value("Metric", "Readiness")
+                        )
+                        .foregroundStyle(Theme.optimal)
+                        .interpolationMethod(.monotone)
+                    }
 
                     PointMark(
                         x: .value("Date", pt.date, unit: .day),
                         y: .value("Score", pt.readinessScore)
                     )
                     .foregroundStyle(Theme.optimal)
-                    .symbolSize(24)
+                    .symbolSize(30)
 
-                    LineMark(
-                        x: .value("Date", pt.date, unit: .day),
-                        y: .value("Score", pt.sleepScore),
-                        series: .value("Metric", "Sleep")
-                    )
-                    .foregroundStyle(Theme.deepSleep)
-                    .interpolationMethod(.catmullRom)
+                    if visiblePoints.count >= 2 {
+                        LineMark(
+                            x: .value("Date", pt.date, unit: .day),
+                            y: .value("Score", pt.sleepScore),
+                            series: .value("Metric", "Sleep")
+                        )
+                        .foregroundStyle(Theme.deepSleep)
+                        .interpolationMethod(.monotone)
+                    }
 
                     PointMark(
                         x: .value("Date", pt.date, unit: .day),
                         y: .value("Score", pt.sleepScore)
                     )
                     .foregroundStyle(Theme.deepSleep)
-                    .symbolSize(24)
+                    .symbolSize(30)
                 }
             }
             .chartYScale(domain: 0...100)
+            .chartXScale(domain: windowDomain)
             .chartXAxis {
-                AxisMarks(values: .automatic(desiredCount: 4)) { value in
+                AxisMarks(values: .stride(by: .day, count: selectedRange.xAxisStrideDays)) { value in
                     AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
                         .foregroundStyle(Color.secondary.opacity(0.15))
                     AxisValueLabel {
@@ -188,26 +219,43 @@ public struct TrendChartsView: View {
             }
 
             Chart {
-                ForEach(points) { pt in
-                    LineMark(
+                ForEach(visiblePoints) { pt in
+                    if visiblePoints.count >= 2 {
+                        LineMark(
+                            x: .value("Date", pt.date, unit: .day),
+                            y: .value("Value", pt.rhrBaseline),
+                            series: .value("Metric", "RHR")
+                        )
+                        .foregroundStyle(Theme.critical)
+                        .interpolationMethod(.monotone)
+
+                        LineMark(
+                            x: .value("Date", pt.date, unit: .day),
+                            y: .value("Value", pt.hrvBaseline),
+                            series: .value("Metric", "HRV")
+                        )
+                        .foregroundStyle(Theme.nominal)
+                        .interpolationMethod(.monotone)
+                    }
+
+                    PointMark(
                         x: .value("Date", pt.date, unit: .day),
-                        y: .value("Value", pt.rhrBaseline),
-                        series: .value("Metric", "RHR")
+                        y: .value("Value", pt.rhrBaseline)
                     )
                     .foregroundStyle(Theme.critical)
-                    .interpolationMethod(.catmullRom)
+                    .symbolSize(26)
 
-                    LineMark(
+                    PointMark(
                         x: .value("Date", pt.date, unit: .day),
-                        y: .value("Value", pt.hrvBaseline),
-                        series: .value("Metric", "HRV")
+                        y: .value("Value", pt.hrvBaseline)
                     )
                     .foregroundStyle(Theme.nominal)
-                    .interpolationMethod(.catmullRom)
+                    .symbolSize(26)
                 }
             }
+            .chartXScale(domain: windowDomain)
             .chartXAxis {
-                AxisMarks(values: .automatic(desiredCount: 4)) { value in
+                AxisMarks(values: .stride(by: .day, count: selectedRange.xAxisStrideDays)) { value in
                     AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
                         .foregroundStyle(Color.secondary.opacity(0.15))
                     AxisValueLabel {
@@ -243,23 +291,26 @@ public struct TrendChartsView: View {
                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
 
                 ForEach(Array(temperaturePoints.enumerated()), id: \.offset) { _, pt in
-                    LineMark(
-                        x: .value("Date", pt.date, unit: .day),
-                        y: .value("Offset", pt.deltaDisplay)
-                    )
-                    .foregroundStyle(Theme.strain)
-                    .interpolationMethod(.catmullRom)
+                    if temperaturePoints.count >= 2 {
+                        LineMark(
+                            x: .value("Date", pt.date, unit: .day),
+                            y: .value("Offset", pt.deltaDisplay)
+                        )
+                        .foregroundStyle(Theme.strain)
+                        .interpolationMethod(.monotone)
+                    }
 
                     PointMark(
                         x: .value("Date", pt.date, unit: .day),
                         y: .value("Offset", pt.deltaDisplay)
                     )
                     .foregroundStyle(Theme.strain)
-                    .symbolSize(22)
+                    .symbolSize(26)
                 }
             }
+            .chartXScale(domain: windowDomain)
             .chartXAxis {
-                AxisMarks(values: .automatic(desiredCount: 4)) { value in
+                AxisMarks(values: .stride(by: .day, count: selectedRange.xAxisStrideDays)) { value in
                     AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
                         .foregroundStyle(Color.secondary.opacity(0.15))
                     AxisValueLabel {
@@ -290,12 +341,12 @@ public struct TrendChartsView: View {
     }
 
     private var scoresAccessibilitySummary: String {
-        guard let latest = points.last else { return "No trend points" }
-        return "\(points.count) days shown. Latest readiness \(latest.readinessScore), sleep \(latest.sleepScore)."
+        guard let latest = visiblePoints.last else { return "No trend points" }
+        return "\(selectedRange.windowTitle), \(visiblePoints.count) days shown. Latest readiness \(latest.readinessScore), sleep \(latest.sleepScore)."
     }
 
     private var baselinesAccessibilitySummary: String {
-        guard let latest = points.last else { return "No baseline points" }
+        guard let latest = visiblePoints.last else { return "No baseline points" }
         return "Latest 14-day resting heart rate baseline \(Int(round(latest.rhrBaseline))) bpm, HRV baseline \(Int(round(latest.hrvBaseline))) milliseconds."
     }
 }

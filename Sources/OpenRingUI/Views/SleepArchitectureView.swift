@@ -45,15 +45,22 @@ public struct SleepArchitectureView: View {
                     if !viewModel.hasSleepSession {
                         emptyStateCard
                     } else {
-                        // Central Sleep Score Gauge
-                        ScoreGaugeView(
-                            score: viewModel.sleepScore,
-                            title: "Sleep Score",
-                            subtitle: viewModel.sleepTierLabel,
-                            size: 190,
-                            lineWidth: 16
-                        )
-                        .padding(.vertical, 8)
+                        // Central Sleep Score Gauge + Overnight Source Pill
+                        VStack(spacing: 10) {
+                            ScoreGaugeView(
+                                score: viewModel.sleepScore,
+                                title: "Sleep Score",
+                                subtitle: viewModel.sleepTierLabel,
+                                size: 190,
+                                lineWidth: 16
+                            )
+
+                            if let source = viewModel.overnightDataSource {
+                                OvernightSourceBadge(source: source, showSleepDetail: true)
+                            }
+                        }
+                        .padding(.top, 6)
+                        .padding(.bottom, 12)
 
                         // 60 FPS Interactive Hypnogram Chart (SwiftUI Charts)
                         VStack(alignment: .leading, spacing: 8) {
@@ -62,20 +69,13 @@ public struct SleepArchitectureView: View {
                                 selectedEpoch: $viewModel.selectedEpoch
                             )
 
-                            HStack(spacing: 6) {
-                                Image(systemName: viewModel.usedHardwareHypnogram ? "sensor.tag.radiowaves.forward" : "waveform.path.ecg")
-                                    .font(.caption2)
-                                    .foregroundColor(viewModel.usedHardwareHypnogram ? Theme.optimal : .secondary)
-                                Text(
-                                    viewModel.usedHardwareHypnogram
-                                        ? "Hardware Hypnogram (Ring Firmware 0x4B/0x4E/0x5A)"
-                                        : "Heuristic Sleep Staging (Gen 3 Sensors: 0x5D / 0x6A / 0x72)"
-                                )
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                                Spacer()
+                            HStack(spacing: 8) {
+                                stageSummaryChip(label: "Deep", percent: viewModel.deepSleepPercent, color: Theme.deepSleep)
+                                stageSummaryChip(label: "REM", percent: viewModel.remSleepPercent, color: Theme.remSleep)
+                                stageSummaryChip(label: "Light", percent: viewModel.lightSleepPercent, color: Theme.lightSleep)
+                                stageSummaryChip(label: "Awake", percent: viewModel.awakePercent, color: Theme.awake)
                             }
-                            .padding(.horizontal, 4)
+                            .padding(.horizontal, 2)
                         }
 
                         // Sleep Architecture Stage Durations Breakdown
@@ -187,7 +187,7 @@ public struct SleepArchitectureView: View {
                 )
 
                 stageProgressRow(
-                    title: "Awake / Latency",
+                    title: "Awake",
                     durationSec: viewModel.awakeSeconds,
                     color: Theme.awake,
                     targetText: "Time awake in bed"
@@ -203,21 +203,41 @@ public struct SleepArchitectureView: View {
         )
     }
 
+    private func stageSummaryChip(label: String, percent: Int, color: Color) -> some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(color)
+                .frame(width: 6, height: 6)
+            Text("\(label) \(percent)%")
+                .font(.caption2)
+                .fontWeight(.medium)
+                .monospacedDigit()
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 5)
+        .padding(.horizontal, 4)
+        .background(Theme.secondaryBackground)
+        .cornerRadius(8)
+    }
+
     private func stageProgressRow(
         title: String,
         durationSec: Int,
         color: Color,
         targetText: String
     ) -> some View {
-        let total = max(1, viewModel.durationSeconds)
+        let total = max(1, viewModel.totalTimeInBedSeconds)
         let fraction = min(1.0, Double(durationSec) / Double(total))
         let hours = durationSec / 3600
         let mins = (durationSec % 3600) / 60
         let timeStr = hours > 0 ? "\(hours)h \(mins)m" : "\(mins)m"
-        let pct = Int(round(fraction * 100))
+        let pct = viewModel.stagePercentage(for: durationSec)
 
         return VStack(spacing: 4) {
-            HStack {
+            HStack(spacing: 8) {
                 HStack(spacing: 6) {
                     Circle()
                         .fill(color)
@@ -225,14 +245,28 @@ public struct SleepArchitectureView: View {
                     Text(title)
                         .font(.subheadline)
                         .foregroundColor(.primary)
+                        .lineLimit(1)
                 }
 
                 Spacer()
 
-                Text("\(timeStr) (\(pct)%)")
+                Text(timeStr)
                     .font(.subheadline)
                     .fontWeight(.medium)
+                    .monospacedDigit()
                     .foregroundColor(.primary)
+
+                Text("\(pct)%")
+                    .font(.caption2)
+                    .fontWeight(.semibold)
+                    .monospacedDigit()
+                    .foregroundColor(color)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(color.opacity(0.14))
+                    .clipShape(Capsule())
             }
 
             GeometryReader { geo in

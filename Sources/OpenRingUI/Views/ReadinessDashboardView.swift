@@ -59,14 +59,21 @@ public struct ReadinessDashboardView: View {
                         }
 
                         // Central Radial Readiness Gauge
-                        ScoreGaugeView(
-                            score: viewModel.readinessScore,
-                            title: "Readiness",
-                            subtitle: viewModel.readinessTierLabel,
-                            size: 190,
-                            lineWidth: 16
-                        )
-                        .padding(.vertical, 8)
+                        VStack(spacing: 10) {
+                            ScoreGaugeView(
+                                score: viewModel.readinessScore,
+                                title: "Readiness",
+                                subtitle: viewModel.readinessTierLabel,
+                                size: 190,
+                                lineWidth: 16
+                            )
+
+                            if let source = viewModel.overnightDataSource {
+                                OvernightSourceBadge(source: source)
+                            }
+                        }
+                        .padding(.top, 6)
+                        .padding(.bottom, 12)
 
                         // 2x2 Grid of Physiological Metric Cards
                         LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)], spacing: 14) {
@@ -121,7 +128,7 @@ public struct ReadinessDashboardView: View {
                         }
 
                         // Multi-Day Rolling Trend Charts (7d / 14d / 30d)
-                        if viewModel.trendEvaluations.count >= 2 {
+                        if !viewModel.trendEvaluations.isEmpty {
                             TrendChartsView(
                                 evaluations: viewModel.trendEvaluations,
                                 selectedRange: $viewModel.selectedTrendRange,

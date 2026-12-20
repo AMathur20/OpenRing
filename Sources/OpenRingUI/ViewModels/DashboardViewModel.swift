@@ -18,6 +18,26 @@ public enum TrendRange: Int, CaseIterable, Identifiable, Sendable {
         case .thirtyDays: return "30d"
         }
     }
+
+    public var windowTitle: String {
+        "Last \(days) days"
+    }
+
+    public var xAxisStrideDays: Int {
+        switch self {
+        case .sevenDays: return 2
+        case .fourteenDays: return 3
+        case .thirtyDays: return 7
+        }
+    }
+
+    /// Computes an explicit calendar date domain spanning `days` ending on `endDate`.
+    public func dateDomain(endingAt endDate: Date, calendar: Calendar = .current) -> ClosedRange<Date> {
+        let endDay = calendar.startOfDay(for: endDate)
+        let startDay = calendar.date(byAdding: .day, value: -(days - 1), to: endDay) ?? endDay
+        let endBound = calendar.date(byAdding: .hour, value: 12, to: endDay) ?? endDay
+        return startDay...endBound
+    }
 }
 
 /// MainActor-isolated ViewModel coordinating the Readiness Dashboard (Tab 1).
@@ -31,6 +51,12 @@ public final class DashboardViewModel: ObservableObject {
     @Published public private(set) var evaluationDate: String? = nil
     @Published public private(set) var readinessContributors: ReadinessContributors? = nil
     @Published public private(set) var recoveryIndexHours: Double? = nil
+    @Published public private(set) var isHardwareSleepBurst: Bool? = nil
+
+    /// Convenience overnight data source enum derived from the evaluated sleep session's `sessionId`.
+    public var overnightDataSource: OvernightDataSource? {
+        isHardwareSleepBurst.map { OvernightDataSource(isHardwareBurst: $0) }
+    }
 
     /// Qualitative DEC-024 score tier (85+ Optimal, 70–84 Good, 60–69 Fair, <60 Pay Attention).
     public var readinessTier: ScoreTier { ScoreTier(score: readinessScore) }
@@ -357,6 +383,7 @@ public final class DashboardViewModel: ObservableObject {
                 readinessTitle = "Pair Ring to Begin"
                 readinessContributors = nil
                 recoveryIndexHours = nil
+                isHardwareSleepBurst = nil
                 return
             }
 
@@ -371,6 +398,9 @@ public final class DashboardViewModel: ObservableObject {
 
             if let episode = resolvedEpisode {
                 applyEpisodeVitals(episode)
+                self.isHardwareSleepBurst = !episode.sessionId.hasPrefix("heuristic_sleep_")
+            } else {
+                self.isHardwareSleepBurst = nil
             }
 
             evaluationDate = eval.evaluationDate

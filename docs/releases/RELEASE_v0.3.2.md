@@ -1,5 +1,8 @@
 # OpenRing `v0.3.2` (`0.3.2`) Release Notes
 
+> [!NOTE]
+> Superseded by **[`v0.3.3`](RELEASE_v0.3.3.md)** (`0.3.3`, build `8`), which adds UI polish across Readiness & Sleep (score gauge/tier padding, interactive 7d/14d/30d trend chart window scaling, explicit percentages for all 4 sleep stages, and the shared `Raw Sensors` vs. `Ring Burst` overnight data-source pill). The historical `v0.3.2` release notes are preserved below.
+
 **Release Version:** `v0.3.2` (`0.3.2`, build `7`)  
 **Release Tag:** [`v0.3.2`](https://github.com/AMathur20/OpenRing/releases/tag/v0.3.2)  
 **Builds On:** [`v0.3.1.1`](RELEASE_v0.3.1.1.md) (`88c3a95`), [`v0.3.1`](RELEASE_v0.3.1.md) (`36ab9d4`), [`v0.3`](RELEASE_v0.3.md) (`689b76c`), [`v0.2-testable`](RELEASE_v0.2.md) (`e3f3a7a`), & [`v0.1-testable`](RELEASE_v0.1.md) (`c3b9226`)  

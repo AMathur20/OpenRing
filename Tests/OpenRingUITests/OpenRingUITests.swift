@@ -90,12 +90,170 @@ struct OpenRingUITests {
         #expect(TemperatureUnit.current == .celsius)
     }
 
-    @Test("OpenRingVersion exposes canonical v0.3.2 app version, release tag, and GitHub release URL")
+    @Test("OpenRingVersion exposes canonical v0.3.3 app version, release tag, and GitHub release URL")
     func testOpenRingVersionMetadata() {
-        #expect(OpenRingVersion.appVersion == "0.3.2")
-        #expect(OpenRingVersion.releaseTag == "v0.3.2")
+        #expect(OpenRingVersion.appVersion == "0.3.3")
+        #expect(OpenRingVersion.releaseTag == "v0.3.3")
         #expect(OpenRingVersion.githubRepoURL.absoluteString == "https://github.com/AMathur20/OpenRing")
-        #expect(OpenRingVersion.githubReleaseURL.absoluteString == "https://github.com/AMathur20/OpenRing/releases/tag/v0.3.2")
+        #expect(OpenRingVersion.githubReleaseURL.absoluteString == "https://github.com/AMathur20/OpenRing/releases/tag/v0.3.3")
+    }
+
+    @Test("TrendRange produces distinct date domains, window titles, and X-axis strides for 7d, 14d, and 30d")
+    func testTrendRangeDistinctDateDomains() throws {
+        var utcCal = Calendar(identifier: .gregorian)
+        utcCal.timeZone = try #require(TimeZone(secondsFromGMT: 0))
+        let anchor = try #require(utcCal.date(from: DateComponents(year: 2026, month: 6, day: 30, hour: 12)))
+
+        let domain7 = TrendRange.sevenDays.dateDomain(endingAt: anchor, calendar: utcCal)
+        let domain14 = TrendRange.fourteenDays.dateDomain(endingAt: anchor, calendar: utcCal)
+        let domain30 = TrendRange.thirtyDays.dateDomain(endingAt: anchor, calendar: utcCal)
+
+        #expect(TrendRange.sevenDays.windowTitle == "Last 7 days")
+        #expect(TrendRange.fourteenDays.windowTitle == "Last 14 days")
+        #expect(TrendRange.thirtyDays.windowTitle == "Last 30 days")
+
+        #expect(TrendRange.sevenDays.xAxisStrideDays == 2)
+        #expect(TrendRange.fourteenDays.xAxisStrideDays == 3)
+        #expect(TrendRange.thirtyDays.xAxisStrideDays == 7)
+
+        #expect(domain30.lowerBound < domain14.lowerBound)
+        #expect(domain14.lowerBound < domain7.lowerBound)
+        #expect(domain7.upperBound == domain14.upperBound)
+        #expect(domain14.upperBound == domain30.upperBound)
+
+        let span7 = utcCal.dateComponents([.day], from: domain7.lowerBound, to: domain7.upperBound).day
+        let span14 = utcCal.dateComponents([.day], from: domain14.lowerBound, to: domain14.upperBound).day
+        let span30 = utcCal.dateComponents([.day], from: domain30.lowerBound, to: domain30.upperBound).day
+        #expect(span7 == 6)
+        #expect(span14 == 13)
+        #expect(span30 == 29)
+    }
+
+    @Test("SleepViewModel computes accurate percentages across all 4 sleep stages (Deep, REM, Light, Awake)")
+    @MainActor
+    func testSleepStagePercentagesAllFourStages() async throws {
+        let db = try DatabaseService(inMemory: true, logger: DiagnosticLogger(capacity: 50))
+        let vm = SleepViewModel(database: db)
+
+        let targetDate = "2026-06-22"
+        let wakeMs = try wakeTimestampMs(forDate: targetDate, hour: 7, minute: 0)
+        // Total time in bed = 10h = 36,000s: Deep 20% (7200), REM 25% (9000), Light 45% (16200), Awake 10% (3600)
+        let episode = SleepEpisodeRecord(
+            sessionId: "sleep_\(wakeMs - 36_000_000)",
+            startTime: wakeMs - 36_000_000,
+            endTime: wakeMs,
+            durationSeconds: 36_000,
+            efficiencyRatio: 0.90,
+            deepSleepSeconds: 7_200,
+            remSleepSeconds: 9_000,
+            lightSleepSeconds: 16_200,
+            awakeSeconds: 3_600,
+            lowestHeartRate: 49,
+            averageHeartRate: 53.0,
+            averageRmssd: 68.0,
+            temperatureDeviation: 0.0,
+            sleepStages: [.awake, .light, .deep, .rem]
+        )
+        try await db.saveSleepEpisode(episode)
+
+        await vm.selectDate(targetDate)
+
+        #expect(vm.hasSleepSession)
+        #expect(vm.totalTimeInBedSeconds == 36_000)
+        #expect(vm.deepSleepPercent == 20)
+        #expect(vm.remSleepPercent == 25)
+        #expect(vm.lightSleepPercent == 45)
+        #expect(vm.awakePercent == 10)
+        #expect(vm.stagePercentage(for: 7_200) == 20)
+        #expect(vm.stagePercentage(for: 0) == 0)
+    }
+
+    @Test("OvernightDataSource distinguishes Raw Sensors vs Ring Burst across DashboardViewModel and SleepViewModel")
+    @MainActor
+    func testOvernightDataSourceRawVsBurst() async throws {
+        // Direct enum metadata verification
+        let rawSource = OvernightDataSource(sessionId: "heuristic_sleep_1750000000000")
+        #expect(rawSource == .rawSensors)
+        #expect(rawSource.title == "Raw Sensors")
+        #expect(rawSource.iconName == "waveform.path.ecg")
+
+        let burstSource = OvernightDataSource(sessionId: "sleep_1750000000000")
+        #expect(burstSource == .ringBurst)
+        #expect(burstSource.title == "Ring Burst")
+        #expect(burstSource.iconName == "checkmark.seal.fill")
+
+        let db = try DatabaseService(inMemory: true, logger: DiagnosticLogger(capacity: 50))
+        let rawDate = "2026-06-23"
+        let burstDate = "2026-06-24"
+        let rawWakeMs = try wakeTimestampMs(forDate: rawDate, hour: 7, minute: 0)
+        let burstWakeMs = try wakeTimestampMs(forDate: burstDate, hour: 7, minute: 0)
+
+        try await db.saveSleepEpisode(SleepEpisodeRecord(
+            sessionId: "heuristic_sleep_\(rawWakeMs - 28_800_000)",
+            startTime: rawWakeMs - 28_800_000,
+            endTime: rawWakeMs,
+            durationSeconds: 28_800,
+            efficiencyRatio: 0.88,
+            deepSleepSeconds: 5_400,
+            remSleepSeconds: 5_400,
+            lightSleepSeconds: 15_000,
+            awakeSeconds: 3_000,
+            lowestHeartRate: 51,
+            averageHeartRate: 55.0,
+            averageRmssd: 60.0,
+            temperatureDeviation: 0.05,
+            sleepStages: [.light, .deep, .rem]
+        ))
+        try await db.saveDailyEvaluation(DailyEvaluationRecord(
+            evaluationDate: rawDate,
+            readinessScore: 81,
+            sleepScore: 82,
+            rhrBaseline: 52.0,
+            hrvBaseline: 62.0,
+            generatedAt: rawWakeMs
+        ))
+
+        try await db.saveSleepEpisode(SleepEpisodeRecord(
+            sessionId: "sleep_\(burstWakeMs - 28_800_000)",
+            startTime: burstWakeMs - 28_800_000,
+            endTime: burstWakeMs,
+            durationSeconds: 28_800,
+            efficiencyRatio: 0.92,
+            deepSleepSeconds: 6_000,
+            remSleepSeconds: 6_000,
+            lightSleepSeconds: 14_400,
+            awakeSeconds: 2_400,
+            lowestHeartRate: 49,
+            averageHeartRate: 53.0,
+            averageRmssd: 68.0,
+            temperatureDeviation: -0.05,
+            sleepStages: [.light, .deep, .rem]
+        ))
+        try await db.saveDailyEvaluation(DailyEvaluationRecord(
+            evaluationDate: burstDate,
+            readinessScore: 88,
+            sleepScore: 89,
+            rhrBaseline: 52.0,
+            hrvBaseline: 62.0,
+            generatedAt: burstWakeMs
+        ))
+
+        let dashboardVM = DashboardViewModel(database: db)
+        let sleepVM = SleepViewModel(database: db)
+
+        // Raw Sensors night
+        await dashboardVM.refresh(for: rawDate)
+        await sleepVM.selectDate(rawDate)
+        #expect(dashboardVM.isHardwareSleepBurst == false)
+        #expect(dashboardVM.overnightDataSource == .rawSensors)
+        #expect(sleepVM.overnightDataSource == .rawSensors)
+
+        // Ring Burst night
+        await dashboardVM.refresh(for: burstDate)
+        await sleepVM.selectDate(burstDate)
+        #expect(dashboardVM.isHardwareSleepBurst == true)
+        #expect(dashboardVM.overnightDataSource == .ringBurst)
+        #expect(sleepVM.overnightDataSource == .ringBurst)
     }
 
     @Test("DEC-024 ScoreTier (85/70/60) and Sleep/Readiness contributors surface cleanly in UI ViewModels")
@@ -884,7 +1042,7 @@ struct OpenRingUITests {
 
         let report = vm.formattedRawTagInspectorReport()
         #expect(report.contains("OpenRing Raw Event Tag Inspector Report"))
-        #expect(report.contains("Release Tag: v0.3.2"))
+        #expect(report.contains("Release Tag: v0.3.3"))
         #expect(report.contains("Ring Firmware: 3.0.1 | Battery: 84%"))
         #expect(report.contains("=== Observed Packet Tags (2) ==="))
         #expect(report.contains("0x80 green_ibi_quality [Recognized] | 2x"))
