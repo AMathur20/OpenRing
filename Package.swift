@@ -71,12 +71,20 @@ let package = Package(
             ]
         ),
 
-        // On-device Edge AI: quantized Llama-3.2-3B-Instruct inference engine & recovery synthesis
+        // Prebuilt Metal-accelerated llama.cpp XCFramework (b13556, ios-arm64 + macos-arm64_x86_64)
+        .binaryTarget(
+            name: "llama",
+            url: "https://github.com/ggml-org/llama.cpp/releases/download/b13556/llama-b13556-xcframework.zip",
+            checksum: "69cd0d4adffb062a25022afb906d685096f6025b3b28eecf74ec611d58970c63"
+        ),
+
+        // On-device Edge AI: quantized Qwen3 / llama.cpp Metal GPU inference engine & recovery synthesis
         .target(
             name: "OpenRingAI",
             dependencies: [
                 "OpenRingCore",
-                "OpenRingStorage"
+                "OpenRingStorage",
+                "llama"
             ],
             path: "Sources/OpenRingAI",
             swiftSettings: [

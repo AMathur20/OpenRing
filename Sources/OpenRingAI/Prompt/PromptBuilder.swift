@@ -1,9 +1,25 @@
 import Foundation
 import OpenRingStorage
 
-/// Deterministic prompt builder formatting physiological biometric tables into Llama-3.2 instruct templates.
+/// Prompt template format supported by `PromptBuilder`.
+public enum PromptFormat: String, Sendable, Codable, Equatable {
+    /// Qwen3 ChatML instruct format with `/no_think` soft switch and pre-closed empty `<think>` block
+    /// for low-latency on-device generation.
+    case qwen3NoThink
+    /// Legacy Llama-3.2 instruct special-token format.
+    case llama3
+}
+
+/// Deterministic prompt builder formatting physiological biometric tables into ChatML (Qwen3) or Llama-3.2 instruct templates.
 /// Strictly enforces FDA SaMD and App Store Guideline 1.4.1 non-diagnostic functional wellness boundaries.
 public enum PromptBuilder {
+    
+    // MARK: - Special Tokens (Qwen3 ChatML Format)
+    
+    public static let imStartToken = "<|im_start|>"
+    public static let imEndToken = "<|im_end|>"
+    public static let thinkOpenToken = "<think>"
+    public static let thinkCloseToken = "</think>"
     
     // MARK: - Special Tokens (Llama-3.2 Instruct Format)
     
@@ -18,33 +34,53 @@ public enum PromptBuilder {
     You are the OpenRing Local Engine, an offline physiological analysis system.
     You specialize in sports science, autonomic nervous system balance, and sleep hygiene.
     Synthesize the user's daily metrics objectively without diagnostic claims or clinical hedging.
-    Structure your analysis into three concise paragraphs:
-    1. Autonomic Load: Interpret resting heart rate and HRV relative to baseline.
-    2. Sleep Architecture: Assess deep, REM, and total duration against recovery needs.
-    3. Actionable Recovery Protocol: Provide recommendations for training pacing and rest.
-    Keep the total output under 140 words.
+    Structure your analysis into three concise sections separated by blank lines, placing each bold heading on its own line:
+    1. Autonomic Load — start with **Autonomic Load** on its own line, then interpret resting heart rate and HRV relative to baseline.
+    2. Sleep Architecture — start with **Sleep Architecture** on its own line, then assess deep, REM, and total duration against recovery needs.
+    3. Actionable Recovery Protocol — start with **Actionable Recovery Protocol** on its own line, then provide recommendations for training pacing and rest.
+    Separate each section with a blank line (two newlines) and keep the total output under 140 words.
     """
     
     // MARK: - Prompt Assembly
     
-    /// Constructs the full Llama-3.2 prompt template with special tokens and biometric markdown status table.
+    /// Constructs the full instruct prompt template with special tokens and biometric markdown status table.
+    /// Defaults to `.qwen3NoThink` (Qwen3 ChatML with `/no_think` and pre-closed `<think>\n\n</think>`).
     public static func buildPrompt(
         evaluation: DailyEvaluationRecord,
-        episode: SleepEpisodeRecord?
+        episode: SleepEpisodeRecord?,
+        format: PromptFormat = .qwen3NoThink
     ) -> String {
         let table = buildBiometricStatusTable(evaluation: evaluation, episode: episode)
         
-        return """
-        \(bosToken)\(startHeaderToken)system\(endHeaderToken)
-        \(systemPrompt)\(eotToken)
-        \(startHeaderToken)user\(endHeaderToken)
-        Computed Biometric Status:
-        \(table)
-        
-        Generate recovery synthesis.\(eotToken)
-        \(startHeaderToken)assistant\(endHeaderToken)
-        
-        """
+        switch format {
+        case .qwen3NoThink:
+            return """
+            \(imStartToken)system
+            \(systemPrompt)\(imEndToken)
+            \(imStartToken)user
+            Computed Biometric Status:
+            \(table)
+
+            Generate recovery synthesis. /no_think\(imEndToken)
+            \(imStartToken)assistant
+            \(thinkOpenToken)
+
+            \(thinkCloseToken)
+
+            """
+        case .llama3:
+            return """
+            \(bosToken)\(startHeaderToken)system\(endHeaderToken)
+            \(systemPrompt)\(eotToken)
+            \(startHeaderToken)user\(endHeaderToken)
+            Computed Biometric Status:
+            \(table)
+            
+            Generate recovery synthesis.\(eotToken)
+            \(startHeaderToken)assistant\(endHeaderToken)
+            
+            """
+        }
     }
     
     /// Builds the structured biometric status markdown table comparing nightly vitals against 14-day baselines.
@@ -186,21 +222,49 @@ public enum PromptBuilder {
     
     // MARK: - Validation
     
-    /// Validates that a generated prompt conforms to Llama-3.2 special token rules and includes structured biometric tables.
+    /// Validates that a generated prompt conforms to Qwen3 ChatML or Llama-3.2 special token rules
+    /// and includes structured biometric tables plus FDA SaMD non-diagnostic constraints.
     public static func validatePromptStructure(_ prompt: String) -> Bool {
-        guard prompt.contains(bosToken),
-              prompt.contains("\(startHeaderToken)system\(endHeaderToken)"),
-              prompt.contains("\(startHeaderToken)user\(endHeaderToken)"),
-              prompt.contains("\(startHeaderToken)assistant\(endHeaderToken)"),
-              prompt.contains(eotToken),
-              prompt.contains("Computed Biometric Status:"),
+        guard prompt.contains("Computed Biometric Status:"),
               prompt.contains("Resting Heart Rate (RHR)"),
               prompt.contains("HRV (rMSSD)"),
               prompt.contains("Sleep Efficiency"),
               prompt.contains("without diagnostic claims") else {
             return false
         }
-        return true
+        
+        let isValidQwen3 =
+            prompt.contains("\(imStartToken)system") &&
+            prompt.contains("\(imStartToken)user") &&
+            prompt.contains("\(imStartToken)assistant") &&
+            prompt.contains(imEndToken)
+        
+        let isValidLlama3 =
+            prompt.contains(bosToken) &&
+            prompt.contains("\(startHeaderToken)system\(endHeaderToken)") &&
+            prompt.contains("\(startHeaderToken)user\(endHeaderToken)") &&
+            prompt.contains("\(startHeaderToken)assistant\(endHeaderToken)") &&
+            prompt.contains(eotToken)
+        
+        return isValidQwen3 || isValidLlama3
+    }
+    
+    /// Removes `<think>...</think>` reasoning blocks (including multiline or unclosed trailing `<think>` blocks)
+    /// and trims surrounding whitespace for clean user-facing recovery synthesis output.
+    public static func stripThinkingTags(_ text: String) -> String {
+        var result = text
+        while let openRange = result.range(of: thinkOpenToken) {
+            if let closeRange = result.range(of: thinkCloseToken, range: openRange.upperBound..<result.endIndex) {
+                result.removeSubrange(openRange.lowerBound..<closeRange.upperBound)
+            } else {
+                result.removeSubrange(openRange.lowerBound..<result.endIndex)
+                break
+            }
+        }
+        while let strayClose = result.range(of: thinkCloseToken) {
+            result.removeSubrange(strayClose)
+        }
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 

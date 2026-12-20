@@ -19,26 +19,23 @@ public struct RecoveryCoachView: View {
     public var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 20) {
+                VStack(spacing: 18) {
                     // Historical Date Stepper when multiple evaluations exist
                     if viewModel.availableDates.count > 1 {
                         dateNavigationHeader
                     }
 
-                    // Honest Simulated Backend Banner when running MockInferenceBackend
-                    if viewModel.isSimulated {
-                        simulatedBackendBanner
+                    // Single compact fallback card only when running Simulated Fallback (no redundant header when real Qwen3 is active)
+                    if viewModel.isSimulatedBackend {
+                        simulatedFallbackCard
                     }
 
-                    // Header Card: Active AI Backend Specs
-                    engineHeaderCard
-
-                    // Main Recovery Synthesis Card with Live Typewriter Rendering
+                    // Main Recovery Synthesis Card with Structured Sections & Live Typewriter Rendering
                     TypewriterTextCard(
                         text: viewModel.synthesisText,
                         isStreaming: viewModel.isGenerating,
                         modelTag: viewModel.modelTag,
-                        isSimulated: viewModel.isSimulated
+                        isSimulated: viewModel.isSimulatedBackend
                     )
 
                     // Error message display
@@ -65,7 +62,7 @@ public struct RecoveryCoachView: View {
                             if viewModel.isGenerating {
                                 ProgressView()
                                     .tint(.white)
-                                Text("Synthesizing Offline...")
+                                Text(generatingButtonLabel)
                                     .fontWeight(.semibold)
                             } else {
                                 Image(systemName: "sparkles")
@@ -108,7 +105,7 @@ public struct RecoveryCoachView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 16)
-                .padding(.bottom, 32)
+                .padding(.bottom, 36)
             }
             .background(Theme.background.ignoresSafeArea())
             .navigationTitle("Recovery")
@@ -116,6 +113,7 @@ public struct RecoveryCoachView: View {
                 await viewModel.refresh(for: viewModel.availableDates.isEmpty ? nil : viewModel.selectedDateString)
             }
             .task {
+                viewModel.startObservingRuntime()
                 await viewModel.refresh()
             }
         }
@@ -165,89 +163,69 @@ public struct RecoveryCoachView: View {
         .cornerRadius(10)
     }
 
-    private var simulatedBackendBanner: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.subheadline)
-                .foregroundColor(Theme.strain)
-                .padding(.top, 1)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Simulated AI (Mock Backend — On-Device llama.cpp Deferred)")
-                    .font(.caption)
-                    .fontWeight(.bold)
-                    .foregroundColor(Theme.strain)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                Text("Responses are generated offline by the deterministic mock backend during hardware triage. Real on-device llama.cpp + Metal GPU inference is deferred to Phase 6B.")
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Spacer(minLength: 0)
+    private var generatingButtonLabel: String {
+        if !viewModel.isSimulatedBackend {
+            return viewModel.isAwaitingFirstToken
+                ? "Loading Qwen3 onto Metal GPU..."
+                : "Synthesizing on Metal GPU..."
         }
-        .padding(12)
-        .background(Theme.strain.opacity(0.12))
-        .cornerRadius(12)
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(Theme.strain.opacity(0.35), lineWidth: 1)
-        )
+        return "Synthesizing Offline..."
     }
 
-    private var engineHeaderCard: some View {
-        HStack(spacing: 12) {
-            ZStack {
-                Circle()
-                    .fill((viewModel.isSimulated ? Theme.strain : Theme.nominal).opacity(0.15))
-                    .frame(width: 44, height: 44)
-                Image(systemName: viewModel.isSimulated ? "flask.fill" : "apple.terminal")
-                    .font(.system(size: 20))
-                    .foregroundColor(viewModel.isSimulated ? Theme.strain : Theme.nominal)
+    private var simulatedFallbackCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "flask.fill")
+                    .font(.subheadline)
+                    .foregroundColor(Theme.strain)
+
+                Text("Simulated AI Fallback")
+                    .font(.subheadline)
+                    .fontWeight(.semibold)
+                    .foregroundColor(.primary)
+
+                Spacer()
+
+                Text("Offline")
+                    .font(.caption2)
+                    .fontWeight(.bold)
+                    .foregroundColor(Theme.strain)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Theme.strain.opacity(0.14))
+                    .clipShape(Capsule())
             }
 
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(viewModel.isSimulated ? "Simulated Recovery Engine" : "Edge AI Engine")
-                        .font(.subheadline)
-                        .fontWeight(.semibold)
-                        .foregroundColor(.primary)
-
-                    Text(viewModel.isSimulated ? "Mock Backend" : "100% Offline")
-                        .font(.caption2)
-                        .fontWeight(.bold)
-                        .foregroundColor(viewModel.isSimulated ? Theme.strain : Theme.optimal)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background((viewModel.isSimulated ? Theme.strain : Theme.optimal).opacity(0.12))
-                        .clipShape(Capsule())
-                }
-
-                Text(
-                    viewModel.backendDisplayName.isEmpty
-                        ? (viewModel.modelTag.isEmpty ? "Checking AI backend..." : viewModel.modelTag)
-                        : viewModel.backendDisplayName
-                )
+            Text("No on-device Qwen3 model is active yet. Download a local Apache 2.0 model in Settings to run real Metal GPU coaching.")
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-                if !viewModel.modelTag.isEmpty {
-                    Text("Model Tag: \(viewModel.modelTag)")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
+            if let onNavigateToSettings {
+                Button {
+                    onNavigateToSettings()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.down.circle.fill")
+                        Text("Download On-Device Model")
+                            .fontWeight(.semibold)
+                    }
+                    .font(.caption)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(Theme.strain.opacity(0.18))
+                    .foregroundColor(Theme.strain)
+                    .cornerRadius(8)
                 }
+                .buttonStyle(.plain)
             }
-
-            Spacer()
         }
         .padding(14)
-        .background(Theme.secondaryBackground)
+        .background(Theme.strain.opacity(0.10))
         .cornerRadius(14)
         .overlay(
             RoundedRectangle(cornerRadius: 14)
-                .stroke(Theme.cardBorder, lineWidth: 1)
+                .stroke(Theme.strain.opacity(0.32), lineWidth: 1)
         )
     }
 }

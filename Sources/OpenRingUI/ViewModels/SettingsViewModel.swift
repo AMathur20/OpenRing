@@ -55,14 +55,33 @@ public final class SettingsViewModel: ObservableObject {
     @Published public private(set) var databaseSizeKB: Int = 0
     @Published public private(set) var lastDatabaseError: String?
     @Published public private(set) var zeroNetworkVerified: Bool = false
-    @Published public private(set) var networkPostureHeadline: String = "Offline-First Architecture"
-    @Published public private(set) var networkPostureDetail: String = "Offline-First Architecture (No Network APIs in Code; Sandbox Audit Pending Phase 8)"
+    @Published public private(set) var networkPostureHeadline: String = "Zero-Telemetry Biometric Air-Gap"
+    @Published public private(set) var networkPostureDetail: String = "Offline-First Architecture — Zero-Telemetry Biometric Air-Gap (User-Triggered GGUF Download Only; Sandbox Audit Pending Phase 8)"
 
     // Edge AI Backend Status
     @Published public private(set) var aiModelTag: String = "Unavailable"
     @Published public private(set) var aiBackendDisplayName: String = "No AI Backend Configured"
     @Published public private(set) var aiIsSimulated: Bool = true
     @Published public private(set) var aiIsLoaded: Bool = false
+    @Published public private(set) var activeEdgeModelDescriptor: EdgeModelDescriptor? = nil
+    @Published public private(set) var isRuntimeCompiledWithLlamaCpp: Bool = LlamaCppBackend.isRuntimeCompiledWithLlamaCpp
+
+    /// Convenience alias for `aiIsSimulated`.
+    public var isSimulatedBackend: Bool { aiIsSimulated }
+
+    /// Concise summary displayed on top-level Settings → Edge AI Engine row.
+    public var compactEdgeAIEngineSummary: String {
+        if !aiIsSimulated {
+            if let descriptor = activeEdgeModelDescriptor {
+                switch descriptor.tier {
+                case .standard: return "On-Device · Qwen3-4B"
+                case .compact: return "On-Device · Qwen3-1.7B"
+                }
+            }
+            return "On-Device · \(aiModelTag)"
+        }
+        return "Simulated Fallback · Download Qwen3"
+    }
 
     // Diagnostics & Raw Event Tag Inspector
     @Published public private(set) var diagnosticEntries: [DiagnosticEntry] = []
@@ -91,6 +110,7 @@ public final class SettingsViewModel: ObservableObject {
 
     // MARK: - Dependencies
 
+    public let modelDownloadManager: ModelDownloadManager
     private let database: DatabaseService
     private let bleEngine: BLEEngine?
     private let keyStore: any AuthKeyStoring
@@ -98,6 +118,7 @@ public final class SettingsViewModel: ObservableObject {
     private let inferenceService: LLMInferenceService?
     private let diagnosticLogger: DiagnosticLogger
     private var bleObservationTasks: [Task<Void, Never>] = []
+    private var runtimeSnapshotTask: Task<Void, Never>?
 
     // MARK: - Initialization
 
@@ -107,6 +128,7 @@ public final class SettingsViewModel: ObservableObject {
         keyStore: any AuthKeyStoring = KeychainAuthKeyStore(),
         syncCoordinator: SyncCoordinator? = nil,
         inferenceService: LLMInferenceService? = nil,
+        modelDownloadManager: ModelDownloadManager = ModelDownloadManager(),
         diagnosticLogger: DiagnosticLogger = .shared
     ) {
         self.database = database
@@ -114,6 +136,7 @@ public final class SettingsViewModel: ObservableObject {
         self.keyStore = keyStore
         self.syncCoordinator = syncCoordinator
         self.inferenceService = inferenceService
+        self.modelDownloadManager = modelDownloadManager
         self.diagnosticLogger = diagnosticLogger
     }
 
@@ -121,6 +144,7 @@ public final class SettingsViewModel: ObservableObject {
         for task in bleObservationTasks {
             task.cancel()
         }
+        runtimeSnapshotTask?.cancel()
     }
 
     // MARK: - Lifecycle & Data Loading
@@ -175,11 +199,37 @@ public final class SettingsViewModel: ObservableObject {
 
     public func loadAIStatus() async {
         guard let inferenceService else { return }
-        let status = await inferenceService.backendStatus()
-        self.aiModelTag = status.modelTag
-        self.aiBackendDisplayName = status.displayName
-        self.aiIsSimulated = status.isSimulated
-        self.aiIsLoaded = status.isLoaded
+        let snapshot = await inferenceService.activeRuntimeSnapshot()
+        applyRuntimeSnapshot(snapshot)
+    }
+
+    /// Subscribes to `LLMInferenceService.subscribeRuntimeSnapshots()` so Edge AI status stays
+    /// live-synced across Settings with zero app restart when models download, activate, or delete.
+    public func startObservingAIStatus() {
+        guard runtimeSnapshotTask == nil, let inferenceService else { return }
+        runtimeSnapshotTask = Task { [weak self] in
+            let stream = await inferenceService.subscribeRuntimeSnapshots()
+            for await snapshot in stream {
+                guard !Task.isCancelled else { break }
+                self?.applyRuntimeSnapshot(snapshot)
+            }
+        }
+    }
+
+    /// Cancels active Edge AI runtime snapshot subscription.
+    public func stopObservingAIStatus() {
+        runtimeSnapshotTask?.cancel()
+        runtimeSnapshotTask = nil
+    }
+
+    /// Applies an `EdgeAIRuntimeSnapshot` directly to published Settings AI status properties.
+    public func applyRuntimeSnapshot(_ snapshot: EdgeAIRuntimeSnapshot) {
+        self.aiIsSimulated = snapshot.isSimulated
+        self.aiModelTag = snapshot.modelTag
+        self.aiBackendDisplayName = snapshot.backendDisplayName
+        self.aiIsLoaded = snapshot.isLoaded
+        self.activeEdgeModelDescriptor = snapshot.activeModelDescriptor
+        self.isRuntimeCompiledWithLlamaCpp = snapshot.isRuntimeCompiledWithLlamaCpp
     }
 
     /// Prunes raw BLE packets older than `olderThanDays`, refreshes DB stats, and reports the result.

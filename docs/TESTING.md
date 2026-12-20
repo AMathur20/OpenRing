@@ -1,8 +1,8 @@
 # Testing & Verification Guide
 
-OpenRing ships with **144 Swift Testing tests across 5 SwiftPM test targets (9 suites)** plus a **58-test standalone `TestRunner`** — all hermetic, zero-network, and Keychain-isolated (`InMemoryAuthKeyStore`). Every build and test suite compiles and passes with **0 errors and 0 warnings** on **both** Apple Command Line Tools (`Swift 6.1.2` / Xcode 16) and Xcode 27.3 (`Swift 6.4.4`).
+OpenRing ships with **152 Swift Testing tests across 5 SwiftPM test targets (9 suites)** plus a **58-test standalone `TestRunner`** — all hermetic, zero-network, and Keychain-isolated (`InMemoryAuthKeyStore`). Every build and test suite compiles and passes with **0 errors and 0 warnings** on **both** Apple Command Line Tools (`Swift 6.1.2` / Xcode 16) and Xcode 27.3 (`Swift 6.4.4`).
 
-This guide covers automated tests, virtual BLE mock testing (`MockRunner`), CI verification, and physical iPhone + Oura Ring Gen 3 sideloading & pairing.
+This guide covers automated tests, virtual BLE mock testing (`MockRunner`), local project hygiene verification, and physical iPhone + Oura Ring Gen 3 sideloading & pairing.
 
 ---
 
@@ -10,25 +10,25 @@ This guide covers automated tests, virtual BLE mock testing (`MockRunner`), CI v
 
 * macOS 14.0+
 * Swift 6.0+ (**verified on Apple CLT Swift `6.1.2` and Xcode 27.3 / Swift `6.4.4`**)
-* **No `.gguf` download required** to build, test, or deploy OpenRing on macOS or iOS.
+* **No `.gguf` download required** to build, test, or deploy OpenRing on macOS or iOS (`swift test` resolves the official `ggml-org/llama.cpp` `b13556` `llama.xcframework` binary target once via SwiftPM; the runtime ships `ios-arm64` + `macos-arm64_x86_64` slices, so Xcode app runs target a **physical iPhone `ios-arm64`** or macOS).
 
 ---
 
-## Automated Test Suite Overview (`v0.3.3`)
+## Automated Test Suite Overview (`v0.4`)
 
 | Target / Runner | Suites | Tests | Coverage Highlights |
 | :--- | :-: | :-: | :--- |
 | [`OpenRingCoreTests`](../Tests/OpenRingCoreTests) | 5 | **64** | Packet framing, FIFO BLE notification pump & GATT error handling, AES-128-ECB PKCS#7, `0x5A` MSB-first 30s & `0x76` bedtime decoding, `0x58` 7-byte sleep contributors, `0x6A`/`0x72`/`0x60`/`0x75`, adjacent-pair rMSSD, `DEC-024` `ScoreTier`/`SleepContributors`/`ReadinessContributors`/`updateEMA60d` |
 | [`OpenRingMockTests`](../Tests/OpenRingMockTests) | 1 | **10** | MTU-chunked FIFO notifications, odd Gen 3 response opcodes (`0x0D`/`0x09`/`0x11`/`0x13`/`0x25`), today-anchored `0x42` stream, 4-stage packing |
 | [`OpenRingStorageTests`](../Tests/OpenRingStorageTests) | 1 | **36** | SQLite WAL `v1`/`v2`/`v3`/`v4_dec024_scoring_v2` migrations, contributor JSON persistence, Recovery Index hammock vs. downward-slope, 14d vs. 60d EMA cascade, `0x58` metadata, `0x5A`+`0x76` bedtime-anchored hypnograms, `0x80` `|diff| <= 300 ms` filter, lossless reprocess, 30-day query benchmark (`< 1 ms`) |
-| [`OpenRingAITests`](../Tests/OpenRingAITests) | 1 | **11** | Foreground Jetsam gate, `isBusy` throw/cancel recovery, `DEC-024` prompt enrichment & `v4` column preservation on AI commit |
-| [`OpenRingUITests`](../Tests/OpenRingUITests) | 1 | **23** | `OpenRingVersion` (`0.3.3` / `v0.3.3`), `TrendRange` date domains (`7d`/`14d`/`30d`), all-4-stage sleep percentages, `OvernightDataSource` (`Raw Sensors` vs. `Ring Burst`), `ScoreTier` & contributor ViewModel hydration, unified sync+battery, `.txt` Raw Inspector export, `°F`/`°C` |
-| **SwiftPM Total (`swift test`)** | **9** | **144** | **0 errors, 0 warnings** on Swift `6.1.2` & Swift `6.4.4` |
-| [`TestRunner`](../Tests/TestRunner/main.swift) | 11 sections | **58** | Consolidated end-to-end Swift 6 runner (`expect()`/`fail()`, `DEC-024` contributors & `ScoreTier`, `InMemoryAuthKeyStore`) |
+| [`OpenRingAITests`](../Tests/OpenRingAITests) | 1 | **16** | Linked with real `llama.xcframework` `b13556`; `EdgeModelCatalog` RAM recommendation, `ModelDownloadManager` streaming SHA-256 pass/tamper-reject + `isExcludedFromBackup` + delete/select, `PromptBuilder` Qwen3 `/no_think` & `stripThinkingTags`, `LLMInferenceService` dynamic Mock fallback & backend switching, `v4` column preservation, foreground Jetsam gate |
+| [`OpenRingUITests`](../Tests/OpenRingUITests) | 1 | **26** | `OpenRingVersion` (`0.4.0` / `v0.4`), `TypewriterTextCard.parseCoachingSections` (inline/multi-line headings), live Edge AI runtime snapshot observation & `EdgeModelCatalog` integration, `TrendRange` date domains (`7d`/`14d`/`30d`), all-4-stage sleep percentages, `OvernightDataSource` (`Raw Sensors` vs. `Ring Burst`), `ScoreTier` & contributor ViewModel hydration, unified sync+battery, `.txt` Raw Inspector export, `°F`/`°C` |
+| **SwiftPM Total (`swift test`)** | **9** | **152** | **0 errors, 0 warnings** on Swift `6.1.2` & Swift `6.4.4` |
+| [`TestRunner`](../Tests/TestRunner/main.swift) | 11 sections | **58** | Consolidated end-to-end Swift 6 runner (`expect()`/`fail()`, Qwen3 `/no_think` & `.llama3` prompts, `DEC-024` contributors & `ScoreTier`, `InMemoryAuthKeyStore`) |
 
 ---
 
-## 1. Run SwiftPM Tests (`swift test` — 144 Tests)
+## 1. Run SwiftPM Tests (`swift test` — 152 Tests)
 
 Run the full Swift Testing suite from the repository root:
 
@@ -121,13 +121,25 @@ DYLD_LIBRARY_PATH=.build .build/openring-mock
 
 ---
 
-## 4. Continuous Integration & Project Hygiene
+## 4. Local Verification & Project Hygiene
 
-GitHub Actions CI ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) runs on `macos-15` for every push and PR:
-1. **Repo Hygiene Guards:** Rejects committed personal `DEVELOPMENT_TEAM` values, `*.gguf` model weights, and `*.pkg` installers.
-2. **Manifest & Project Lint:** Validates [`Package.swift`](../Package.swift), [`Sources/OpenRingApp/Info.plist`](../Sources/OpenRingApp/Info.plist), `OpenRing.xcodeproj/project.pbxproj` (`plutil -lint`), and `OpenRing.xcscheme` (`xmllint --noout`).
-3. **Full Swift Testing Suite:** Executes `swift test` (**144/144**).
-4. **iOS Simulator Build:** Runs `xcodebuild` (`CODE_SIGNING_ALLOWED=NO`) to verify clean iOS app compilation.
+Before tagging a release or pushing changes, run OpenRing's local verification and repository hygiene checks on macOS:
+1. **Repo Hygiene Guards:** Keep personal `DEVELOPMENT_TEAM` values, `*.gguf` model weights, and `*.pkg` installers out of git commits.
+2. **Manifest & Project Lint:**
+   ```bash
+   swift package dump-package > /dev/null
+   plutil -lint Sources/OpenRingApp/Info.plist
+   plutil -lint OpenRing.xcodeproj/project.pbxproj
+   xmllint --noout OpenRing.xcodeproj/xcshareddata/xcschemes/OpenRing.xcscheme
+   bash -n scripts/download_model.sh
+   ```
+3. **Full Dual-Toolchain Swift Testing Suite:** Execute `swift test` (**152/152**, linking `llama.xcframework` `b13556`) on both Apple CLT Swift `6.1.2` and Xcode 27.3 / Swift `6.4.4`, plus standalone `Tests/TestRunner/main.swift` (**58/58**).
+4. **iOS Device Build (`ios-arm64`):**
+   ```bash
+   xcodebuild -project OpenRing.xcodeproj -scheme OpenRing \
+     -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
+   ```
+   *(Matches upstream `ggml-org/llama.cpp` `b13556`'s `ios-arm64` + `macos-arm64_x86_64` slices.)*
 
 ---
 
@@ -135,8 +147,8 @@ GitHub Actions CI ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) ru
 
 ### 5.1 Build & Deploy to iPhone (Xcode Sideload)
 1. **Enable iOS Developer Mode:** On your iPhone, go to **Settings → Privacy & Security → Developer Mode**, toggle it ON, and restart if prompted.
-2. **Sign & Run in Xcode:** Open [`OpenRing.xcodeproj`](../OpenRing.xcodeproj), select the **`OpenRing`** target → **Signing & Capabilities**, check **Automatically manage signing**, and select your Apple ID / Personal Team *(keep personal `DEVELOPMENT_TEAM` changes uncommitted; CI rejects committed team IDs)*.
-3. Connect your iPhone via USB, select it as the run destination, and press **`Cmd+R`**. **No `.gguf` download is required** to build or launch `v0.3.3`. *(If prompted on first launch, trust your developer certificate under iPhone **Settings → General → VPN & Device Management**.)*
+2. **Sign & Run in Xcode:** Open [`OpenRing.xcodeproj`](../OpenRing.xcodeproj), select the **`OpenRing`** target → **Signing & Capabilities**, check **Automatically manage signing**, and select your Apple ID / Personal Team *(keep personal `DEVELOPMENT_TEAM` changes uncommitted)*.
+3. Connect your physical iPhone (`ios-arm64`) via USB, select it as the run destination, and press **`Cmd+R`**. **No `.gguf` download is required** to build or launch `v0.4` (automatic `MockInferenceBackend` fallback is active until you opt in to downloading a Qwen3 model). *(If prompted on first launch, trust your developer certificate under iPhone **Settings → General → VPN & Device Management**.)*
 
 ### 5.2 Re-Pairing a Ring Previously Used with the Official Oura App
 If your Gen 3 ring is still bonded to the official Oura app, iOS CoreBluetooth can reject reads/writes with **`CBError 14` (`peerRemovedPairingInformation`)** or auth failures (`inFactoryReset`):
@@ -156,3 +168,8 @@ If your Gen 3 ring is still bonded to the official Oura app, iOS CoreBluetooth c
 Open **Settings → Advanced Options → Diagnostics → View Local Diagnostic Logs & Raw Packets** to troubleshoot BLE connections or inspect firmware payloads completely offline:
 * **Subsystem Logs:** Filter timestamped entries by `BLEEngine`, `SyncCoordinator`, `DatabaseService`, `LLMInferenceService`, or `OpenRingApp`, with one-tap **Copy Logs** / **Share**.
 * **Raw Event Tag Inspector:** Lists every observed firmware packet tag (decoded vs. `.raw` archival tags) with counts and **Copy Report** / **Share** (`.txt`) export for hardware triage.
+
+### 5.5 Optional On-Device Qwen3 Edge AI Verification (`v0.4`)
+1. Open **Settings → Edge AI Engine** (`EdgeAIManagerView`) to inspect your device's physical RAM and recommended Apache 2.0 tier (**Qwen3 4B Standard ~2.50 GB** for 8 GB+ RAM, or **Qwen3 1.7B Compact ~1.11 GB** for 4–6 GB RAM).
+2. Tap **Download** to stream the pinned `.gguf` over HTTPS into `Application Support/openring/models/` (`isExcludedFromBackup = true`) with automatic streaming `CryptoKit.SHA256` verification — confirm the model card updates to green **`SHA-256 Verified`** with the copyable 64-character pinned digest.
+3. Swipe or tap to **Tab 3: Recovery** (no app restart needed) — confirm the coaching card displays the emerald **`Metal GPU · Offline`** badge (with no redundant header box) and tap **Generate** to verify streamed synthesis rendered into 3 icon-headed sections (`Autonomic Load`, `Sleep Architecture`, `Actionable Recovery Protocol`). You can switch back to **Simulated Fallback** or **Delete** the model anytime in **Settings → Edge AI Engine**.

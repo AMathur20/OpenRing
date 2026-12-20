@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import CryptoKit
 @testable import OpenRingAI
 @testable import OpenRingCore
 @testable import OpenRingStorage
@@ -71,6 +72,103 @@ private actor CapturingBackend: InferenceBackend {
     }
 }
 
+/// Backend that emits `<think>...</think>` reasoning tags before visible text to test sanitization before persistence.
+private actor ThinkingEmittingBackend: InferenceBackend {
+    var isLoaded: Bool = true
+    nonisolated let modelTag: String = "test-thinking-v1"
+    nonisolated let isSimulated: Bool = true
+    nonisolated let backendDisplayName: String = "Test Thinking Backend"
+
+    func loadModel(at path: String) async throws { isLoaded = true }
+    func unloadModel() async { isLoaded = false }
+
+    func generate(prompt: String, maxTokens: Int) async throws -> AsyncStream<String> {
+        AsyncStream { continuation in
+            continuation.yield("<think>\nHidden internal reasoning.\n</think>\n\n")
+            continuation.yield("Clean recovery advice.")
+            continuation.finish()
+        }
+    }
+}
+
+/// Deterministic offline `ModelDownloading` mock writing controlled payload bytes and progress callbacks.
+private final class MockModelDownloader: ModelDownloading, @unchecked Sendable {
+    let payload: Data
+    let progressChunks: Int
+    let errorToThrow: Error?
+
+    init(payload: Data, progressChunks: Int = 4, errorToThrow: Error? = nil) {
+        self.payload = payload
+        self.progressChunks = max(1, progressChunks)
+        self.errorToThrow = errorToThrow
+    }
+
+    func download(
+        from url: URL,
+        to destinationURL: URL,
+        onProgress: @escaping @Sendable (_ bytesWritten: Int64, _ totalBytes: Int64) -> Void
+    ) async throws {
+        if let errorToThrow {
+            throw errorToThrow
+        }
+        let total = Int64(payload.count)
+        let chunkSize = max(1, payload.count / progressChunks)
+        var written: Int64 = 0
+        while written < total {
+            written = min(total, written + Int64(chunkSize))
+            onProgress(written, total)
+        }
+        try FileManager.default.createDirectory(
+            at: destinationURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try payload.write(to: destinationURL, options: .atomic)
+    }
+}
+
+private func sha256Hex(of data: Data) -> String {
+    SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+}
+
+private final class ExcludedURLRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var urls: [URL] = []
+
+    func record(_ url: URL) {
+        lock.lock()
+        urls.append(url.standardizedFileURL)
+        lock.unlock()
+    }
+
+    func snapshot() -> [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return urls
+    }
+}
+
+private actor CallbackRecorder {
+    private(set) var events: [(modelId: String?, path: String?)] = []
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func record(descriptor: EdgeModelDescriptor?, fileURL: URL?) {
+        events.append((descriptor?.id, fileURL?.path))
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending {
+            waiter.resume()
+        }
+    }
+
+    func waitForCount(_ target: Int) async {
+        while events.count < target {
+            await withCheckedContinuation { cont in
+                waiters.append(cont)
+            }
+        }
+    }
+}
+
 // MARK: - Helper for Timezone-Safe Local Dates
 
 private func localEpochMs(year: Int, month: Int, day: Int, hour: Int, minute: Int = 0) -> Int64 {
@@ -121,8 +219,9 @@ struct OpenRingAITests {
         let prompt = PromptBuilder.buildPrompt(evaluation: eval, episode: episode)
 
         #expect(PromptBuilder.validatePromptStructure(prompt))
-        #expect(prompt.hasPrefix("\(PromptBuilder.bosToken)\(PromptBuilder.startHeaderToken)system\(PromptBuilder.endHeaderToken)"))
-        #expect(prompt.contains("\(PromptBuilder.startHeaderToken)assistant\(PromptBuilder.endHeaderToken)"))
+        #expect(prompt.hasPrefix("\(PromptBuilder.imStartToken)system\n"))
+        #expect(prompt.contains("Generate recovery synthesis. /no_think\(PromptBuilder.imEndToken)"))
+        #expect(prompt.contains("\(PromptBuilder.imStartToken)assistant\n\(PromptBuilder.thinkOpenToken)\n\n\(PromptBuilder.thinkCloseToken)"))
         #expect(prompt.contains("| Resting Heart Rate (RHR) | 58 bpm | 52 bpm | Elevated (+6 bpm) |"))
         #expect(prompt.contains("| HRV (rMSSD) | 44 ms | 65 ms | Suppressed (-32.3%) |"))
         #expect(prompt.contains("| Total Sleep Duration | 7h 16m | 7h 00m (Target) | Optimal (+16m) |"))
@@ -132,6 +231,12 @@ struct OpenRingAITests {
         #expect(prompt.contains("| Thermal Deviation | +0.55 C | 0.00 C | Elevated (Strain) |"))
         #expect(prompt.contains("| Readiness Index | 62 / 100 | 85 / 100 | Moderate Recovery |"))
         #expect(prompt.contains("| Sleep Score | 74 / 100 | 85 / 100 | Good Rest |"))
+
+        // Legacy Llama-3.2 format remains supported and validated
+        let llama3Prompt = PromptBuilder.buildPrompt(evaluation: eval, episode: episode, format: .llama3)
+        #expect(PromptBuilder.validatePromptStructure(llama3Prompt))
+        #expect(llama3Prompt.hasPrefix("\(PromptBuilder.bosToken)\(PromptBuilder.startHeaderToken)system\(PromptBuilder.endHeaderToken)"))
+        #expect(llama3Prompt.contains("\(PromptBuilder.startHeaderToken)assistant\(PromptBuilder.endHeaderToken)"))
     }
 
     @Test("PromptBuilder guards nil SleepEpisodeRecord gracefully without 0h 0m or Deficit (-420m)")
@@ -162,13 +267,17 @@ struct OpenRingAITests {
         #expect(prompt.contains("| Sleep Score | 84 / 100 | 85 / 100 | Good Rest |"))
     }
 
-    @Test("PromptBuilder system prompt enforces non-diagnostic constraints and 3-paragraph format")
+    @Test("PromptBuilder system prompt enforces non-diagnostic constraints and 3-section formatted headings")
     func testSystemPromptConstraints() {
         let systemPrompt = PromptBuilder.systemPrompt
         #expect(systemPrompt.contains("without diagnostic claims or clinical hedging"))
         #expect(systemPrompt.contains("1. Autonomic Load"))
         #expect(systemPrompt.contains("2. Sleep Architecture"))
         #expect(systemPrompt.contains("3. Actionable Recovery Protocol"))
+        #expect(systemPrompt.contains("**Autonomic Load**"))
+        #expect(systemPrompt.contains("**Sleep Architecture**"))
+        #expect(systemPrompt.contains("**Actionable Recovery Protocol**"))
+        #expect(systemPrompt.contains("blank line"))
         #expect(systemPrompt.contains("under 140 words"))
     }
 
@@ -179,7 +288,7 @@ struct OpenRingAITests {
         let backend = MockInferenceBackend(isLoadedInitially: false)
         #expect(backend.isSimulated == true)
         #expect(backend.modelTag == "simulated-mock-v0.1")
-        #expect(backend.backendDisplayName == "Simulated AI (Mock Backend — On-Device llama.cpp Deferred)")
+        #expect(backend.backendDisplayName == "Simulated AI (Offline Fallback)")
         #expect(await backend.isLoaded == false)
 
         // Generate before load must fail
@@ -229,14 +338,21 @@ struct OpenRingAITests {
         #expect(await backend.isLoaded == false)
     }
 
-    @Test("LlamaCppBackend honestly reports Phase 6B stub status and validates nonexistent GGUF paths")
-    func testLlamaCppBackendStubMetadataAndValidation() async {
+    @Test("LlamaCppBackend reports compile-time runtime status and validates nonexistent and non-GGUF files")
+    func testLlamaCppBackendStubMetadataAndValidation() async throws {
         let backend = LlamaCppBackend()
-        #expect(backend.isSimulated == true)
-        #expect(backend.modelTag == "Llama-3.2-3B-Instruct-Q4_K_M")
-        #expect(backend.backendDisplayName == "LlamaCppBackend Stub (llama.cpp Runtime Pending Phase 6B)")
+        #expect(backend.isSimulated == !LlamaCppBackend.isRuntimeCompiledWithLlamaCpp)
+        #expect(backend.modelTag == EdgeModelCatalog.qwen3Standard.modelTag)
         #expect(await backend.isLoaded == false)
 
+        if LlamaCppBackend.isRuntimeCompiledWithLlamaCpp {
+            #expect(backend.backendDisplayName.contains("On-Device AI"))
+            #expect(backend.backendDisplayName.contains("Metal"))
+        } else {
+            #expect(backend.backendDisplayName.contains("Fallback"))
+        }
+
+        // 1. Nonexistent path throws modelLoadFailed
         do {
             try await backend.loadModel(at: "/nonexistent/openring/model.gguf")
             Issue.record("Expected modelLoadFailed for nonexistent file")
@@ -248,6 +364,23 @@ struct OpenRingAITests {
             }
         } catch {
             Issue.record("Unexpected error: \(error)")
+        }
+
+        // 2. Existing file without GGUF magic header throws modelLoadFailed before calling C runtime
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openring-invalid-\(UUID().uuidString).gguf")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        try Data("NOT_A_GGUF_FILE".utf8).write(to: tempURL)
+
+        do {
+            try await backend.loadModel(at: tempURL.path)
+            Issue.record("Expected modelLoadFailed for invalid GGUF magic header")
+        } catch let error as InferenceError {
+            if case .modelLoadFailed(let msg) = error {
+                #expect(msg.contains("Invalid GGUF file header"))
+            } else {
+                Issue.record("Unexpected InferenceError: \(error)")
+            }
         }
     }
 
@@ -262,7 +395,7 @@ struct OpenRingAITests {
 
         let beforeLoad = await service.backendStatus()
         #expect(beforeLoad.modelTag == "simulated-mock-v0.1")
-        #expect(beforeLoad.displayName == "Simulated AI (Mock Backend — On-Device llama.cpp Deferred)")
+        #expect(beforeLoad.displayName == "Simulated AI (Offline Fallback)")
         #expect(beforeLoad.isSimulated == true)
         #expect(beforeLoad.isLoaded == false)
 
@@ -573,5 +706,269 @@ struct OpenRingAITests {
         #expect(persisted.recoveryIndexHours == 6.4)
         #expect(persisted.sleepContributors == sleepContrib)
         #expect(persisted.readinessContributors == readinessContrib)
+    }
+
+    // MARK: - Phase 6B Edge AI Tests (Catalog, Download Manager, Thinking Filter, Dynamic Switching)
+
+    @Test("EdgeModelCatalog pins Apache 2.0 Qwen3 SHA-256 metadata and recommends tier by physical RAM")
+    func testEdgeModelCatalogMetadataAndRAMRecommendation() {
+        #expect(EdgeModelCatalog.allModels.count == 2)
+        #expect(EdgeModelCatalog.model(id: "qwen3-1.7b-q4_k_m") == EdgeModelCatalog.qwen3Compact)
+        #expect(EdgeModelCatalog.model(id: "qwen3-4b-q4_k_m") == EdgeModelCatalog.qwen3Standard)
+        #expect(EdgeModelCatalog.model(id: "unknown-id") == nil)
+
+        #expect(EdgeModelCatalog.qwen3Compact.expectedFileSizeBytes == 1_107_409_472)
+        #expect(EdgeModelCatalog.qwen3Compact.sha256Hex == "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897")
+        #expect(EdgeModelCatalog.qwen3Compact.license == "Apache 2.0")
+        #expect(EdgeModelCatalog.qwen3Compact.downloadURL.absoluteString.contains("d7f544eead698dbd1f15126ef60b45a1e1933222"))
+
+        #expect(EdgeModelCatalog.qwen3Standard.expectedFileSizeBytes == 2_497_281_312)
+        #expect(EdgeModelCatalog.qwen3Standard.sha256Hex == "f6f851777709861056efcdad3af01da38b31223a3ba26e61a4f8bf3a2195813a")
+        #expect(EdgeModelCatalog.qwen3Standard.license == "Apache 2.0")
+        #expect(EdgeModelCatalog.qwen3Standard.downloadURL.absoluteString.contains("22c9fc8a8c7700b76a1789366280a6a5a1ad1120"))
+
+        // RAM tier recommendations
+        #expect(EdgeModelCatalog.recommendedModel(physicalMemoryBytes: 4_000_000_000) == EdgeModelCatalog.qwen3Compact)
+        #expect(EdgeModelCatalog.recommendedModel(physicalMemoryBytes: 6_000_000_000) == EdgeModelCatalog.qwen3Compact)
+        #expect(EdgeModelCatalog.recommendedModel(physicalMemoryBytes: 7_499_999_999) == EdgeModelCatalog.qwen3Compact)
+        #expect(EdgeModelCatalog.recommendedModel(physicalMemoryBytes: 7_500_000_000) == EdgeModelCatalog.qwen3Standard)
+        #expect(EdgeModelCatalog.recommendedModel(physicalMemoryBytes: 8_589_934_592) == EdgeModelCatalog.qwen3Standard)
+        #expect(EdgeModelCatalog.recommendedModel(physicalMemoryBytes: 17_179_869_184) == EdgeModelCatalog.qwen3Standard)
+    }
+
+    @Test("PromptBuilder.stripThinkingTags and ThinkingTagStreamFilter suppress <think> blocks cleanly")
+    func testStripThinkingTagsAndStreamFilter() {
+        #expect(PromptBuilder.stripThinkingTags("<think>internal</think>\n\nActual synthesis.") == "Actual synthesis.")
+        #expect(PromptBuilder.stripThinkingTags("<think>\nline 1\nline 2\n</think>\n\nParagraph 1.") == "Paragraph 1.")
+        #expect(PromptBuilder.stripThinkingTags("Prefix <think>unclosed reasoning tail") == "Prefix")
+        #expect(PromptBuilder.stripThinkingTags("No tags here.") == "No tags here.")
+
+        var filter = ThinkingTagStreamFilter()
+        let chunks = ["<th", "ink>hidden ", "thoughts</th", "ink>\n\n", "Autonomic ", "load is optimal."]
+        var streamed = ""
+        for chunk in chunks {
+            streamed.append(filter.append(chunk))
+        }
+        streamed.append(filter.flush())
+        #expect(streamed == "Autonomic load is optimal.")
+    }
+
+    @Test("ModelDownloadManager streams, verifies SHA-256, sets iCloud backup exclusion, switches, and deletes")
+    @MainActor
+    func testModelDownloadManagerLifecycleAndVerification() async throws {
+        let suiteName = "org.openring.test.modelmgr.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openring-models-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        var payload = Data([0x47, 0x47, 0x55, 0x46]) // "GGUF" magic
+        payload.append(Data(repeating: 0x2A, count: 65_532))
+        let digest = sha256Hex(of: payload)
+
+        let descriptor = EdgeModelDescriptor(
+            id: "test-qwen3-compact",
+            tier: .compact,
+            displayName: "Test Qwen3",
+            modelTag: "Qwen3-Test-Q4_K_M",
+            fileName: "Qwen3-Test-Q4_K_M.gguf",
+            downloadURL: URL(string: "https://example.invalid/Qwen3-Test-Q4_K_M.gguf")!,
+            expectedFileSizeBytes: Int64(payload.count),
+            sha256Hex: digest,
+            license: "Apache 2.0",
+            recommendedMinMemoryGB: 4,
+            summary: "Test descriptor"
+        )
+
+        let excludedRecorder = ExcludedURLRecorder()
+        let mockDownloader = MockModelDownloader(payload: payload, progressChunks: 4)
+        let manager = ModelDownloadManager(
+            catalog: [descriptor],
+            modelsDirectory: tempDir,
+            userDefaults: defaults,
+            activeModelDefaultsKey: "test.activeModelId",
+            downloader: mockDownloader,
+            backupExcluder: { url in
+                try ModelDownloadManager.applyBackupExclusion(to: url)
+                excludedRecorder.record(url)
+            },
+            logger: DiagnosticLogger(capacity: 50)
+        )
+
+        let recorder = CallbackRecorder()
+        manager.onActiveModelChanged = { desc, url in
+            await recorder.record(descriptor: desc, fileURL: url)
+        }
+
+        #expect(manager.state(for: descriptor.id) == .notDownloaded)
+        #expect(manager.activeModelId == nil)
+
+        manager.startDownload(for: descriptor)
+        await manager.waitForDownload(modelId: descriptor.id)
+
+        // Verify downloaded state, auto-selection, and backup exclusion calls
+        let expectedURL = manager.localFileURL(for: descriptor)
+        #expect(manager.state(for: descriptor.id) == .downloaded(fileURL: expectedURL, fileSizeBytes: Int64(payload.count)))
+        #expect(manager.activeModelId == descriptor.id)
+        #expect(manager.totalDownloadedBytes == Int64(payload.count))
+        #expect(FileManager.default.fileExists(atPath: expectedURL.path))
+
+        let excludedURLs = excludedRecorder.snapshot()
+        #expect(excludedURLs.contains(tempDir.standardizedFileURL))
+        #expect(excludedURLs.contains(expectedURL.standardizedFileURL))
+
+        await recorder.waitForCount(1)
+        let firstEvent = await recorder.events[0]
+        #expect(firstEvent.modelId == descriptor.id)
+        #expect(firstEvent.path == expectedURL.path)
+
+        // Explicit fallback to Simulated Mock (nil)
+        manager.selectModel(id: nil)
+        #expect(manager.activeModelId == nil)
+        await recorder.waitForCount(2)
+        #expect((await recorder.events[1]).modelId == nil)
+
+        // Re-select and delete -> must clean disk and revert to nil
+        manager.selectModel(id: descriptor.id)
+        await recorder.waitForCount(3)
+        try manager.deleteModel(descriptor)
+        #expect(manager.state(for: descriptor.id) == .notDownloaded)
+        #expect(manager.activeModelId == nil)
+        #expect(!FileManager.default.fileExists(atPath: expectedURL.path))
+        await recorder.waitForCount(4)
+        #expect((await recorder.events[3]).modelId == nil)
+    }
+
+    @Test("ModelDownloadManager rejects tampered SHA-256 payload and removes .part file")
+    @MainActor
+    func testModelDownloadManagerRejectsTamperedSHA256() async throws {
+        let suiteName = "org.openring.test.tamper.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openring-tamper-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let expectedPayload = Data(repeating: 0x11, count: 16_384)
+        var tamperedPayload = expectedPayload
+        tamperedPayload[1024] = 0xFF // flip 1 byte while keeping identical size
+
+        let descriptor = EdgeModelDescriptor(
+            id: "test-tampered",
+            tier: .compact,
+            displayName: "Tampered Test",
+            modelTag: "Tampered-Q4_K_M",
+            fileName: "Tampered-Q4_K_M.gguf",
+            downloadURL: URL(string: "https://example.invalid/Tampered.gguf")!,
+            expectedFileSizeBytes: Int64(expectedPayload.count),
+            sha256Hex: sha256Hex(of: expectedPayload),
+            license: "Apache 2.0",
+            recommendedMinMemoryGB: 4,
+            summary: "Tamper test"
+        )
+
+        let manager = ModelDownloadManager(
+            catalog: [descriptor],
+            modelsDirectory: tempDir,
+            userDefaults: defaults,
+            activeModelDefaultsKey: "test.activeModelId",
+            downloader: MockModelDownloader(payload: tamperedPayload),
+            logger: DiagnosticLogger(capacity: 50)
+        )
+
+        manager.startDownload(for: descriptor)
+        await manager.waitForDownload(modelId: descriptor.id)
+
+        if case .failed(let message) = manager.state(for: descriptor.id) {
+            #expect(message.contains("SHA-256"))
+        } else {
+            Issue.record("Expected .failed state on SHA-256 mismatch, got \(manager.state(for: descriptor.id))")
+        }
+
+        let targetURL = manager.localFileURL(for: descriptor)
+        let partURL = tempDir.appendingPathComponent("\(descriptor.fileName).part")
+        #expect(!FileManager.default.fileExists(atPath: targetURL.path))
+        #expect(!FileManager.default.fileExists(atPath: partURL.path))
+        #expect(manager.activeModelId == nil)
+    }
+
+    @Test("LLMInferenceService supports dynamic zero-restart model switching, runtime snapshots, thinking sanitization, and background cancellation")
+    func testDynamicModelSwitchingSnapshotsAndBackgroundCancellation() async throws {
+        let db = try DatabaseService(inMemory: true)
+        let evalDate = "2026-12-20"
+        try await db.saveDailyEvaluation(
+            DailyEvaluationRecord(
+                evaluationDate: evalDate,
+                readinessScore: 88,
+                sleepScore: 90,
+                rhrBaseline: 51.0,
+                hrvBaseline: 66.0,
+                generatedAt: 1000
+            )
+        )
+
+        // Part A: Thinking tag sanitization on persistence
+        let thinkingService = LLMInferenceService(
+            backend: ThinkingEmittingBackend(),
+            database: db,
+            isForeground: true
+        )
+        let thinkingStream = try await thinkingService.synthesizeDailyRecovery(for: evalDate)
+        for await _ in thinkingStream {}
+        let sanitizedEval = try #require(try await db.fetchDailyEvaluation(for: evalDate))
+        #expect(sanitizedEval.aiSynthesisMarkdown == "Clean recovery advice.")
+        #expect(!(sanitizedEval.aiSynthesisMarkdown?.contains("<think>") ?? true))
+
+        // Part B: Dynamic zero-restart switching + runtimeSnapshots observation
+        let mockBackend = MockInferenceBackend(isLoadedInitially: true)
+        let logger = DiagnosticLogger(capacity: 50)
+        let service = LLMInferenceService(backend: mockBackend, database: db, isForeground: true, logger: logger)
+
+        let initialSnap = await service.activeRuntimeSnapshot()
+        #expect(initialSnap.isSimulated == true)
+        #expect(initialSnap.activeModelDescriptor == nil)
+        #expect(initialSnap.isRuntimeCompiledWithLlamaCpp == LlamaCppBackend.isRuntimeCompiledWithLlamaCpp)
+
+        let tempGGUF = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openring-switch-\(UUID().uuidString).gguf")
+        defer { try? FileManager.default.removeItem(at: tempGGUF) }
+        try Data([0x47, 0x47, 0x55, 0x46, 0x03, 0x00, 0x00, 0x00]).write(to: tempGGUF)
+
+        await service.configureActiveModel(descriptor: EdgeModelCatalog.qwen3Compact, fileURL: tempGGUF)
+        let switchedSnap = await service.activeRuntimeSnapshot()
+        if LlamaCppBackend.isRuntimeCompiledWithLlamaCpp {
+            #expect(switchedSnap.isSimulated == false)
+            #expect(switchedSnap.modelTag == EdgeModelCatalog.qwen3Compact.modelTag)
+            #expect(switchedSnap.activeModelDescriptor == EdgeModelCatalog.qwen3Compact)
+            #expect(switchedSnap.isLoaded == false) // Lazy loaded on first foreground synthesis
+        } else {
+            #expect(switchedSnap.isSimulated == true)
+            #expect(switchedSnap.activeModelDescriptor == nil)
+        }
+
+        // Revert to simulated fallback without restart
+        await service.configureActiveModel(descriptor: nil, fileURL: nil)
+        let fallbackSnap = await service.activeRuntimeSnapshot()
+        #expect(fallbackSnap.isSimulated == true)
+        #expect(fallbackSnap.modelTag == "simulated-mock-v0.1")
+        #expect(fallbackSnap.activeModelDescriptor == nil)
+        #expect(fallbackSnap.isLoaded == true)
+
+        // Part C: Mid-stream background transition cancels active stream immediately
+        await mockBackend.setTokenDelay(nanoseconds: 25_000_000)
+        let stream = try await service.synthesizeDailyRecovery(for: evalDate)
+        var receivedTokens = 0
+        for await _ in stream {
+            receivedTokens += 1
+            if receivedTokens == 1 {
+                await service.setForeground(false)
+            }
+        }
+        #expect(receivedTokens >= 1)
+        #expect(receivedTokens < 10) // Cancelled well before full ~48-token simulated stream
+        #expect(await service.isBusy == false)
     }
 }

@@ -19,6 +19,7 @@ struct OpenRingApp: App {
         let syncCoordinator: SyncCoordinator
         let evaluationEngine: DailyEvaluationEngine
         let inferenceService: LLMInferenceService
+        let modelDownloadManager: ModelDownloadManager
     }
 
     @Environment(\.scenePhase) private var scenePhase
@@ -78,25 +79,30 @@ struct OpenRingApp: App {
                 logger: logger
             )
 
-            // 4. Initialize Honest Simulated Edge AI Backend (Phase 6B defers llama.cpp)
-            let backend = MockInferenceBackend(isLoadedInitially: true)
+            // 4. Initialize Edge AI Inference Service & On-Device Model Download Manager (Phase 6B: Qwen3 Metal + Mock Fallback)
+            let fallbackBackend = MockInferenceBackend(isLoadedInitially: true)
             let infService = LLMInferenceService(
-                backend: backend,
+                backend: fallbackBackend,
                 database: db,
                 isForeground: true,
                 logger: logger
             )
+            let downloadManager = ModelDownloadManager()
+            downloadManager.onActiveModelChanged = { [infService] descriptor, fileURL in
+                await infService.configureActiveModel(descriptor: descriptor, fileURL: fileURL)
+            }
 
             self.subsystem = CoreSubsystem(
                 database: db,
                 bleEngine: ble,
                 syncCoordinator: coordinator,
                 evaluationEngine: evalEngine,
-                inferenceService: infService
+                inferenceService: infService,
+                modelDownloadManager: downloadManager
             )
             self.databaseInitError = nil
 
-            logger.logAsync(.app, level: .info, "Initialized OpenRing v0.3.3 (0.3.3) with MockInferenceBackend")
+            logger.logAsync(.app, level: .info, "Initialized OpenRing v0.4 (0.4.0) with dynamic Edge AI runtime")
 
             // 5. Connect BLE event stream to SyncCoordinator immediately before BLE events arrive
             Task {
@@ -118,9 +124,15 @@ struct OpenRingApp: App {
                     inferenceService: subsystem.inferenceService,
                     syncCoordinator: subsystem.syncCoordinator,
                     keyStore: keyStore,
+                    modelDownloadManager: subsystem.modelDownloadManager,
                     diagnosticLogger: diagnosticLogger
                 )
                 .task {
+                    // Activate any previously downloaded Qwen3 GGUF model (or fall back seamlessly to MockInferenceBackend)
+                    await subsystem.inferenceService.configureActiveModel(
+                        descriptor: subsystem.modelDownloadManager.activeModelDescriptor(),
+                        fileURL: subsystem.modelDownloadManager.activeModelFileURL()
+                    )
                     // Initialize CBCentralManager on startup so iOS prompts for Bluetooth permission
                     await subsystem.bleEngine.start()
                     _ = await subsystem.bleEngine.reconnectLastRing()

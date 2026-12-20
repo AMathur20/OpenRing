@@ -18,7 +18,7 @@ public actor MockInferenceBackend: InferenceBackend {
         modelTag: String = "simulated-mock-v0.1",
         isLoadedInitially: Bool = false,
         tokenDelayNanos: UInt64 = 0,
-        backendDisplayName: String = "Simulated AI (Mock Backend — On-Device llama.cpp Deferred)"
+        backendDisplayName: String = "Simulated AI (Offline Fallback)"
     ) {
         self.modelTag = modelTag
         self.isLoaded = isLoadedInitially

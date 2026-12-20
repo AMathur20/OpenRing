@@ -1,10 +1,10 @@
-# OpenRing Roadmap: `v0.3.3` → `v1.0` (and `v2.0` / `v3.0`)
+# OpenRing Roadmap: `v0.4` → `v1.0` (and `v2.0` / `v3.0`)
 
-This roadmap synthesizes every requirement, bug, architectural gap, and release gate across `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`/`OpenRingApp`, `OpenRing.xcodeproj`, and the project docs ([`Implementation Plan.md`](Implementation%20Plan.md), [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md), [`Decisions Log.md`](Decisions%20Log.md), [`RELEASE_v0.3.3.md`](releases/RELEASE_v0.3.3.md), [`RELEASE_v0.3.2.md`](releases/RELEASE_v0.3.2.md)).
+This roadmap synthesizes every requirement, bug, architectural gap, and release gate across `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`/`OpenRingApp`, `OpenRing.xcodeproj`, and the project docs ([`Implementation Plan.md`](Implementation%20Plan.md), [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md), [`Decisions Log.md`](Decisions%20Log.md), [`RELEASE_v0.4.md`](releases/RELEASE_v0.4.md), [`RELEASE_v0.3.3.md`](releases/RELEASE_v0.3.3.md)).
 
 > [!TIP]
-> **Current Release (`v0.3.3` / `0.3.3`, build `8`) & Next Up (`v0.4` Phase 6B On-Device Edge AI):**
-> **[`v0.3.3`](https://github.com/AMathur20/OpenRing/releases/tag/v0.3.3)** polishes the Readiness and Sleep tabs on top of `v0.3.2`'s `DEC-024` scoring calibration — improving circular score gauge & tier spacing, fixing 7d / 14d / 30d trend chart window scaling (`TrendRange.dateDomain(endingAt:)`), displaying explicit percentages for all 4 sleep stages (`Deep`, `REM`, `Light`, `Awake`), and adding the shared **`OvernightSourceBadge`** pill distinguishing **`Raw Sensors`** from **`Ring Burst`** — verified with **144/144 Swift Testing tests across 9 suites (`64/10/36/11/23`)** + **58/58 `TestRunner` tests** (0 errors, 0 warnings on **both** Apple CLT Swift `6.1.2` / Xcode 16 and Xcode 27.3 / Swift `6.4.4`). **Next up is `v0.4` (Phase 6B): real `llama.cpp` + Apple Metal GPU inference** with the opt-in, RAM-recommended in-app `.gguf` downloader.
+> **Current Release (`v0.4` / `0.4.0`, build `9` — Phase 6B Edge AI) & Next Up (`v1.0` Production Sideload Release):**
+> **[`v0.4`](https://github.com/AMathur20/OpenRing/releases/tag/v0.4)** ships real on-device Metal GPU Edge AI via official `ggml-org/llama.cpp` **`b13556`** (`llama.xcframework`), paired with an explicit, user-triggered, SHA-256-verified in-app model downloader (`EdgeAIManagerView` with visible `SHA-256 Verified` digests) for Apache 2.0 **Qwen3-1.7B-Q4_K_M (`~1.11 GB`, Compact)** and **Qwen3-4B-Q4_K_M (`~2.50 GB`, Standard)** in `/no_think` mode, structured 3-section coaching cards, horizontal 4-tab swipe navigation, and zero-restart automatic `MockInferenceBackend` fallback (`DEC-025`) — verified with **152/152 Swift Testing tests across 9 suites (`64/10/36/16/26`)** + **58/58 `TestRunner` tests** (0 errors, 0 warnings on **both** Apple CLT Swift `6.1.2` / Xcode 16 and Xcode 27.3 / Swift `6.4.4`). **Next up is `v1.0` (Phase 8): Production Sideload Release** (background `willRestoreState` BLE sync, native `completeUnlessOpen` SQLite encryption, `AppIcon`, and formal zero-egress audit).
 
 ---
 
@@ -12,10 +12,9 @@ This roadmap synthesizes every requirement, bug, architectural gap, and release 
 
 ```mermaid
 flowchart LR
-    V0311["v0.3.1.1 (88c3a95)"] --> V032["v0.3.2 (8e1ca28)"]
-    V032 --> V033["v0.3.3 Current Release (UI Polish)"]
-    V033 --> V04["v0.4 Phase 6B On-Device Edge AI (Next)"]
-    V04 --> V10["v1.0 Production Sideload Release"]
+    V032["v0.3.2 (8e1ca28)"] --> V033["v0.3.3 (1eaf8f8)"]
+    V033 --> V04["v0.4 Current Release (Phase 6B Edge AI)"]
+    V04 --> V10["v1.0 Production Sideload Release (Next)"]
     V10 --> V20["v2.0 Model Updater, Steps & Workouts"]
     V20 --> V30["v3.0 Write to Apple Health (HealthKit)"]
 ```
@@ -53,7 +52,7 @@ flowchart LR
 ### 3. Test Consolidation, Keychain Isolation & CI (COMPLETED)
 - [x] **Keychain Isolation & Deterministic Fixtures:** Added `AuthKeyStoring` + `InMemoryAuthKeyStore` ([`KeychainAuthKeyStore.swift`](../Sources/OpenRingCore/Crypto/KeychainAuthKeyStore.swift)) so unit tests and `TestRunner` never touch the host macOS Keychain, and added deterministic `referenceDate`/`calendar` parameters to [`MockDataGenerator.swift`](../Sources/OpenRingMock/MockDataGenerator.swift).
 - [x] **Test Consolidation & Hardened `TestRunner`:** Ported all 7 unique `TestRunner` tests into SwiftPM (**113 Swift Testing tests across 9 suites**: `50/10/27/10/16`, incl. `testOpenRingVersionMetadata`) and replaced raw `assert()`/`fatalError()` in [`Tests/TestRunner/main.swift`](../Tests/TestRunner/main.swift) (**58 tests**) with throwing `expect()`/`fail()`.
-- [x] **GitHub Actions CI:** Added [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) (`macos-15`) running repo hygiene guards (rejecting committed `DEVELOPMENT_TEAM`, `*.gguf`, `*.pkg`), `Package.swift`/`pbxproj`/`xcscheme` lint, `swift test`, and iOS Simulator `xcodebuild` (`CODE_SIGNING_ALLOWED=NO`).
+- [x] **GitHub Actions CI *(historical; removed in `v0.4`)*:** Added `.github/workflows/ci.yml` (`macos-15`) running repo hygiene guards (rejecting committed `DEVELOPMENT_TEAM`, `*.gguf`, `*.pkg`), `Package.swift`/`pbxproj`/`xcscheme` lint, `swift test`, and iOS Simulator `xcodebuild` (`CODE_SIGNING_ALLOWED=NO`). Replaced by local dual-toolchain & Xcode verification in `v0.4` ([`TESTING.md`](TESTING.md#4-local-verification--project-hygiene)).
 
 ---
 
@@ -102,32 +101,32 @@ flowchart LR
 
 ---
 
-## Phase B.4 — `v0.3.3`: Readiness & Sleep UI Polish, Trend Window Scaling & Overnight Source Pill (SHIPPED — Current Release `0.3.3`, build `8`)
+## Phase B.4 — `v0.3.3`: Readiness & Sleep UI Polish, Trend Window Scaling & Overnight Source Pill (COMPLETED — `1eaf8f8`)
 - [x] **Gauge & Tier Breathing Room ([`ScoreGaugeView.swift`](../Sources/OpenRingUI/Components/ScoreGaugeView.swift), [`ReadinessDashboardView.swift`](../Sources/OpenRingUI/Views/ReadinessDashboardView.swift), [`SleepArchitectureView.swift`](../Sources/OpenRingUI/Views/SleepArchitectureView.swift)):** Contained circular stroke overhang (`lineWidth / 2`) and added vertical padding beneath score circles and tier pills on both Readiness and Sleep tabs.
 - [x] **Interactive 7d / 14d / 30d Trend Window Scaling ([`TrendChartsView.swift`](../Sources/OpenRingUI/Components/TrendChartsView.swift), [`DashboardViewModel.swift`](../Sources/OpenRingUI/ViewModels/DashboardViewModel.swift)):** Added `TrendRange.dateDomain(endingAt:)` + `.chartXScale(domain:)` with per-range X-axis strides (`2` / `3` / `7` days), active-window filtering, dynamic `"Last X days · N recorded"` subtitles, and smooth range animations (visibly rescales even with 1–2 nights recorded).
 - [x] **All-4-Stage Sleep Percentages ([`SleepArchitectureView.swift`](../Sources/OpenRingUI/Views/SleepArchitectureView.swift), [`SleepViewModel.swift`](../Sources/OpenRingUI/ViewModels/SleepViewModel.swift)):** Added a 4-chip percentage summary strip (`Deep`, `REM`, `Light`, `Awake`) below the hypnogram plus tinted `%` capsule pills on all 4 Stage Breakdown rows (`stagePercentage(for:)` against `totalTimeInBedSeconds`).
 - [x] **Overnight Data-Source Pill ([`OvernightSourceBadge.swift`](../Sources/OpenRingUI/Views/OvernightSourceBadge.swift)):** Added shared capsule pill with SF Symbols on both Readiness and Sleep distinguishing **`Raw Sensors`** (`waveform.path.ecg`) vs. **`Ring Burst`** (`checkmark.seal.fill`).
 - [x] **Expanded Verification Gate:** **144 Swift Testing tests across 9 suites (`64/10/36/11/23`)** + **58 standalone `TestRunner` tests**, 0 errors/0 warnings on both Swift `6.1.2` and Swift `6.4.4`.
-- [ ] **Optional Remaining Firmware Tags (Deferred to `v1.0` / as observed):** Structural decoding of `0x49`/`0x4C`/`0x4F` sleep summaries (layouts documented in [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md)), `0x44` IBI, and `0x6F`/`0x70` SpO2 if needed.
 
 ---
 
-## Phase C — `v0.4` Phase 6B: Real On-Device Edge AI (`llama.cpp` + Metal GPU)
-*Replaces `MockInferenceBackend` with genuine local inference (`~1–1.5 weeks`).*
+## Phase C — `v0.4` Phase 6B: Real On-Device Edge AI (`llama.cpp` `b13556` + Metal GPU + Qwen3) (SHIPPED — Current Release `0.4.0`, build `9`, `DEC-025`)
+*Replaces simulated-only coaching with genuine local Metal GPU inference and automatic `MockInferenceBackend` fallback.*
 
-- [ ] **Real `llama.cpp` + Metal Integration (`P0`):**
-  - Integrate a prebuilt `llama.xcframework` (iOS arm64 + macOS arm64) behind `#if canImport(llama)` so offline SwiftPM tests stay fast and dependency-free.
-  - Implement real `llama_model_load_from_file` (`use_mmap = true`, Metal `n_gpu_layers`), UTF-8-safe token streaming, EOS/`<|eot_id|>`/`maxTokens` stops, cooperative cancellation, and deterministic `llama_free`/`llama_model_free` in [`LlamaCppBackend.swift`](../Sources/OpenRingAI/Backend/LlamaCppBackend.swift) (`isSimulated = false`).
-- [ ] **Mid-Stream Background Abort & Metal Crash Guard (`P0`):**
-  - Track `activeStreamTask` in [`LLMInferenceService.swift`](../Sources/OpenRingAI/Service/LLMInferenceService.swift); when `setForeground(false)` fires, immediately cancel in-flight Metal decoding and unload model weights to avoid iOS background GPU termination and `30–60 MB` Jetsam `SIGKILL`.
-- [ ] **Opt-In In-App Model Downloader, RAM Recommendation & SHA-256 Integrity (`P0`, Amended `DEC-006` / `DEC-021`):**
-  - Explicit, user-triggered `URLSession` download of pinned, SHA-256-verified `.gguf` weights into `Application Support/openring/models/` (`isExcludedFromBackup = true`; strictly zero telemetry and zero biometric egress).
-  - Detect RAM via `ProcessInfo.processInfo.physicalMemory` and recommend between two tiers in a Local AI Model Manager UI (`Model Not Installed` state, download progress, SHA-256 badge, load/unload controls):
-    - **Standard (`~2.02 GB`):** `Llama-3.2-3B-Instruct-Q4_K_M.gguf` — recommended for **8 GB+ iPhones** (with `com.apple.developer.kernel.increased-memory-limit`).
-    - **Compact (`~0.80 GB`):** `Llama-3.2-1B-Instruct-Q4_K_M.gguf` — recommended for **4–6 GB iPhones**.
-  - Pin SHA-256 checksums in [`scripts/download_model.sh`](../scripts/download_model.sh) (`curl -fL` + `shasum -a 256`) and streaming `CryptoKit.SHA256` verification before `loadModel`.
-  - Wire `LlamaCppBackend` in [`OpenRingApp.swift`](../Sources/OpenRingApp/OpenRingApp.swift) and profile peak RSS & latency (`< 5 s`) on physical hardware.
-- [ ] **Prompt Baseline Accuracy (`P1`):** Pass the *pre-night* `priorEvaluation` EMA baseline in [`PromptBuilder.swift`](../Sources/OpenRingAI/Prompt/PromptBuilder.swift) / `LLMInferenceService` so prompt deltas match `computeReadinessScore`.
+- [x] **Real `llama.cpp` (`b13556`) + Metal GPU Integration (`P0`, [`Package.swift`](../Package.swift), [`LlamaCppBackend.swift`](../Sources/OpenRingAI/Backend/LlamaCppBackend.swift)):**
+  - Linked official `ggml-org/llama.cpp` `b13556` `llama.xcframework` (`ios-arm64` + `macos-arm64_x86_64`, verified SHA-256) behind `#if canImport(llama)` so both SwiftPM/Xcode (`isSimulated == false`) and standalone `swiftc` `TestRunner` compile cleanly with 0 warnings.
+  - Implemented real Metal GPU decoding (`LLAMA_LOAD_MODE_MMAP`, `n_gpu_layers = 99`, `n_ctx = 2048`, `n_batch = 512`, `llama_batch_ext_*` + `llama_process`, Qwen3 non-thinking sampler `temp=0.6`/`top_p=0.9`/`top_k=40`/`min_p=0.05`, UTF-8-safe `llama_token_to_piece`, streaming `ThinkingTagStreamFilter`, GGUF magic validation, cooperative cancellation, and deterministic `llama_free`/`llama_model_free`).
+- [x] **Mid-Stream Background Abort, Dynamic Runtime Switching & Fallback (`P0`, [`LLMInferenceService.swift`](../Sources/OpenRingAI/Service/LLMInferenceService.swift), [`PromptBuilder.swift`](../Sources/OpenRingAI/Prompt/PromptBuilder.swift)):**
+  - Implemented zero-restart `configureActiveModel(descriptor:fileURL:)` and `subscribeRuntimeSnapshots()` switching cleanly between downloaded Qwen3 (`LlamaCppBackend`, lazy-loaded on foreground synthesis, cancelled & unloaded on background/memory warnings) and automatic `MockInferenceBackend` fallback when no `.gguf` is installed.
+  - Added default Qwen3 ChatML `/no_think` format (`.qwen3NoThink`) + `stripThinkingTags(_:)` (retaining `.llama3` legacy support) while preserving all 7 `v4` `DailyEvaluationRecord` columns on commit.
+- [x] **Curated Apache 2.0 Qwen3 Catalog, RAM Recommendation & Streaming SHA-256 Downloader (`P0`, `DEC-006` / `DEC-021` / `DEC-025`, [`EdgeModelCatalog.swift`](../Sources/OpenRingAI/Model/EdgeModelCatalog.swift), [`ModelDownloadManager.swift`](../Sources/OpenRingAI/Model/ModelDownloadManager.swift), [`EdgeAIManagerView.swift`](../Sources/OpenRingUI/Views/EdgeAIManagerView.swift), [`RecoveryCoachView.swift`](../Sources/OpenRingUI/Views/RecoveryCoachView.swift)):**
+  - Explicit, user-triggered `URLSessionDownloadDelegate` download into `Application Support/openring/models/` (`isExcludedFromBackup = true`) with streaming 1 MB-chunked `CryptoKit.SHA256` verification and zero biometric egress.
+  - Recommends by physical RAM (`ProcessInfo.processInfo.physicalMemory >= 7.5 GB`):
+    - **Standard (`~2.50 GB`):** `Qwen3-4B-Q4_K_M.gguf` (Apache 2.0, `/no_think`) — recommended for **8 GB+ iPhones**.
+    - **Compact (`~1.11 GB`):** `Qwen3-1.7B-Q4_K_M.gguf` (Apache 2.0, `/no_think`) — recommended for **4–6 GB iPhones**.
+  - Wired `EdgeAIManagerView` under **Settings → Edge AI Engine** (showing `SHA-256 Verified` status & copyable 64-char pinned digests on every model card), decluttered `RecoveryCoachView` (single compact fallback card when simulated; clean `Metal GPU · Offline` card header when Qwen3 active) + structured icon-headed sections in `TypewriterTextCard.parseCoachingSections(from:)` + horizontal 4-tab swipe navigation in `MainTabView`, updated [`scripts/download_model.sh`](../scripts/download_model.sh) with `--compact`/`--standard` + SHA-256 verification, and removed `.github/workflows/ci.yml` in favor of local dual-toolchain & `ios-arm64` Xcode verification.
+- [x] **Expanded Verification Gate (`v0.4`):** **152 Swift Testing tests across 9 suites (`64/10/36/16/26`)** + **58 standalone `TestRunner` tests**, 0 errors/0 warnings on both Swift `6.1.2` and Swift `6.4.4`.
+- [ ] **Post-`v0.4` Refinements (Tracked for `v1.0`):** Physical-device peak RSS & token-latency (`< 5 s`) profiling across 1.7B/4B tiers, pre-night `priorEvaluation` EMA prompt alignment (`PromptBuilder`), and optional structural decoding of `0x49`/`0x4C`/`0x4F` / `0x44` / `0x6F`/`0x70`.
 
 ---
 
@@ -161,13 +160,13 @@ flowchart LR
 
 ---
 
-## Locked-In Architectural & Product Decisions (`DEC-021` / `DEC-022` / `DEC-023` / `DEC-024` / Amended `DEC-006`)
+## Locked-In Architectural & Product Decisions (`DEC-021` / `DEC-022` / `DEC-023` / `DEC-024` / `DEC-025` / Amended `DEC-006`)
 
 | Area | Locked-In Decision |
 |---|---|
 | **Scoring Calibration (`v0.3.2`, `DEC-024`)** | **Implemented (`v0.3.2`):** Upgraded Sleep Score (7 contributors: Total Sleep, Efficiency, Deep, REM, Latency U-curve, Timing midpoint, Restfulness) and Readiness (3 pillars: Recovery Index 6-hour rule, `±2.5 bpm` RHR deadband, two-sided `±0.50 °C` temp symmetry, dual-window 14d/60d slow EMA baselines, `85/70/60` `ScoreTier`), `0x58` decoder, `v4_dec024_scoring_v2` migration, and contributor cards ([`Math_Logic.md`](Math_Logic.md)). |
-| **Edge AI Model Delivery & RAM Tiers** | **Amended `DEC-006`:** Strict zero-telemetry biometric air-gap + explicit, user-triggered in-app `.gguf` download only (`Application Support/openring/models/`, `isExcludedFromBackup = true`, SHA-256 verified). Recommend **Standard (`~2.02 GB` `Llama-3.2-3B-Instruct-Q4_K_M`, 8 GB+ iPhones + `increased-memory-limit`)** or **Compact (`~0.80 GB` `Llama-3.2-1B-Instruct-Q4_K_M`, 4–6 GB iPhones)** via `ProcessInfo.physicalMemory`. |
-| **`v2.0` Model Updater** | Enhance the in-app downloader in **`v2.0`** to discover and update to a newer similarly-sized model when available (opt-in, pinned SHA-256, zero biometric egress). |
+| **Edge AI Model Delivery & RAM Tiers (`v0.4`, `DEC-025`)** | **Implemented (`v0.4`, amends `DEC-004`/`DEC-012`/`DEC-021`):** Official `ggml-org/llama.cpp` `b13556` `llama.xcframework` (Metal GPU) + explicit, user-triggered HTTPS `.gguf` download only (`Application Support/openring/models/`, `isExcludedFromBackup = true`, streaming 1 MB-chunked `CryptoKit.SHA256`, zero biometric egress). Recommends Apache 2.0 **Standard (`~2.50 GB` `Qwen3-4B-Q4_K_M`, 8 GB+ iPhones)** or **Compact (`~1.11 GB` `Qwen3-1.7B-Q4_K_M`, 4–6 GB iPhones)** in `/no_think` mode via `ProcessInfo.physicalMemory`, with automatic `MockInferenceBackend` fallback when no model is installed. |
+| **`v2.0` Model Updater** | Enhance the in-app downloader in **`v2.0`** to discover and update to a newer similarly-sized model (`~2.5 GB` Standard or `~1.1 GB` Compact tier) when available (opt-in, pinned SHA-256, zero biometric egress). |
 | **SQLite Encryption at Rest** | Native Apple **`SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN`** + `FileProtectionType.completeUnlessOpen` (hardware AES-256, zero external deps per `DEC-015`, background-sync compatible). |
 | **Ring Flash Sync Strategy** | Keep `v0.2`'s **non-destructive client-side incremental cursor** (`UserDefaults` per-page checkpoint + `0x13` reboot guard) in `v1.0`; do not mutate/clear ring flash pointers. |
 | **`v1.0` Distribution & Branding** | Target **open-source Xcode sideload** for `v1.0` (App Store submission deferred post-`v1.0`), **with `Assets.xcassets` + 1024×1024 `AppIcon`**. |

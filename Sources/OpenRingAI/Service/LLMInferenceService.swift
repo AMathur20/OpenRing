@@ -2,41 +2,91 @@ import Foundation
 import OpenRingCore
 import OpenRingStorage
 
+/// Immutable snapshot of the active on-device AI backend and model runtime state for SwiftUI presentation.
+public struct EdgeAIRuntimeSnapshot: Sendable, Equatable {
+    public let isSimulated: Bool
+    public let modelTag: String
+    public let backendDisplayName: String
+    public let isLoaded: Bool
+    public let activeModelDescriptor: EdgeModelDescriptor?
+    public let isRuntimeCompiledWithLlamaCpp: Bool
+
+    public init(
+        isSimulated: Bool,
+        modelTag: String,
+        backendDisplayName: String,
+        isLoaded: Bool,
+        activeModelDescriptor: EdgeModelDescriptor?,
+        isRuntimeCompiledWithLlamaCpp: Bool
+    ) {
+        self.isSimulated = isSimulated
+        self.modelTag = modelTag
+        self.backendDisplayName = backendDisplayName
+        self.isLoaded = isLoaded
+        self.activeModelDescriptor = activeModelDescriptor
+        self.isRuntimeCompiledWithLlamaCpp = isRuntimeCompiledWithLlamaCpp
+    }
+}
+
 /// Swift 6 isolated actor coordinating edge LLM inference, lifecycle memory management,
-/// and automated database persistence of AI recovery coaching summaries.
+/// dynamic backend switching, and automated database persistence of AI recovery coaching summaries.
 ///
 /// Enforces critical safety constraints:
-/// 1. Foreground-only execution gate (blocking execution during background sync to prevent iOS Jetsam SIGKILL eviction).
+/// 1. Foreground-only execution gate (blocking execution and unloading real Metal weights during background transitions to prevent iOS Jetsam SIGKILL eviction).
 /// 2. Non-clinical functional recovery framing (<140 words, 3 paragraphs) strictly adhering to FDA SaMD boundaries.
-/// 3. Automatic SQLite WAL persistence of generated markdown advice to `daily_evaluations`.
+/// 3. Automatic SQLite WAL persistence of generated markdown advice to `daily_evaluations` preserving all schema v4 columns.
 public actor LLMInferenceService {
-    
+
     // MARK: - Dependencies & State
-    
+
     public let database: DatabaseService?
-    public let backend: any InferenceBackend
+    public private(set) var backend: any InferenceBackend
+    private let fallbackBackend: any InferenceBackend
     public let logger: DiagnosticLogger
     public private(set) var isForeground: Bool
     public private(set) var isBusy: Bool = false
     public private(set) var modelPath: String?
+    public private(set) var activeModelDescriptor: EdgeModelDescriptor?
+
+    private var configuredModelFileURL: URL?
     private var activeGenerationID: UUID?
-    
+    private var activeStreamTask: Task<Void, Never>?
+
+    /// Continuous stream emitting `EdgeAIRuntimeSnapshot` whenever the active backend,
+    /// selected model descriptor, or loaded state changes.
+    public nonisolated let runtimeSnapshots: AsyncStream<EdgeAIRuntimeSnapshot>
+    private let primarySnapshotContinuation: AsyncStream<EdgeAIRuntimeSnapshot>.Continuation
+    private var snapshotSubscribers: [UUID: AsyncStream<EdgeAIRuntimeSnapshot>.Continuation] = [:]
+
     // MARK: - Initialization
-    
+
     public init(
         backend: any InferenceBackend,
         database: DatabaseService? = nil,
         isForeground: Bool = true,
-        logger: DiagnosticLogger = .shared
+        logger: DiagnosticLogger = .shared,
+        fallbackBackend: (any InferenceBackend)? = nil
     ) {
         self.backend = backend
+        self.fallbackBackend = fallbackBackend ?? (backend.isSimulated ? backend : MockInferenceBackend(isLoadedInitially: true))
         self.database = database
         self.isForeground = isForeground
         self.logger = logger
+
+        let (stream, continuation) = AsyncStream.makeStream(of: EdgeAIRuntimeSnapshot.self)
+        self.runtimeSnapshots = stream
+        self.primarySnapshotContinuation = continuation
     }
-    
-    // MARK: - Backend Metadata
-    
+
+    deinit {
+        primarySnapshotContinuation.finish()
+        for continuation in snapshotSubscribers.values {
+            continuation.finish()
+        }
+    }
+
+    // MARK: - Backend Metadata & Runtime Observation
+
     /// Returns honest, read-only metadata describing the active inference backend for UI presentation.
     public func backendStatus() async -> (modelTag: String, displayName: String, isSimulated: Bool, isLoaded: Bool) {
         let loaded = await backend.isLoaded
@@ -47,47 +97,174 @@ public actor LLMInferenceService {
             isLoaded: loaded
         )
     }
-    
+
+    /// Returns a structured snapshot of the active Edge AI runtime state.
+    public func activeRuntimeSnapshot() async -> EdgeAIRuntimeSnapshot {
+        let loaded = await backend.isLoaded
+        return EdgeAIRuntimeSnapshot(
+            isSimulated: backend.isSimulated,
+            modelTag: backend.modelTag,
+            backendDisplayName: backend.backendDisplayName,
+            isLoaded: loaded,
+            activeModelDescriptor: activeModelDescriptor,
+            isRuntimeCompiledWithLlamaCpp: LlamaCppBackend.isRuntimeCompiledWithLlamaCpp
+        )
+    }
+
+    /// Creates an independent `AsyncStream` that immediately yields the current `EdgeAIRuntimeSnapshot`
+    /// followed by all subsequent runtime transitions.
+    public func subscribeRuntimeSnapshots() async -> AsyncStream<EdgeAIRuntimeSnapshot> {
+        let initial = await activeRuntimeSnapshot()
+        let id = UUID()
+        return AsyncStream { continuation in
+            continuation.yield(initial)
+            self.snapshotSubscribers[id] = continuation
+            continuation.onTermination = { [weak self] _ in
+                Task {
+                    await self?.removeSnapshotSubscriber(id)
+                }
+            }
+        }
+    }
+
+    private func removeSnapshotSubscriber(_ id: UUID) {
+        snapshotSubscribers.removeValue(forKey: id)
+    }
+
+    private func emitRuntimeSnapshot() async {
+        let snapshot = await activeRuntimeSnapshot()
+        primarySnapshotContinuation.yield(snapshot)
+        for continuation in snapshotSubscribers.values {
+            continuation.yield(snapshot)
+        }
+    }
+
+    // MARK: - Dynamic Model Switching (Zero-Restart)
+
+    /// Dynamically switches between a real on-device `LlamaCppBackend` (for a downloaded GGUF file)
+    /// and the simulated `MockInferenceBackend` fallback without restarting the app.
+    ///
+    /// Passing `nil` for `descriptor` or `fileURL` reverts cleanly to the simulated fallback backend.
+    /// Real GGUF weights are lazy-loaded on the next foreground synthesis request to keep idle RAM minimal.
+    public func configureActiveModel(descriptor: EdgeModelDescriptor?, fileURL: URL?) async {
+        // Cancel any in-flight generation before swapping backends
+        if let streamTask = activeStreamTask {
+            streamTask.cancel()
+            activeStreamTask = nil
+        }
+        if let activeID = activeGenerationID {
+            finishGeneration(activeID)
+        }
+
+        // Release previous real Metal buffers immediately
+        if !backend.isSimulated {
+            await backend.unloadModel()
+        }
+
+        if let descriptor,
+           let fileURL,
+           LlamaCppBackend.isRuntimeCompiledWithLlamaCpp,
+           FileManager.default.fileExists(atPath: fileURL.path) {
+            let realBackend = LlamaCppBackend(
+                modelTag: descriptor.modelTag,
+                backendDisplayName: "On-Device AI (\(descriptor.displayName) · Metal)"
+            )
+            self.backend = realBackend
+            self.activeModelDescriptor = descriptor
+            self.configuredModelFileURL = fileURL
+            self.modelPath = nil
+            await logger.log(
+                .ai,
+                level: .info,
+                "Configured active on-device model '\(descriptor.id)' (\(descriptor.modelTag)) at '\(fileURL.lastPathComponent)' (lazy load)"
+            )
+        } else {
+            self.backend = fallbackBackend
+            self.activeModelDescriptor = nil
+            self.configuredModelFileURL = nil
+            self.modelPath = nil
+            if fallbackBackend.isSimulated, !(await fallbackBackend.isLoaded) {
+                try? await fallbackBackend.loadModel(at: "simulated://mock")
+            }
+            await logger.log(
+                .ai,
+                level: .info,
+                "Configured fallback inference backend '\(fallbackBackend.modelTag)' (simulated=\(fallbackBackend.isSimulated))"
+            )
+        }
+
+        await emitRuntimeSnapshot()
+    }
+
     // MARK: - Lifecycle & Memory Management
-    
+
     /// Loads the model backend into memory, guarded by the foreground-only Jetsam safety gate.
     public func loadModel(at path: String) async throws {
         guard isForeground else {
             await logger.log(.ai, level: .warning, "Blocked loadModel(at: \(path)) while in background (Jetsam protection)")
             throw InferenceError.backgroundExecutionBlocked
         }
-        
+
         await logger.log(.ai, level: .info, "Loading backend '\(backend.modelTag)' (simulated=\(backend.isSimulated)) from '\(path)'")
         do {
             try await backend.loadModel(at: path)
             self.modelPath = path
             await logger.log(.ai, level: .info, "Loaded backend '\(backend.modelTag)' successfully")
+            await emitRuntimeSnapshot()
         } catch {
             await logger.log(.ai, level: .error, "Failed to load backend '\(backend.modelTag)' from '\(path)': \(error.localizedDescription)")
             throw error
         }
     }
-    
+
     /// Unloads the model from RAM/VRAM to release memory under system pressure (e.g. `didReceiveMemoryWarning`).
     public func unloadModel() async {
         let previousPath = self.modelPath
+        if let streamTask = activeStreamTask {
+            streamTask.cancel()
+            activeStreamTask = nil
+        }
         await backend.unloadModel()
         self.modelPath = nil
         await logger.log(.ai, level: .info, "Unloaded backend '\(backend.modelTag)' (previousPath=\(previousPath ?? "none"))")
+        await emitRuntimeSnapshot()
     }
-    
+
     /// Updates the application lifecycle state.
-    /// When `isForeground` is false, all model loading and inference requests are immediately rejected to prevent background Jetsam termination.
+    /// When `isForeground` becomes `false`, any active stream is cancelled immediately and real Metal weights
+    /// are unloaded to prevent iOS background Jetsam termination.
     public func setForeground(_ foreground: Bool) {
         let previous = self.isForeground
         self.isForeground = foreground
         if previous != foreground {
             logger.logAsync(.ai, level: .info, "Foreground state transitioned: \(previous) -> \(foreground)")
         }
+
+        if !foreground {
+            if let streamTask = activeStreamTask {
+                streamTask.cancel()
+                activeStreamTask = nil
+                logger.logAsync(.ai, level: .warning, "Cancelled active inference stream due to background transition")
+            }
+            if !backend.isSimulated {
+                Task {
+                    await self.unloadRealBackendForBackground()
+                }
+            }
+        }
     }
-    
+
+    private func unloadRealBackendForBackground() async {
+        guard !isForeground, !backend.isSimulated else { return }
+        guard await backend.isLoaded else { return }
+        await backend.unloadModel()
+        self.modelPath = nil
+        await logger.log(.ai, level: .info, "Unloaded real on-device model weights on background transition (Jetsam protection)")
+        await emitRuntimeSnapshot()
+    }
+
     // MARK: - Recovery Synthesis Pipeline
-    
+
     /// Generates a streaming physiological recovery coaching synthesis for a specific date ('YYYY-MM-DD').
     /// Persists the updated `DailyEvaluationRecord` to SQLite and clears `isBusy` BEFORE the returned stream finishes.
     public func synthesizeDailyRecovery(
@@ -99,54 +276,67 @@ public actor LLMInferenceService {
             await logger.log(.ai, level: .warning, "Blocked synthesizeDailyRecovery(for: \(date)) while in background")
             throw InferenceError.backgroundExecutionBlocked
         }
-        
+
         // 2. Concurrency Gate (claim busy slot before any await suspension points)
         guard !isBusy else {
             await logger.log(.ai, level: .warning, "Rejected synthesizeDailyRecovery(for: \(date)): service busy")
             throw InferenceError.serviceBusy
         }
-        
+
         let generationID = beginGeneration()
-        let backendTag = backend.modelTag
+        let activeBackend = self.backend
+        let backendTag = activeBackend.modelTag
         let serviceLogger = self.logger
-        
+
         let database: DatabaseService
         let evaluation: DailyEvaluationRecord
         let episode: SleepEpisodeRecord?
         let rawStream: AsyncStream<String>
-        
+
         do {
             // 3. Retrieve Date-Matched Records from Storage
             guard let db = self.database else {
                 throw InferenceError.evaluationRecordNotFound("DatabaseService dependency not provided")
             }
             database = db
-            
+
             guard let fetchedEval = try await database.fetchDailyEvaluation(for: date) else {
                 throw InferenceError.evaluationRecordNotFound(date)
             }
             evaluation = fetchedEval
             episode = try await database.fetchSleepEpisode(forDate: date)
-            
+
+            // 4. Lazy-load configured GGUF model if not currently resident in memory
+            if !(await activeBackend.isLoaded), let configuredURL = self.configuredModelFileURL {
+                guard isForeground else {
+                    throw InferenceError.backgroundExecutionBlocked
+                }
+                await serviceLogger.log(.ai, level: .info, "Lazy-loading configured model '\(backendTag)' from '\(configuredURL.lastPathComponent)'")
+                try await activeBackend.loadModel(at: configuredURL.path)
+                self.modelPath = configuredURL.path
+                await emitRuntimeSnapshot()
+            }
+
             await serviceLogger.log(
                 .ai,
                 level: .info,
-                "Starting synthesis for \(date) (backend=\(backendTag), simulated=\(backend.isSimulated), hasSleepEpisode=\(episode != nil))"
+                "Starting synthesis for \(date) (backend=\(backendTag), simulated=\(activeBackend.isSimulated), hasSleepEpisode=\(episode != nil))"
             )
-            
-            // 4. Construct Formatted Llama-3.2 Prompt & Start Generation
-            let prompt = PromptBuilder.buildPrompt(evaluation: evaluation, episode: episode)
-            rawStream = try await backend.generate(prompt: prompt, maxTokens: maxTokens)
+
+            // 5. Construct Formatted Qwen3 ChatML Prompt & Start Generation
+            let prompt = PromptBuilder.buildPrompt(evaluation: evaluation, episode: episode, format: .qwen3NoThink)
+            rawStream = try await activeBackend.generate(prompt: prompt, maxTokens: maxTokens)
         } catch {
             finishGeneration(generationID)
             await serviceLogger.log(.ai, level: .error, "Synthesis failed for \(date): \(error.localizedDescription)")
             throw error
         }
-        
-        return AsyncStream { continuation in
+
+        var createdTask: Task<Void, Never>?
+        let outputStream = AsyncStream<String> { continuation in
             let streamTask = Task { [weak self] in
                 var accumulatedText = ""
-                
+
                 for await token in rawStream {
                     if Task.isCancelled {
                         break
@@ -154,9 +344,10 @@ public actor LLMInferenceService {
                     accumulatedText.append(token)
                     continuation.yield(token)
                 }
-                
+
                 if !Task.isCancelled {
-                    // 5. Persist updated evaluation (fresh timestamp) BEFORE finishing stream
+                    // 6. Strip any stray <think> tags and persist updated evaluation BEFORE finishing stream
+                    let persistedMarkdown = PromptBuilder.stripThinkingTags(accumulatedText)
                     let completedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
                     let updatedEvaluation = DailyEvaluationRecord(
                         evaluationDate: evaluation.evaluationDate,
@@ -172,17 +363,17 @@ public actor LLMInferenceService {
                         recoveryIndexHours: evaluation.recoveryIndexHours,
                         sleepContributors: evaluation.sleepContributors,
                         readinessContributors: evaluation.readinessContributors,
-                        aiSynthesisMarkdown: accumulatedText,
+                        aiSynthesisMarkdown: persistedMarkdown,
                         aiModelTag: backendTag,
                         generatedAt: completedAtMs
                     )
-                    
+
                     do {
                         try await database.saveDailyEvaluation(updatedEvaluation)
                         await serviceLogger.log(
                             .ai,
                             level: .info,
-                            "Completed and persisted synthesis for \(date) (\(accumulatedText.count) chars, backend=\(backendTag))"
+                            "Completed and persisted synthesis for \(date) (\(persistedMarkdown.count) chars, backend=\(backendTag))"
                         )
                     } catch {
                         await serviceLogger.log(
@@ -194,12 +385,13 @@ public actor LLMInferenceService {
                 } else {
                     await serviceLogger.log(.ai, level: .warning, "Synthesis stream cancelled for \(date)")
                 }
-                
+
                 // Clear busy state BEFORE finishing the stream to eliminate consumer race conditions
                 await self?.finishGeneration(generationID)
                 continuation.finish()
             }
-            
+
+            createdTask = streamTask
             continuation.onTermination = { [weak self] termination in
                 if case .cancelled = termination {
                     streamTask.cancel()
@@ -209,8 +401,10 @@ public actor LLMInferenceService {
                 }
             }
         }
+        self.activeStreamTask = createdTask
+        return outputStream
     }
-    
+
     /// Directly streams generated tokens for an arbitrary prompt, respecting the Jetsam foreground gate.
     public func streamCustomPrompt(
         _ prompt: String,
@@ -224,22 +418,33 @@ public actor LLMInferenceService {
             await logger.log(.ai, level: .warning, "Rejected streamCustomPrompt: service busy")
             throw InferenceError.serviceBusy
         }
-        
+
         let generationID = beginGeneration()
-        let backendTag = backend.modelTag
+        let activeBackend = self.backend
+        let backendTag = activeBackend.modelTag
         let serviceLogger = self.logger
         let stream: AsyncStream<String>
-        
+
         do {
-            await serviceLogger.log(.ai, level: .info, "Starting custom prompt stream (backend=\(backendTag), simulated=\(backend.isSimulated))")
-            stream = try await backend.generate(prompt: prompt, maxTokens: maxTokens)
+            if !(await activeBackend.isLoaded), let configuredURL = self.configuredModelFileURL {
+                guard isForeground else {
+                    throw InferenceError.backgroundExecutionBlocked
+                }
+                try await activeBackend.loadModel(at: configuredURL.path)
+                self.modelPath = configuredURL.path
+                await emitRuntimeSnapshot()
+            }
+
+            await serviceLogger.log(.ai, level: .info, "Starting custom prompt stream (backend=\(backendTag), simulated=\(activeBackend.isSimulated))")
+            stream = try await activeBackend.generate(prompt: prompt, maxTokens: maxTokens)
         } catch {
             finishGeneration(generationID)
             await serviceLogger.log(.ai, level: .error, "Custom prompt generation failed: \(error.localizedDescription)")
             throw error
         }
-        
-        return AsyncStream { continuation in
+
+        var createdTask: Task<Void, Never>?
+        let outputStream = AsyncStream<String> { continuation in
             let streamTask = Task { [weak self] in
                 var charCount = 0
                 for await token in stream {
@@ -249,17 +454,18 @@ public actor LLMInferenceService {
                     charCount += token.count
                     continuation.yield(token)
                 }
-                
+
                 if Task.isCancelled {
                     await serviceLogger.log(.ai, level: .warning, "Custom prompt stream cancelled")
                 } else {
                     await serviceLogger.log(.ai, level: .info, "Completed custom prompt stream (\(charCount) chars, backend=\(backendTag))")
                 }
-                
+
                 await self?.finishGeneration(generationID)
                 continuation.finish()
             }
-            
+
+            createdTask = streamTask
             continuation.onTermination = { [weak self] termination in
                 if case .cancelled = termination {
                     streamTask.cancel()
@@ -269,20 +475,23 @@ public actor LLMInferenceService {
                 }
             }
         }
+        self.activeStreamTask = createdTask
+        return outputStream
     }
-    
+
     // MARK: - Busy State Helpers
-    
+
     private func beginGeneration() -> UUID {
         let id = UUID()
         self.activeGenerationID = id
         self.isBusy = true
         return id
     }
-    
+
     private func finishGeneration(_ id: UUID) {
         if self.activeGenerationID == id {
             self.activeGenerationID = nil
+            self.activeStreamTask = nil
             self.isBusy = false
         }
     }

@@ -51,7 +51,7 @@
 ### 4. Test Hardening, Keychain Isolation, CI & Roadmap (`OpenRingCore`, `OpenRingMock`, `Tests`, `.github`)
 * **Zero-Keychain Test Isolation:** Added `AuthKeyStoring` + `InMemoryAuthKeyStore` (`KeychainAuthKeyStore.swift`) and deterministic `referenceDate`/`calendar` parameters in `MockDataGenerator`.
 * **Test Consolidation & Safe `TestRunner`:** Ported all 7 unique `TestRunner` tests into SwiftPM (`swift test`), replaced all 380 raw `assert()`/`fatalError()` calls in `Tests/TestRunner/main.swift` with throwing `expect()`/`fail()`, and switched `TestRunner` to `InMemoryAuthKeyStore()`.
-* **GitHub Actions CI & Repo Roadmap:** Added [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) (`macos-15`: repo hygiene guard, `Package.swift`/`pbxproj`/`xcscheme` lint, `swift test`, iOS Simulator `xcodebuild`) and [`ROADMAP.md`](../ROADMAP.md).
+* **GitHub Actions CI & Repo Roadmap:** Added `.github/workflows/ci.yml` *(removed in `v0.4` in favor of local verification)* (`macos-15`: repo hygiene guard, `Package.swift`/`pbxproj`/`xcscheme` lint, `swift test`, iOS Simulator `xcodebuild`) and [`ROADMAP.md`](../ROADMAP.md).
 
 ---
 

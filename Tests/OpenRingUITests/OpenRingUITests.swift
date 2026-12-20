@@ -90,12 +90,104 @@ struct OpenRingUITests {
         #expect(TemperatureUnit.current == .celsius)
     }
 
-    @Test("OpenRingVersion exposes canonical v0.3.3 app version, release tag, and GitHub release URL")
+    @Test("OpenRingVersion exposes canonical v0.4 app version, release tag, and GitHub release URL")
     func testOpenRingVersionMetadata() {
-        #expect(OpenRingVersion.appVersion == "0.3.3")
-        #expect(OpenRingVersion.releaseTag == "v0.3.3")
+        #expect(OpenRingVersion.appVersion == "0.4.0")
+        #expect(OpenRingVersion.releaseTag == "v0.4")
         #expect(OpenRingVersion.githubRepoURL.absoluteString == "https://github.com/AMathur20/OpenRing")
-        #expect(OpenRingVersion.githubReleaseURL.absoluteString == "https://github.com/AMathur20/OpenRing/releases/tag/v0.3.3")
+        #expect(OpenRingVersion.githubReleaseURL.absoluteString == "https://github.com/AMathur20/OpenRing/releases/tag/v0.4")
+    }
+
+    @Test("SettingsViewModel observes live LLMInferenceService runtime snapshots without app restart")
+    @MainActor
+    func testSettingsLiveEdgeAIRuntimeSnapshotObservation() async throws {
+        let logger = DiagnosticLogger(capacity: 50)
+        let db = try DatabaseService(inMemory: true, logger: logger)
+        let backend = MockInferenceBackend(isLoadedInitially: true)
+        let service = LLMInferenceService(backend: backend, database: db, isForeground: true, logger: logger)
+
+        let tempModelsDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openring-uitest-models-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempModelsDir) }
+        let testSuiteName = "org.openring.uitests.models.\(UUID().uuidString)"
+        let testDefaults = try #require(UserDefaults(suiteName: testSuiteName))
+        defer { testDefaults.removePersistentDomain(forName: testSuiteName) }
+
+        let downloadManager = ModelDownloadManager(
+            modelsDirectory: tempModelsDir,
+            userDefaults: testDefaults,
+            backupExcluder: { _ in },
+            logger: logger
+        )
+
+        let vm = SettingsViewModel(
+            database: db,
+            keyStore: InMemoryAuthKeyStore(),
+            inferenceService: service,
+            modelDownloadManager: downloadManager,
+            diagnosticLogger: logger
+        )
+        defer { vm.stopObservingAIStatus() }
+
+        vm.startObservingAIStatus()
+        await vm.loadAIStatus()
+
+        #expect(vm.isSimulatedBackend == true)
+        #expect(vm.aiModelTag == "simulated-mock-v0.1")
+        #expect(vm.compactEdgeAIEngineSummary == "Simulated Fallback · Download Qwen3")
+
+        // Apply an on-device Qwen3-4B runtime snapshot and verify live state & compact summary update
+        let standardSnapshot = EdgeAIRuntimeSnapshot(
+            isSimulated: false,
+            modelTag: EdgeModelCatalog.qwen3Standard.modelTag,
+            backendDisplayName: "On-Device llama.cpp Metal GPU (Qwen3 4B)",
+            isLoaded: true,
+            activeModelDescriptor: EdgeModelCatalog.qwen3Standard,
+            isRuntimeCompiledWithLlamaCpp: true
+        )
+        vm.applyRuntimeSnapshot(standardSnapshot)
+
+        #expect(vm.isSimulatedBackend == false)
+        #expect(vm.aiIsSimulated == false)
+        #expect(vm.aiModelTag == "Qwen3-4B-Q4_K_M")
+        #expect(vm.activeEdgeModelDescriptor == EdgeModelCatalog.qwen3Standard)
+        #expect(vm.compactEdgeAIEngineSummary == "On-Device · Qwen3-4B")
+
+        // Verify live transition back to Simulated Mock via LLMInferenceService.configureActiveModel(nil, nil)
+        await service.configureActiveModel(descriptor: nil, fileURL: nil)
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(vm.isSimulatedBackend == true)
+        #expect(vm.activeEdgeModelDescriptor == nil)
+        #expect(vm.compactEdgeAIEngineSummary == "Simulated Fallback · Download Qwen3")
+    }
+
+    @Test("EdgeModelCatalog RAM recommendation selects Compact (1.7B) vs Standard (4B) cleanly for EdgeAIManagerView")
+    @MainActor
+    func testEdgeModelCatalogRecommendationIntegration() throws {
+        // 6 GB iPhone -> Compact Qwen3 1.7B (~1.11 GB, Apache 2.0)
+        let compactRec = EdgeModelCatalog.recommendedModel(physicalMemoryBytes: 6_000_000_000)
+        #expect(compactRec == EdgeModelCatalog.qwen3Compact)
+        #expect(compactRec.tier == .compact)
+        #expect(compactRec.formattedFileSize == "1.11 GB")
+        #expect(compactRec.license == "Apache 2.0")
+
+        // 8 GB+ iPhone / Apple Silicon Mac -> Standard Qwen3 4B (~2.50 GB, Apache 2.0)
+        let standardRec = EdgeModelCatalog.recommendedModel(physicalMemoryBytes: 8_000_000_000)
+        #expect(standardRec == EdgeModelCatalog.qwen3Standard)
+        #expect(standardRec.tier == .standard)
+        #expect(standardRec.formattedFileSize == "2.50 GB")
+        #expect(standardRec.license == "Apache 2.0")
+
+        // Verify SettingsViewModel exposes its ModelDownloadManager with both catalog entries
+        let db = try DatabaseService(inMemory: true, logger: DiagnosticLogger(capacity: 50))
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openring-uitest-rec-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let manager = ModelDownloadManager(modelsDirectory: tempDir, backupExcluder: { _ in })
+        let vm = SettingsViewModel(database: db, keyStore: InMemoryAuthKeyStore(), modelDownloadManager: manager)
+
+        #expect(vm.modelDownloadManager.catalog.count == 2)
+        #expect(vm.modelDownloadManager.catalog.map(\.id) == ["qwen3-1.7b-q4_k_m", "qwen3-4b-q4_k_m"])
     }
 
     @Test("TrendRange produces distinct date domains, window titles, and X-axis strides for 7d, 14d, and 30d")
@@ -1042,7 +1134,7 @@ struct OpenRingUITests {
 
         let report = vm.formattedRawTagInspectorReport()
         #expect(report.contains("OpenRing Raw Event Tag Inspector Report"))
-        #expect(report.contains("Release Tag: v0.3.3"))
+        #expect(report.contains("Release Tag: v0.4"))
         #expect(report.contains("Ring Firmware: 3.0.1 | Battery: 84%"))
         #expect(report.contains("=== Observed Packet Tags (2) ==="))
         #expect(report.contains("0x80 green_ibi_quality [Recognized] | 2x"))
@@ -1151,5 +1243,44 @@ struct OpenRingUITests {
 
         #expect(!rendered.isEmpty)
         #expect(rendered.contains("HRV is"))
+    }
+
+    @Test("TypewriterTextCard.parseCoachingSections splits inline Qwen3 headings, multiline headings, and preserves inline bold")
+    func testCoachingSectionParserInlineAndMultiline() {
+        // 1. Inline Qwen3-4B single-paragraph output with bold headings
+        let inlineText = "**Autonomic Load:** Resting HR nominal. **Sleep Architecture:** Deep/REM optimal. **Actionable Recovery Protocol:** Keep intensity moderate."
+        let inlineSections = TypewriterTextCard.parseCoachingSections(from: inlineText)
+
+        #expect(inlineSections.count == 3)
+        #expect(inlineSections[0].title == "Autonomic Load")
+        #expect(inlineSections[0].body == "Resting HR nominal.")
+        #expect(inlineSections[1].title == "Sleep Architecture")
+        #expect(inlineSections[1].body == "Deep/REM optimal.")
+        #expect(inlineSections[2].title == "Actionable Recovery Protocol")
+        #expect(inlineSections[2].body == "Keep intensity moderate.")
+
+        // 2. Multi-line headings with blank lines
+        let multilineText = """
+        **Autonomic Load**
+        Your **resting HR** looks steady today.
+
+        ### Sleep Architecture
+        Efficiency hit 92% with balanced slow-wave sleep.
+        """
+        let multilineSections = TypewriterTextCard.parseCoachingSections(from: multilineText)
+        #expect(multilineSections.count == 2)
+        #expect(multilineSections[0].title == "Autonomic Load")
+        #expect(multilineSections[0].body.contains("Your **resting HR** looks steady today."))
+        #expect(multilineSections[1].title == "Sleep Architecture")
+        #expect(multilineSections[1].body.contains("Efficiency hit 92%"))
+
+        // 3. Paragraph fallback without section headers must NOT falsely split inline bold phrases
+        let plainParagraphs = "Your **resting HR** looks steady.\n\nFocus on easy aerobic volume today."
+        let fallbackSections = TypewriterTextCard.parseCoachingSections(from: plainParagraphs)
+        #expect(fallbackSections.count == 2)
+        #expect(fallbackSections[0].title == nil)
+        #expect(fallbackSections[0].body == "Your **resting HR** looks steady.")
+        #expect(fallbackSections[1].title == nil)
+        #expect(fallbackSections[1].body == "Focus on easy aerobic volume today.")
     }
 }

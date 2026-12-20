@@ -2,19 +2,19 @@
 
 > **An offline-first, zero-telemetry, local-first iOS client for Oura Ring hardware (primarily Gen 3).**
 
-OpenRing restores device sovereignty by establishing an offline BLE bridge directly between your Oura Ring’s flash memory and your iPhone. It bypasses cloud accounts and recurring subscription paywalls — running natively in Swift 6 & SwiftUI with zero network APIs in code, local SQLite WAL persistence, deterministic digital signal processing (DSP), and a local-first Edge AI coaching architecture.
+OpenRing restores device sovereignty by establishing an offline BLE bridge directly between your Oura Ring’s flash memory and your iPhone. It bypasses cloud accounts and recurring subscription paywalls — running natively in Swift 6 & SwiftUI with local SQLite WAL persistence, deterministic digital signal processing (DSP), and real on-device Metal GPU Edge AI coaching with zero biometric egress.
 
 > [!NOTE]
-> **Current Release ([`v0.3.3`](https://github.com/AMathur20/OpenRing/releases/tag/v0.3.3) / `0.3.3`, build `8`):** Polishes the Readiness and Sleep dashboards with cleaner score gauge/tier spacing, interactive 7d / 14d / 30d trend chart window scaling, explicit percentages across all 4 sleep stages (`Deep`, `REM`, `Light`, `Awake`), and a shared **`Raw Sensors` vs. `Ring Burst`** overnight data-source pill — building on `v0.3.2`'s `DEC-024` 7-contributor Sleep & 3-pillar multi-window Readiness scoring. Verified with **144 Swift Testing tests (`64/10/36/11/23`) + 58 `TestRunner` tests** (0 warnings on Swift `6.1.2` & `6.4.4`). **No `.gguf` download is required to build or run.** See [`docs/releases/RELEASE_v0.3.3.md`](docs/releases/RELEASE_v0.3.3.md).
+> **Current Release ([`v0.4`](https://github.com/AMathur20/OpenRing/releases/tag/v0.4) / `0.4.0`, build `9` — Phase 6B Edge AI):** Links official `ggml-org/llama.cpp` **`b13556`** Metal GPU inference (`llama.xcframework`) with an explicit, user-triggered, SHA-256-verified in-app downloader (`EdgeAIManagerView`) for Apache 2.0 **Qwen3-1.7B-Q4_K_M (`~1.11 GB`, Compact)** and **Qwen3-4B-Q4_K_M (`~2.50 GB`, Standard)** in `/no_think` mode — plus structured 3-section coaching cards, horizontal 4-tab swipe navigation, and zero-restart automatic `MockInferenceBackend` fallback (`DEC-025`). Verified with **152 Swift Testing tests (`64/10/36/16/26`) + 58 `TestRunner` tests** (0 warnings on Swift `6.1.2` & `6.4.4`). **No `.gguf` download is required to build or run.** See [`docs/releases/RELEASE_v0.4.md`](docs/releases/RELEASE_v0.4.md).
 
 ---
 
 ## Core Highlights
 
-* **Zero-Telemetry Biometric Air-Gap:** Zero analytics, cloud accounts, or biometric network egress ever (`DEC-006` amended by `DEC-021`). All BLE sync, SQLite storage, scoring, and inference run locally on-device.
-* **Direct Gen 3 BLE Protocol & Keychain Security:** Native CoreBluetooth (`0x98ED`), AES-128-ECB-PKCS#7 challenge-response auth (`0x2F`), pre-paired hex key import & factory-reset `0x24`→`0x25` provisioning persisted in Apple Keychain, fast `bytesLeft`-driven incremental pagination (`64` events/page), `autoSyncOnConnect`, and automatic foreground reconnect.
-* **Lossless Raw Archival, Hardware Hypnograms & `DEC-024` Scoring:** Every BLE frame persists losslessly in native `libsqlite3` WAL (`raw_ingestion_log`, zero external dependencies) with chunked reprocessing. Decodes Gen 3 `0x5A`+`0x76` hardware hypnograms, `0x58` sleep contributors, `0x5D` nocturnal HRV, `0x46`/`0x75` skin temperature, `0x6A`/`0x72`/`0x60` overnight streams, and `0x80` daytime vitals (`|diff| <= 300 ms`), powering 7-contributor Sleep and 3-pillar dual-window (14d/60d) Readiness scoring.
-* **Native 4-Tab SwiftUI Experience:** **Readiness** (radial gauge, `ScoreTier` & `Raw Sensors`/`Ring Burst` pills, 14d/60d deltas, `Readiness Contributors`, Live Daytime Vitals, interactive 7d/14d/30d trends), **Sleep** (interactive 60 FPS floating `RectangleMark` hypnogram, all-4-stage `%` breakdown & 7-factor `Sleep Contributors`), **Recovery** (foreground-gated Markdown coaching; `MockInferenceBackend` active today, real `llama.cpp` + Metal GPU in `v0.4`), and **Settings** (`RingConnectionView`, `°F`/`°C` preference, file-based CSV/JSON export, and offline Raw Event Tag Inspector).
+* **Zero-Telemetry Biometric Air-Gap:** Zero analytics, cloud accounts, or biometric network egress ever (`DEC-006` amended by `DEC-021`). The sole network capability is the explicit, user-triggered HTTPS `.gguf` model download with pinned SHA-256 verification.
+* **Real On-Device Metal GPU Edge AI (`llama.cpp` `b13556` + Qwen3):** Run **Qwen3 1.7B** (4–6 GB RAM) or **Qwen3 4B** (8 GB+ RAM) 100% offline on Apple Metal GPU with foreground-only Jetsam protection (`DEC-007`), or stay on automatic `MockInferenceBackend` fallback without downloading weights (`DEC-025`).
+* **Direct Gen 3 BLE Protocol & Lossless SQLite WAL Storage:** Native CoreBluetooth (`0x98ED`), AES-128-ECB-PKCS#7 auth persisted in Keychain, `bytesLeft`-driven incremental sync (`autoSyncOnConnect`, foreground auto-reconnect), lossless `raw_ingestion_log` archival, Gen 3 `0x5A`+`0x76` hardware hypnograms, `0x58` contributors, `0x80` artifact-filtered daytime vitals, and **`DEC-024`** 7-contributor Sleep & 3-pillar dual-window (14d/60d) Readiness scoring.
+* **Native 4-Tab SwiftUI Experience (with Horizontal Swipe Navigation):** **Readiness** (`ScoreTier` & `Raw Sensors`/`Ring Burst` pills, `Readiness Contributors`, Live Daytime Vitals, interactive 7d/14d/30d trends), **Sleep** (60 FPS floating `RectangleMark` hypnogram, all-4-stage `%` breakdown & `Sleep Contributors`), **Recovery** (decluttered live `Metal GPU · Offline` streaming coaching rendered into icon-headed sections), and **Settings** (`RingConnectionView`, `EdgeAIManagerView` with visible `SHA-256 Verified` digests, `°F`/`°C`, CSV/JSON exports, and offline Raw Event Tag Inspector).
 
 ---
 
@@ -22,10 +22,9 @@ OpenRing restores device sovereignty by establishing an offline BLE bridge direc
 
 | Milestone | Status | Focus |
 | :--- | :--- | :--- |
-| **`v0.1` – `v0.3.2`** | Completed | Core BLE/Crypto, Gen 3 odd opcodes & fast incremental sync, SQLite WAL `v1`–`v4`, Core UX, CI, `0x5A`+`0x76` hardware hypnograms, `DEC-024` 7-contributor Sleep & 3-pillar dual-window Readiness |
-| **`v0.3.3`** | **Current Release** | Readiness & Sleep UI polish: gauge/tier spacing, interactive 7d/14d/30d trend window scaling, all-4-stage sleep percentages, and `Raw Sensors` vs. `Ring Burst` overnight source pill |
-| **`v0.4`** | Planned *(Next)* | Phase 6B real on-device `llama.cpp` + Metal GPU with opt-in, RAM-recommended, SHA-256-verified `.gguf` downloader |
-| **`v1.0`** | Planned | Background `willRestoreState` BLE sync, native `completeUnlessOpen` SQLite encryption, App Icon & sideload release |
+| **`v0.1` – `v0.3.3`** | Completed | Core BLE/Crypto, Gen 3 fast sync, SQLite WAL `v1`–`v4`, `0x5A`+`0x76` hardware hypnograms, `DEC-024` scoring calibration, Readiness/Sleep UI polish & CI |
+| **`v0.4`** | **Current Release** | Phase 6B real on-device `llama.cpp` (`b13556`) + Metal GPU, RAM-recommended SHA-256 Qwen3-1.7B/4B (`/no_think`) in-app downloader (`EdgeAIManagerView`), and automatic Mock fallback (`DEC-025`) |
+| **`v1.0`** | Planned *(Next)* | Background `willRestoreState` BLE sync, native `completeUnlessOpen` SQLite encryption, `AppIcon`, `increased-memory-limit` entitlement & sideload release |
 | **`v2.0` / `v3.0`** | Future | Opt-in model updater, custom GGUF import, Daily Steps Counter, Workouts, iPad/macOS & Android (`v2.0`); opt-in Write to Apple Health (`v3.0`) |
 
 See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the full milestone tracker and release gates.
@@ -36,31 +35,29 @@ See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the full milestone tracker and rele
 
 ### Prerequisites
 * macOS 14.0+ with Swift 6.0+ (Xcode 16+ / Swift `6.1.2` or Xcode 27.3 / Swift `6.4.4`)
-* **No `.gguf` model download required** for building, testing, or deploying `v0.3.3`.
+* **No `.gguf` model download required** to build or launch `v0.4` (download Qwen3 anytime inside **Settings → Edge AI Engine**).
 
 ### Run on iPhone (Xcode)
-1. Open [`OpenRing.xcodeproj`](OpenRing.xcodeproj) in Xcode.
+1. Open [`OpenRing.xcodeproj`](OpenRing.xcodeproj) in Xcode *(SwiftPM resolves the official `llama.xcframework` `b13556` `ios-arm64` + `macos-arm64_x86_64` binary automatically)*.
 2. Select your Apple Development signing team under **Signing & Capabilities** (do not commit personal `DEVELOPMENT_TEAM` changes).
-3. Select your iPhone and press **`Cmd+R`**. Follow [`docs/TESTING.md`](docs/TESTING.md#5-physical-iphone-sideload--oura-ring-gen-3-pairing) for first-time pairing and sync.
+3. Select your physical iPhone (`ios-arm64`) and press **`Cmd+R`**. Follow [`docs/TESTING.md`](docs/TESTING.md#5-physical-iphone-sideload--oura-ring-gen-3-pairing) for pairing, sync, and optional on-device Qwen3 download.
 
 ### Run Automated Tests & Virtual Mock Ring
 ```bash
 swift test
 ```
-For full dual-toolchain CLI verification, the 58-test standalone `TestRunner`, `MockRunner` virtual BLE ring instructions, and CI checks, see [**`docs/TESTING.md`**](docs/TESTING.md).
-
-*(Optional, for future `v0.4` / Phase 6B)*: Pre-download `Llama-3.2-3B-Instruct-Q4_K_M.gguf` (`~2.02 GB`) with [`scripts/download_model.sh`](scripts/download_model.sh).
+For full dual-toolchain CLI verification, the 58-test standalone `TestRunner`, `MockRunner` virtual BLE ring instructions, and local hygiene checks, see [**`docs/TESTING.md`**](docs/TESTING.md). You can also pre-download Qwen3 weights from the CLI with [`scripts/download_model.sh`](scripts/download_model.sh) (`--compact` or `--standard`).
 
 ---
 
 ## Documentation
 
-* [**`docs/releases/RELEASE_v0.3.3.md`**](docs/releases/RELEASE_v0.3.3.md) — Current `v0.3.3` release notes *(earlier releases in [`docs/releases/`](docs/releases))*
-* [**`docs/ROADMAP.md`**](docs/ROADMAP.md) — Live `v0.3.3 → v0.4 → v1.0 → v2.0 → v3.0` milestone tracker
-* [**`docs/TESTING.md`**](docs/TESTING.md) — Automated test suites (`144 + 58`), `MockRunner`, CI, and physical iPhone + Gen 3 pairing runbook
-* [**`docs/Math_Logic.md`**](docs/Math_Logic.md) — Shipped `v0.3.2` (`DEC-024`) scoring formulas, curves, and legacy `v0.3.1.1` reference
-* [**`docs/Decisions Log.md`**](docs/Decisions%20Log.md) — Architecture Decision Records (`DEC-001` – `DEC-024`)
-* [**`docs/Implementation Plan.md`**](docs/Implementation%20Plan.md) — Detailed phased execution plan and completed T1–T5 tracks
+* [**`docs/releases/RELEASE_v0.4.md`**](docs/releases/RELEASE_v0.4.md) — Current `v0.4` Edge AI release notes *(earlier releases in [`docs/releases/`](docs/releases))*
+* [**`docs/ROADMAP.md`**](docs/ROADMAP.md) — Live `v0.4 → v1.0 → v2.0 → v3.0` milestone tracker
+* [**`docs/TESTING.md`**](docs/TESTING.md) — Automated test suites (`152 + 58`), `MockRunner`, local verification, and physical iPhone + Gen 3 pairing runbook
+* [**`docs/Math_Logic.md`**](docs/Math_Logic.md) — Shipped `DEC-024` scoring formulas, curves, and legacy `v0.3.1.1` reference
+* [**`docs/Decisions Log.md`**](docs/Decisions%20Log.md) — Architecture Decision Records (`DEC-001` – `DEC-025`)
+* [**`docs/Implementation Plan.md`**](docs/Implementation%20Plan.md) — Detailed phased execution plan and completed T1–T5 / Phase 6B tracks
 * [**`docs/OpenRing App Engineering Docs.md`**](docs/OpenRing%20App%20Engineering%20Docs.md) — Unified PRD, Technical Design Document, and Gen 3 BLE tag catalog
 
 ---
@@ -69,4 +66,4 @@ For full dual-toolchain CLI verification, the 58-test standalone `TestRunner`, `
 
 OpenRing is licensed under the **GNU General Public License Version 3 (GPLv3)** with an explicit **Section 7 Additional Permission (Apple App Store & Google Play Store Exception)** — keeping all derivative works permanently free and open-source while permitting mobile store distribution. See [**`LICENSE`**](LICENSE).
 
-Acknowledgments: [`Th0rgal/open_oura`](https://github.com/Th0rgal/open_oura) (Oura BLE protocol research) and [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) (target on-device edge LLM runtime).
+Acknowledgments: [`Th0rgal/open_oura`](https://github.com/Th0rgal/open_oura) (Oura BLE protocol research), [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) (on-device Metal GPU LLM runtime), and **Qwen3** (Apache 2.0 quantized weights).

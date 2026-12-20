@@ -1164,7 +1164,7 @@ func runAllTests() async {
     // MARK: - Edge AI Engine (LLMInferenceService & Prompt Pipeline)
     print("\n--- [10] Edge AI Engine (LLMInferenceService & Prompt Pipeline) ---")
     
-    await runTest("PromptBuilder formats valid Llama-3.2 instruct template with biometric table") {
+    await runTest("PromptBuilder formats valid Qwen3 /no_think ChatML & legacy Llama-3.2 templates with biometric table") {
         let eval = DailyEvaluationRecord(
             evaluationDate: "2026-05-08",
             readinessScore: 62,
@@ -1191,12 +1191,19 @@ func runAllTests() async {
         let prompt = PromptBuilder.buildPrompt(evaluation: eval, episode: episode)
         
         try expect(PromptBuilder.validatePromptStructure(prompt), "Prompt must conform to structure validator")
-        try expect(prompt.hasPrefix("<|begin_of_text|><|start_header_id|>system<|end_header_id|>"), "Prompt must start with Llama-3.2 BOS and system header")
-        try expect(prompt.contains("<|start_header_id|>assistant<|end_header_id|>"), "Prompt must terminate ready for assistant generation")
+        try expect(prompt.hasPrefix("<|im_start|>system"), "Default prompt must start with Qwen3 ChatML system header")
+        try expect(prompt.contains("/no_think"), "Default Qwen3 prompt must enforce /no_think mode")
+        try expect(prompt.contains("<|im_start|>assistant\n<think>\n\n</think>"), "Default Qwen3 prompt must pre-close empty think block for assistant generation")
         try expect(prompt.contains("| Resting Heart Rate (RHR) | 58 bpm | 52 bpm | Elevated (+6 bpm) |"))
         try expect(prompt.contains("| Sleep Efficiency | 88.0% | 85% (Target) | Optimal (+3.0%) |"))
         try expect(prompt.contains("Suppressed"), "HRV should be labeled as suppressed")
         try expect(prompt.contains("Elevated (Strain)"), "Thermal deviation >= +0.50 should indicate strain")
+
+        // Verify legacy Llama-3.2 instruct format remains intact
+        let llamaPrompt = PromptBuilder.buildPrompt(evaluation: eval, episode: episode, format: .llama3)
+        try expect(PromptBuilder.validatePromptStructure(llamaPrompt), "Legacy Llama-3 prompt must conform to structure validator")
+        try expect(llamaPrompt.hasPrefix("<|begin_of_text|><|start_header_id|>system<|end_header_id|>"), "Legacy Llama-3 prompt must start with BOS and system header")
+        try expect(llamaPrompt.contains("<|start_header_id|>assistant<|end_header_id|>"), "Legacy Llama-3 prompt must terminate ready for assistant generation")
         
         // Verify nil episode renders N/A rather than fabricated zeros
         let nilEpisodePrompt = PromptBuilder.buildPrompt(evaluation: eval, episode: nil)

@@ -15,9 +15,17 @@ public final class CoachViewModel: ObservableObject {
     @Published public private(set) var backendDisplayName: String = ""
     @Published public private(set) var isSimulated: Bool = false
     @Published public private(set) var isModelLoaded: Bool = false
+    @Published public private(set) var activeModelDescriptor: EdgeModelDescriptor? = nil
+    @Published public private(set) var isRuntimeCompiledWithLlamaCpp: Bool = LlamaCppBackend.isRuntimeCompiledWithLlamaCpp
     @Published public private(set) var errorMessage: String?
     @Published public private(set) var hasEvaluation: Bool = false
     @Published public private(set) var evaluationDate: String = ""
+
+    /// Convenience alias for `isSimulated`.
+    public var isSimulatedBackend: Bool { isSimulated }
+
+    /// True while an on-device or simulated inference call has started but has not yet emitted its first token.
+    public var isAwaitingFirstToken: Bool { isGenerating && synthesisText.isEmpty }
 
     // Historical Date Navigation
     @Published public var selectedDate: Date = Date()
@@ -42,6 +50,7 @@ public final class CoachViewModel: ObservableObject {
 
     private let database: DatabaseService
     private let inferenceService: LLMInferenceService
+    private var runtimeObservationTask: Task<Void, Never>?
 
     // MARK: - Initialization
 
@@ -49,6 +58,30 @@ public final class CoachViewModel: ObservableObject {
         self.database = database
         self.inferenceService = inferenceService
         self.selectedDateString = Self.formatDateString(Date())
+    }
+
+    deinit {
+        runtimeObservationTask?.cancel()
+    }
+
+    /// Subscribes to live `LLMInferenceService.subscribeRuntimeSnapshots()` transitions so
+    /// downloading, switching, or deleting a Qwen3 model updates RecoveryCoachView with zero restart.
+    public func startObservingRuntime() {
+        guard runtimeObservationTask == nil else { return }
+        let service = inferenceService
+        runtimeObservationTask = Task { [weak self] in
+            let stream = await service.subscribeRuntimeSnapshots()
+            for await snapshot in stream {
+                guard !Task.isCancelled else { break }
+                self?.applyRuntimeSnapshot(snapshot)
+            }
+        }
+    }
+
+    /// Stops active runtime snapshot observation.
+    public func stopObservingRuntime() {
+        runtimeObservationTask?.cancel()
+        runtimeObservationTask = nil
     }
 
     // MARK: - Date Navigation
@@ -84,13 +117,19 @@ public final class CoachViewModel: ObservableObject {
         await loadTodaySynthesis(date: date)
     }
 
-    /// Queries `LLMInferenceService.backendStatus()` to update backend labels and simulation state.
+    /// Queries `LLMInferenceService.activeRuntimeSnapshot()` to update backend labels, model descriptor, and simulation state.
     public func refreshBackendStatus() async {
-        let status = await inferenceService.backendStatus()
-        self.modelTag = status.modelTag
-        self.backendDisplayName = status.displayName
-        self.isSimulated = status.isSimulated
-        self.isModelLoaded = status.isLoaded
+        let snapshot = await inferenceService.activeRuntimeSnapshot()
+        applyRuntimeSnapshot(snapshot)
+    }
+
+    private func applyRuntimeSnapshot(_ snapshot: EdgeAIRuntimeSnapshot) {
+        self.modelTag = snapshot.modelTag
+        self.backendDisplayName = snapshot.backendDisplayName
+        self.isSimulated = snapshot.isSimulated
+        self.isModelLoaded = snapshot.isLoaded
+        self.activeModelDescriptor = snapshot.activeModelDescriptor
+        self.isRuntimeCompiledWithLlamaCpp = snapshot.isRuntimeCompiledWithLlamaCpp
     }
 
     public func loadTodaySynthesis(date: String? = nil) async {

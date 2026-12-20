@@ -2,6 +2,9 @@ import SwiftUI
 import OpenRingCore
 import OpenRingStorage
 import OpenRingAI
+#if os(iOS)
+import UIKit
+#endif
 
 /// Top-level tab destinations in OpenRing's 4-tab shell (DEC-018).
 public enum OpenRingTab: Int, CaseIterable, Hashable, Sendable {
@@ -29,6 +32,7 @@ public struct MainTabView: View {
     @StateObject private var settingsVM: SettingsViewModel
     @StateObject private var navigationModel = TabNavigationModel()
     @State private var showingOnboarding: Bool = false
+    @State private var wasScrubbingHypnogram: Bool = false
 
     private let bleEngine: BLEEngine?
     private let syncCoordinator: SyncCoordinator?
@@ -39,10 +43,12 @@ public struct MainTabView: View {
         inferenceService: LLMInferenceService,
         syncCoordinator: SyncCoordinator? = nil,
         keyStore: any AuthKeyStoring = KeychainAuthKeyStore(),
+        modelDownloadManager: ModelDownloadManager? = nil,
         diagnosticLogger: DiagnosticLogger = .shared
     ) {
         self.bleEngine = bleEngine
         self.syncCoordinator = syncCoordinator
+        let resolvedDownloadManager = modelDownloadManager ?? ModelDownloadManager()
         _dashboardVM = StateObject(
             wrappedValue: DashboardViewModel(
                 database: database,
@@ -64,6 +70,7 @@ public struct MainTabView: View {
                 keyStore: keyStore,
                 syncCoordinator: syncCoordinator,
                 inferenceService: inferenceService,
+                modelDownloadManager: resolvedDownloadManager,
                 diagnosticLogger: diagnosticLogger
             )
         )
@@ -110,6 +117,16 @@ public struct MainTabView: View {
                 .tag(OpenRingTab.settings)
         }
         .tint(Theme.nominal)
+        .simultaneousGesture(tabSwipeGesture)
+        .onChange(of: sleepVM.selectedEpoch) { _, newValue in
+            if newValue != nil {
+                wasScrubbingHypnogram = true
+            } else if wasScrubbingHypnogram {
+                Task { @MainActor in
+                    wasScrubbingHypnogram = false
+                }
+            }
+        }
         .sheet(isPresented: $showingOnboarding) {
             PairingOnboardingSheet(viewModel: settingsVM) {
                 UserDefaults.standard.set(true, forKey: Self.onboardingCompletedKey)
@@ -125,6 +142,31 @@ public struct MainTabView: View {
         .task {
             await observeSyncCompletions()
         }
+    }
+
+    // MARK: - Horizontal Tab Swipe Navigation
+
+    private var tabSwipeGesture: some Gesture {
+        DragGesture(minimumDistance: 35, coordinateSpace: .local)
+            .onEnded { value in
+                guard !wasScrubbingHypnogram else { return }
+                let dx = value.translation.width
+                let dy = value.translation.height
+                guard abs(dx) > 65, abs(dx) > abs(dy) * 1.8 else { return }
+
+                let allTabs = OpenRingTab.allCases
+                guard let currentIndex = allTabs.firstIndex(of: navigationModel.selectedTab) else { return }
+                let targetIndex = dx < 0 ? currentIndex + 1 : currentIndex - 1
+                guard allTabs.indices.contains(targetIndex) else { return }
+
+                withAnimation(.easeInOut(duration: 0.22)) {
+                    navigationModel.selectedTab = allTabs[targetIndex]
+                }
+                #if os(iOS)
+                let generator = UIImpactFeedbackGenerator(style: .light)
+                generator.impactOccurred()
+                #endif
+            }
     }
 
     // MARK: - First-Run Onboarding Check

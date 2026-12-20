@@ -1,5 +1,8 @@
 # OpenRing `v0.3.3` (`0.3.3`) Release Notes
 
+> [!NOTE]
+> Superseded by **[`v0.4`](RELEASE_v0.4.md)** (`0.4.0`, build `9`), which ships Phase 6B real on-device Edge AI via official `ggml-org/llama.cpp` `b13556` + Metal GPU, curated Apache 2.0 Qwen3-1.7B (`~1.11 GB`) & Qwen3-4B (`~2.50 GB`) `/no_think` models with an explicit SHA-256-verified in-app downloader (`EdgeAIManagerView`), and automatic `MockInferenceBackend` fallback (`DEC-025`). The historical `v0.3.3` release notes are preserved below.
+
 **Release Version:** `v0.3.3` (`0.3.3`, build `8`)  
 **Release Tag:** [`v0.3.3`](https://github.com/AMathur20/OpenRing/releases/tag/v0.3.3)  
 **Builds On:** [`v0.3.2`](RELEASE_v0.3.2.md) (`8e1ca28`), [`v0.3.1.1`](RELEASE_v0.3.1.1.md) (`88c3a95`), [`v0.3.1`](RELEASE_v0.3.1.md) (`36ab9d4`), [`v0.3`](RELEASE_v0.3.md) (`689b76c`), [`v0.2-testable`](RELEASE_v0.2.md) (`e3f3a7a`), & [`v0.1-testable`](RELEASE_v0.1.md) (`c3b9226`)  

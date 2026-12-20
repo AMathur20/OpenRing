@@ -56,35 +56,26 @@ public struct SettingsView: View {
                     }
                 }
 
-                // Section 2: Edge AI Engine
+                // Section 2: Edge AI Engine (NavigationLink into EdgeAIManagerView)
                 Section("Edge AI Engine") {
-                    HStack {
-                        Text("Backend Mode")
-                        Spacer()
-                        Text(viewModel.aiIsSimulated ? "Simulated (Mock)" : "On-Device Runtime")
-                            .font(.subheadline)
-                            .fontWeight(.semibold)
-                            .foregroundColor(viewModel.aiIsSimulated ? Theme.strain : Theme.optimal)
-                    }
+                    NavigationLink {
+                        EdgeAIManagerView(viewModel: viewModel)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: viewModel.isSimulatedBackend ? "cpu" : "bolt.circle.fill")
+                                .foregroundColor(viewModel.isSimulatedBackend ? Theme.strain : Theme.optimal)
 
-                    HStack {
-                        Text("Active Model Tag")
-                        Spacer()
-                        Text(viewModel.aiModelTag)
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundColor(.secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Edge AI Models")
+                                    .foregroundColor(.primary)
+                                Text(viewModel.compactEdgeAIEngineSummary)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.vertical, 2)
                     }
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Runtime Details")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                        Text(viewModel.aiBackendDisplayName)
-                            .font(.footnote)
-                            .foregroundColor(.primary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(.vertical, 2)
                 }
 
                 // Section 3: Preferences
@@ -198,6 +189,7 @@ public struct SettingsView: View {
                 if observeBLE {
                     viewModel.startObservingBLE()
                 }
+                viewModel.startObservingAIStatus()
                 await viewModel.refresh()
             }
         }
@@ -273,17 +265,14 @@ public struct SettingsView: View {
                 roadmapMilestoneRow(
                     icon: "checkmark.seal.fill",
                     color: Theme.optimal,
-                    title: "v0.3.3 — Current Release",
+                    title: "v0.4 — Current Release (Edge AI)",
                     badge: "Shipped",
                     items: [
-                        "UI polish pass: generous gauge & tier badge spacing on Readiness & Sleep, interactive 7d / 14d / 30d trend chart window scaling, explicit sleep stage percentages across all 4 stages (Deep, REM, Light, Awake), and Raw Sensors vs. Ring Burst overnight data-source pill.",
-                        "DEC-024 scoring calibration: 7-contributor Sleep Score (Total, Efficiency, Deep, REM, Latency U-curve, Timing, Restfulness), Recovery Index 6-hour rule, ±2.5 bpm RHR deadband, two-sided ±0.5 °C temperature deviation, 14d/60d dual-window HRV & Sleep Balance, 85/70/60 qualitative tiers, 0x58 contributor decoder, and v3 launch auto-recompute.",
-                        "Gen 3 0x5A MSB-first 30-second hardware hypnogram chunk decoder + 0x76 bedtime-period anchoring, 0x80 adjacent-beat HRV artifact filter, v2 auto-heal raw packet reprocessing, and dedicated Ring Connection sub-page in Settings.",
-                        "Gen 3 overnight binary decoders (0x6A sleep_period_info, 0x72 sleep_acm_period 6× UInt16 LE, 0x60 ibi_and_amplitude), 0x75 30-second temperature spacing fix, heuristic 4-stage Gen 3 sleep synthesis, and lossless stored raw-packet reprocessing.",
-                        "CoreBluetooth GATT 98ED + AES-128-ECB PKCS#7 auth + iOS Keychain key persistence, real Gen 3 odd response tags (0x0D / 0x09 / 0x11 / 0x13 / 0x25), strict FIFO BLE framing & GATT error recovery.",
-                        "Native zero-dependency SQLite WAL storage + lossless raw_ingestion_log (with v3 raw dedupe & pruning) and fast 64-event incremental sync with persistent per-page cursor, percentage progress, & foreground auto-reconnect.",
-                        "Deterministic DSP Sleep & Readiness scoring with 14d/60d RHR / HRV / Temp EMA baselines, live daytime HR & skin temperature vitals, 7d / 14d / 30d trend charts, floating 5-minute hypnogram bands, and °F / °C toggle.",
-                        "4-tab SwiftUI app (Readiness, Sleep, Recovery, Settings), offline simulated Edge AI prompt & lifecycle framework, DiagnosticLogger + Copy/Share Raw Packet Tag Inspector, decluttered Settings + Advanced Options, 3-step Pairing Onboarding Wizard, file-based CSV/JSON exports, dual Swift 6.1 / 6.4 parity, and CI."
+                        "Phase 6B On-Device Edge AI: real llama.cpp b13556 + Apple Metal GPU inference, explicit user-triggered SHA-256 in-app downloader for Qwen3-1.7B (~1.11 GB, Compact) & Qwen3-4B (~2.50 GB, Standard) in Apache 2.0 /no_think mode, and automatic MockInferenceBackend fallback with zero app restart.",
+                        "UI polish pass (v0.3.3): generous gauge & tier badge spacing on Readiness & Sleep, interactive 7d / 14d / 30d trend chart window scaling, explicit sleep stage percentages across all 4 stages (Deep, REM, Light, Awake), and Raw Sensors vs. Ring Burst overnight data-source pill.",
+                        "DEC-024 scoring calibration (v0.3.2): 7-contributor Sleep Score (Total, Efficiency, Deep, REM, Latency U-curve, Timing, Restfulness), Recovery Index 6-hour rule, ±2.5 bpm RHR deadband, two-sided ±0.5 °C temperature deviation, 14d/60d dual-window HRV & Sleep Balance, 85/70/60 qualitative tiers, 0x58 contributor decoder, and v3 launch auto-recompute.",
+                        "Gen 3 overnight decoders (v0.3.1–v0.3.1.1): 0x5A MSB-first 30-second hardware hypnogram + 0x76 bedtime anchoring, 0x6A / 0x72 / 0x60 decoders, 0x75 30-second spacing fix, 0x80 adjacent-beat HRV filter, heuristic 4-stage sleep synthesis, lossless raw-packet reprocessing, and dedicated Ring Connection sub-page.",
+                        "Core foundation (v0.1–v0.3): CoreBluetooth GATT 98ED + AES-128-ECB PKCS#7 + Keychain, Gen 3 odd response tags, strict FIFO BLE framing & GATT error recovery, zero-dependency SQLite WAL + v3 raw dedupe/pruning, 64-event cursor sync + percentage progress + auto-reconnect, live daytime HR/Temp, 7d/14d/30d trends, °F/°C toggle, Advanced Options, Onboarding Wizard, file-based CSV/JSON exports, dual Swift 6.1/6.4 parity, and CI."
                     ]
                 )
             } header: {
@@ -292,21 +281,10 @@ public struct SettingsView: View {
 
             Section {
                 roadmapMilestoneRow(
-                    icon: "cpu.fill",
-                    color: Theme.nominal,
-                    title: "v0.4 — On-Device Edge AI (Phase 6B)",
-                    badge: "Next",
-                    items: [
-                        "Real llama.cpp + Apple Metal GPU inference replacing the simulated mock backend.",
-                        "User-triggered, RAM-recommended in-app .gguf download (~2.02 GB Llama-3.2-3B for 8 GB+ iPhones vs ~0.80 GB Llama-3.2-1B for 4–6 GB iPhones, SHA-256 verified, zero biometric egress)."
-                    ]
-                )
-
-                roadmapMilestoneRow(
                     icon: "lock.shield.fill",
                     color: Theme.strain,
                     title: "v1.0 — Production Sideload Release",
-                    badge: "v1.0 Target",
+                    badge: "Up Next",
                     items: [
                         "Background willRestoreState BLE sync (< 30 s execution, 30–60 MB RAM).",
                         "Native Apple SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN encryption at rest.",
