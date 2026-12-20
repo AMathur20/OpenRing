@@ -10,6 +10,13 @@ public final class SleepViewModel: ObservableObject {
 
     @Published public private(set) var sleepScore: Int = 0
     @Published public private(set) var sleepTitle: String = "No Sleep Data"
+    @Published public private(set) var sleepContributors: SleepContributors? = nil
+
+    /// Qualitative DEC-024 score tier (85+ Optimal, 70–84 Good, 60–69 Fair, <60 Pay Attention).
+    public var sleepTier: ScoreTier { ScoreTier(score: sleepScore) }
+
+    /// Concise DEC-024 tier label for gauge badges.
+    public var sleepTierLabel: String { hasSleepSession ? sleepTier.label : sleepTitle }
     @Published public private(set) var durationSeconds: Int = 0
     @Published public private(set) var durationString: String = "0h 0m"
     @Published public private(set) var efficiencyRatio: Double = 0.0
@@ -138,12 +145,25 @@ public final class SleepViewModel: ObservableObject {
                 self.selectedDateString = wakeDateStr
                 self.selectedDate = Self.parseDateString(wakeDateStr) ?? wakeDate
                 applyEpisode(episode)
+                if let evaluation = try? await database.fetchDailyEvaluation(for: wakeDateStr) {
+                    self.sleepContributors = evaluation.sleepContributors
+                    if let contrib = evaluation.sleepContributors {
+                        self.sleepScore = contrib.compositeScore
+                        self.sleepTitle = Theme.sleepTierTitle(for: contrib.compositeScore)
+                    } else if evaluation.sleepScore > 0 {
+                        self.sleepScore = evaluation.sleepScore
+                        self.sleepTitle = Theme.sleepTierTitle(for: evaluation.sleepScore)
+                    }
+                } else {
+                    self.sleepContributors = nil
+                }
                 hasSleepSession = true
                 await loadHypnogramData(for: episode)
             } else {
                 hasSleepSession = false
                 sleepScore = 0
                 sleepTitle = "Pair Ring to Begin"
+                sleepContributors = nil
                 hypnogramEpochs = []
                 isUsingHardwareStages = false
             }

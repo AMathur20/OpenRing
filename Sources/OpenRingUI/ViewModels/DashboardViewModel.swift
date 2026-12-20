@@ -29,6 +29,14 @@ public final class DashboardViewModel: ObservableObject {
     @Published public private(set) var readinessScore: Int = 0
     @Published public private(set) var readinessTitle: String = "No Data"
     @Published public private(set) var evaluationDate: String? = nil
+    @Published public private(set) var readinessContributors: ReadinessContributors? = nil
+    @Published public private(set) var recoveryIndexHours: Double? = nil
+
+    /// Qualitative DEC-024 score tier (85+ Optimal, 70–84 Good, 60–69 Fair, <60 Pay Attention).
+    public var readinessTier: ScoreTier { ScoreTier(score: readinessScore) }
+
+    /// Concise DEC-024 tier label for gauge badges.
+    public var readinessTierLabel: String { hasEvaluation ? readinessTier.label : readinessTitle }
 
     @Published public private(set) var rhrValue: Int = 0
     @Published public private(set) var rhrBaseline: Int = 0
@@ -347,6 +355,8 @@ public final class DashboardViewModel: ObservableObject {
                 evaluationDate = nil
                 readinessScore = 0
                 readinessTitle = "Pair Ring to Begin"
+                readinessContributors = nil
+                recoveryIndexHours = nil
                 return
             }
 
@@ -405,6 +415,8 @@ public final class DashboardViewModel: ObservableObject {
     private func applyEvaluation(_ eval: DailyEvaluationRecord) {
         self.readinessScore = eval.readinessScore
         self.readinessTitle = Theme.scoreTierTitle(for: eval.readinessScore)
+        self.readinessContributors = eval.readinessContributors
+        self.recoveryIndexHours = eval.recoveryIndexHours ?? eval.readinessContributors?.recoveryIndexHours
         self.rhrBaseline = Int(round(eval.rhrBaseline))
         self.hrvBaseline = Int(round(eval.hrvBaseline))
 
@@ -446,7 +458,7 @@ public final class DashboardViewModel: ObservableObject {
             tempStatus = .warning
             tempStatusLabel = "Elevated"
         } else if tempDeviation <= -0.50 {
-            tempStatus = .nominal
+            tempStatus = .warning
             tempStatusLabel = "Cooler"
         } else {
             tempStatus = .nominal

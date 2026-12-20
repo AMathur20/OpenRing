@@ -96,7 +96,7 @@ struct OpenRingApp: App {
             )
             self.databaseInitError = nil
 
-            logger.logAsync(.app, level: .info, "Initialized OpenRing v0.3.1.1 (0.3.1.1) with MockInferenceBackend")
+            logger.logAsync(.app, level: .info, "Initialized OpenRing v0.3.2 (0.3.2) with MockInferenceBackend")
 
             // 5. Connect BLE event stream to SyncCoordinator immediately before BLE events arrive
             Task {
@@ -171,13 +171,13 @@ struct OpenRingApp: App {
     }
 
     /// Runs a one-time local raw-packet reprocessing pass on upgrade to heal/rebuild sleep episodes
-    /// and evaluations whenever stored raw packets exist (v2 heals legacy mis-anchored 0x5A / 0x80 rows).
+    /// and evaluations whenever stored raw packets exist (v3 recomputes Night 1+ with DEC-024 v0.3.2 formulas).
     private func runOneTimeRawReprocessIfNeeded(
         database: DatabaseService,
         syncCoordinator: SyncCoordinator
     ) async {
         let defaultsKey = "org.openring.rawReprocessVersion"
-        let targetVersion = 2
+        let targetVersion = 3
         guard UserDefaults.standard.integer(forKey: defaultsKey) < targetVersion else { return }
 
         do {

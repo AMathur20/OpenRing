@@ -40,6 +40,7 @@ struct DatabaseServiceTests {
         #expect(dbLogs.contains { $0.message.contains("v1_initial_schema") })
         #expect(dbLogs.contains { $0.message.contains("v2_testable_columns") })
         #expect(dbLogs.contains { $0.message.contains("v3_storage_hardening") })
+        #expect(dbLogs.contains { $0.message.contains("v4_dec024_scoring_v2") })
     }
 
     @Test("Migration v2 upgrades an existing v1-only disk database without losing existing rows")
@@ -1811,6 +1812,7 @@ struct DatabaseServiceTests {
 
     @Test("RawTagSummary.tagMetadata reflects v0.3.1 Gen 3 recognized and raw tags")
     func testGen3V031TagMetadata() {
+        #expect(RawTagSummary.tagMetadata(for: 0x58) == ("sleep_summary_4", true))
         #expect(RawTagSummary.tagMetadata(for: 0x6A) == ("sleep_period_info", true))
         #expect(RawTagSummary.tagMetadata(for: 0x60) == ("ibi_and_amplitude", true))
         #expect(RawTagSummary.tagMetadata(for: 0x76) == ("bedtime_period", true))
@@ -2057,5 +2059,227 @@ struct DatabaseServiceTests {
         let noonBio = try await dbService.fetchBiometrics(from: noonMs, to: noonMs)
         #expect(noonBio.count == 1)
         #expect(noonBio[0].rmssdMs == 0.0)
+    }
+
+    // MARK: - v0.3.2 / DEC-024: v4 Migration, Contributors Persistence, Recovery Index & Dual-Window 14d/60d EMA
+
+    @Test("Migration v4 upgrades an existing v3-only disk database without losing existing rows and persists all 7 DEC-024 columns")
+    func testV3ToV4UpgradeAndContributorJSONPersistence() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+        let dbPath = tempDir.appendingPathComponent("openring-v3-to-v4-\(UUID().uuidString).sqlite").path
+        defer {
+            try? FileManager.default.removeItem(atPath: dbPath)
+            try? FileManager.default.removeItem(atPath: "\(dbPath)-wal")
+            try? FileManager.default.removeItem(atPath: "\(dbPath)-shm")
+        }
+
+        // Seed a realistic v3-only SQLite database (v1 + v2 + v3 applied, lacking v4 columns)
+        var rawDb: OpaquePointer?
+        #expect(sqlite3_open_v2(dbPath, &rawDb, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK)
+        let v3SQL = """
+            CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, applied_at INTEGER NOT NULL);
+            CREATE TABLE raw_ingestion_log (id INTEGER PRIMARY KEY AUTOINCREMENT, receivedTimestamp INTEGER NOT NULL, packetType INTEGER NOT NULL, sequenceId INTEGER NOT NULL, framePayload BLOB NOT NULL, ringTimestampDecisec INTEGER);
+            CREATE TABLE biometric_samples (timestamp INTEGER PRIMARY KEY, heartRateBpm REAL NOT NULL, rmssdMs REAL NOT NULL, motionIntensity REAL NOT NULL, ppgSignalQuality REAL NOT NULL);
+            CREATE TABLE temperature_telemetry (timestamp INTEGER PRIMARY KEY, rawCelsius REAL NOT NULL, baselineOffsetCelsius REAL NOT NULL);
+            CREATE TABLE sleep_episodes (sessionId TEXT PRIMARY KEY, startTime INTEGER NOT NULL, endTime INTEGER NOT NULL, durationSeconds INTEGER NOT NULL, efficiencyRatio REAL NOT NULL, deepSleepSeconds INTEGER NOT NULL, remSleepSeconds INTEGER NOT NULL, lightSleepSeconds INTEGER NOT NULL, awakeSeconds INTEGER NOT NULL, lowestHeartRate INTEGER NOT NULL, averageHeartRate REAL NOT NULL, averageRmssd REAL NOT NULL, temperatureDeviation REAL NOT NULL, sleepStagesEncoded TEXT);
+            CREATE TABLE daily_evaluations (evaluationDate TEXT PRIMARY KEY, readinessScore INTEGER NOT NULL, sleepScore INTEGER NOT NULL, rhrBaseline REAL NOT NULL, hrvBaseline REAL NOT NULL, temperatureBaseline REAL, aiSynthesisMarkdown TEXT, aiModelTag TEXT, generatedAt INTEGER NOT NULL);
+            INSERT INTO schema_migrations VALUES ('v1_initial_schema', 1700000000000);
+            INSERT INTO schema_migrations VALUES ('v2_testable_columns', 1700000000000);
+            INSERT INTO schema_migrations VALUES ('v3_storage_hardening', 1700000000000);
+            INSERT INTO daily_evaluations VALUES ('2026-12-18', 84, 88, 52.0, 62.0, 33.45, 'Existing v3 AI note', 'simulated-mock-v0.1', 1700000000000);
+        """
+        #expect(sqlite3_exec(rawDb, v3SQL, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close_v2(rawDb)
+
+        // Open via DatabaseService -> runs v4_dec024_scoring_v2 losslessly
+        let dbService = try DatabaseService(customPath: dbPath)
+
+        // Legacy v3 row stays intact with nil v4 fields
+        let legacy = try #require(try await dbService.fetchDailyEvaluation(for: "2026-12-18"))
+        #expect(legacy.readinessScore == 84)
+        #expect(legacy.aiSynthesisMarkdown == "Existing v3 AI note")
+        #expect(legacy.rhrBaseline60d == nil)
+        #expect(legacy.sleepContributors == nil)
+        #expect(legacy.readinessContributors == nil)
+
+        // Round-trip all 7 new DEC-024 fields including JSON-encoded contributors
+        let sleepContrib = SleepContributors(
+            totalSleep: 98,
+            efficiency: 100,
+            deepSleep: 92,
+            remSleep: 95,
+            latency: 100,
+            timing: 94,
+            restfulness: 88
+        )
+        let readinessContrib = ReadinessContributors(
+            rhrScore: 100,
+            hrvBalanceScore: 93,
+            recoveryIndexScore: 96,
+            recoveryIndexHours: 6.2,
+            previousNightSleepScore: sleepContrib.compositeScore,
+            sleepBalanceScore: 95,
+            temperatureScore: 100,
+            respiratoryRateScore: 98
+        )
+        let upgraded = DailyEvaluationRecord(
+            evaluationDate: "2026-12-19",
+            readinessScore: readinessContrib.compositeScore,
+            sleepScore: sleepContrib.compositeScore,
+            rhrBaseline: 51.5,
+            hrvBaseline: 64.0,
+            temperatureBaseline: 33.50,
+            rhrBaseline60d: 52.2,
+            hrvBaseline60d: 61.8,
+            sleepDurationBaseline14d: 462.0,
+            sleepDurationBaseline60d: 455.0,
+            recoveryIndexHours: 6.2,
+            sleepContributors: sleepContrib,
+            readinessContributors: readinessContrib,
+            aiSynthesisMarkdown: "v4 AI note",
+            aiModelTag: "simulated-mock-v0.1",
+            generatedAt: 1700086400000
+        )
+        try await dbService.saveDailyEvaluation(upgraded)
+
+        let hydrated = try #require(try await dbService.fetchDailyEvaluation(for: "2026-12-19"))
+        #expect(hydrated == upgraded)
+        #expect(hydrated.rhrBaseline60d == 52.2)
+        #expect(hydrated.hrvBaseline60d == 61.8)
+        #expect(hydrated.sleepDurationBaseline14d == 462.0)
+        #expect(hydrated.sleepDurationBaseline60d == 455.0)
+        #expect(hydrated.recoveryIndexHours == 6.2)
+        #expect(hydrated.sleepContributors == sleepContrib)
+        #expect(hydrated.readinessContributors == readinessContrib)
+    }
+
+    @Test("DailyEvaluationEngine scores Hammock HR curve (early nadir -> Recovery Index >= 6h) higher than Downward-Slope HR curve (late nadir)")
+    func testRecoveryIndexHammockVsDownwardSlope() async throws {
+        let utc = TimeZone(secondsFromGMT: 0)!
+        let startMs = Self.utcTimestampMs(year: 2026, month: 12, day: 19, hour: 0, minute: 0)
+        let endMs = Self.utcTimestampMs(year: 2026, month: 12, day: 19, hour: 8, minute: 0) // 8h = 96 5-min epochs
+
+        func evaluateCurve(hrAtHour: (Double) -> Double) async throws -> DailyEvaluationRecord {
+            let db = try DatabaseService(inMemory: true)
+            let engine = DailyEvaluationEngine(database: db)
+            var samples: [BiometricSampleRecord] = []
+            for idx in 0..<96 {
+                let ts = startMs + Int64(idx * 300_000)
+                let hoursIn = Double(idx) * 5.0 / 60.0
+                samples.append(BiometricSampleRecord(
+                    timestamp: ts,
+                    heartRateBpm: hrAtHour(hoursIn),
+                    rmssdMs: 65.0,
+                    motionIntensity: 0.02,
+                    ppgSignalQuality: 1.0
+                ))
+            }
+            try await db.saveBiometricSamples(samples)
+            let stages = [SleepStage.awake, .awake, .awake] + Array(repeating: .deep, count: 20) + Array(repeating: .light, count: 50) + Array(repeating: .rem, count: 23)
+            let episode = SleepEpisodeRecord(
+                sessionId: "sleep_curve",
+                startTime: startMs,
+                endTime: endMs,
+                durationSeconds: 28_800,
+                efficiencyRatio: 0.96,
+                deepSleepSeconds: 6000,
+                remSleepSeconds: 6900,
+                lightSleepSeconds: 15_000,
+                awakeSeconds: 900,
+                lowestHeartRate: 0,
+                averageHeartRate: 0,
+                averageRmssd: 0,
+                temperatureDeviation: 0,
+                sleepStages: stages
+            )
+            let (evalOpt, _) = try await engine.evaluateSleepSession(episode, timeZone: utc)
+            return try #require(evalOpt)
+        }
+
+        // Hammock curve: HR dips to lowest (50 bpm) at 1.5h into sleep -> ~6.5h remaining -> Recovery Index = 100
+        let hammockEval = try await evaluateCurve { hour in
+            50.0 + abs(hour - 1.5) * 2.0
+        }
+        // Downward-slope curve: HR stays elevated and only hits lowest (50 bpm) at 7.5h -> ~0.5h remaining -> Recovery Index = 40
+        let downwardEval = try await evaluateCurve { hour in
+            50.0 + max(0.0, 7.5 - hour) * 2.0
+        }
+
+        let hammockHours = try #require(hammockEval.recoveryIndexHours)
+        let downwardHours = try #require(downwardEval.recoveryIndexHours)
+        #expect(hammockHours >= 6.0)
+        #expect(downwardHours <= 1.0)
+        #expect(hammockEval.readinessContributors?.recoveryIndexScore == 100)
+        #expect((downwardEval.readinessContributors?.recoveryIndexScore ?? 100) < 55)
+        #expect(hammockEval.readinessScore > downwardEval.readinessScore)
+    }
+
+    @Test("DailyEvaluationEngine cascades dual-window 14d vs 60d EMAs accurately and carries forward 60d baselines when vitals are missing")
+    func testDualWindow14dVs60dEMACascadeAndMissingVitalsProtection() async throws {
+        let dbService = try DatabaseService(inMemory: true)
+        let engine = DailyEvaluationEngine(database: dbService)
+        let utc = TimeZone(secondsFromGMT: 0)!
+
+        func runNight(day: Int, hr: Double?, rmssd: Double?, sleepHours: Int) async throws -> DailyEvaluationRecord {
+            let start = Self.utcTimestampMs(year: 2026, month: 11, day: day, hour: 0)
+            let durSec = sleepHours * 3600
+            let end = start + Int64(durSec) * 1000
+            if let hr, let rmssd {
+                try await dbService.saveBiometricSamples([
+                    BiometricSampleRecord(timestamp: start + 300_000, heartRateBpm: hr, rmssdMs: rmssd, motionIntensity: 0.02, ppgSignalQuality: 1.0)
+                ])
+            }
+            let episode = SleepEpisodeRecord(
+                sessionId: "sleep_nov_\(day)",
+                startTime: start,
+                endTime: end,
+                durationSeconds: durSec,
+                efficiencyRatio: 0.92,
+                deepSleepSeconds: 5400,
+                remSleepSeconds: 5400,
+                lightSleepSeconds: max(0, durSec - 12_000),
+                awakeSeconds: 1200,
+                lowestHeartRate: 0,
+                averageHeartRate: 0,
+                averageRmssd: 0,
+                temperatureDeviation: 0
+            )
+            let (evalOpt, _) = try await engine.evaluateSleepSession(episode, timeZone: utc)
+            return try #require(evalOpt)
+        }
+
+        // Day 1: RHR=50, HRV=70, 8h (asleep=460 min)
+        let day1 = try await runNight(day: 1, hr: 50.0, rmssd: 70.0, sleepHours: 8)
+        #expect(day1.rhrBaseline == 50.0)
+        #expect(day1.rhrBaseline60d == 50.0)
+        #expect(day1.hrvBaseline == 70.0)
+        #expect(day1.hrvBaseline60d == 70.0)
+        #expect(day1.sleepDurationBaseline14d == 460.0)
+        #expect(day1.sleepDurationBaseline60d == 460.0)
+
+        // Day 2: RHR=60, HRV=50, 6h (asleep=340 min) -> 14d moves faster than 60d!
+        let day2 = try await runNight(day: 2, hr: 60.0, rmssd: 50.0, sleepHours: 6)
+        let expectedRhr14 = SignalProcessor.updateExponentialMovingAverage(currentBaseline: 50.0, newDailyValue: 60.0, windowDays: 14.0)
+        let expectedRhr60 = SignalProcessor.updateEMA60d(current: 60.0, previous: 50.0)
+        let expectedHrv14 = SignalProcessor.updateExponentialMovingAverage(currentBaseline: 70.0, newDailyValue: 50.0, windowDays: 14.0)
+        let expectedHrv60 = SignalProcessor.updateEMA60d(current: 50.0, previous: 70.0)
+        let expectedSleep14 = SignalProcessor.updateExponentialMovingAverage(currentBaseline: 460.0, newDailyValue: 340.0, windowDays: 14.0)
+        let expectedSleep60 = SignalProcessor.updateEMA60d(current: 340.0, previous: 460.0)
+
+        #expect(abs(day2.rhrBaseline - expectedRhr14) < 0.0001)
+        #expect(abs((day2.rhrBaseline60d ?? 0) - expectedRhr60) < 0.0001)
+        #expect(day2.rhrBaseline > (day2.rhrBaseline60d ?? 0)) // 14d rises faster than 60d
+        #expect(abs(day2.hrvBaseline - expectedHrv14) < 0.0001)
+        #expect(abs((day2.hrvBaseline60d ?? 0) - expectedHrv60) < 0.0001)
+        #expect(day2.hrvBaseline < (day2.hrvBaseline60d ?? 0)) // 14d drops faster than 60d
+        #expect(abs((day2.sleepDurationBaseline14d ?? 0) - expectedSleep14) < 0.0001)
+        #expect(abs((day2.sleepDurationBaseline60d ?? 0) - expectedSleep60) < 0.0001)
+
+        // Day 3: Missing biometrics -> BOTH 14d and 60d RHR/HRV baselines carry forward unchanged!
+        let day3 = try await runNight(day: 3, hr: nil, rmssd: nil, sleepHours: 8)
+        #expect(day3.rhrBaseline == day2.rhrBaseline)
+        #expect(day3.rhrBaseline60d == day2.rhrBaseline60d)
+        #expect(day3.hrvBaseline == day2.hrvBaseline)
+        #expect(day3.hrvBaseline60d == day2.hrvBaseline60d)
     }
 }

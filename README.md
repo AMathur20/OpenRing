@@ -5,7 +5,7 @@
 OpenRing restores device sovereignty by establishing an offline BLE bridge directly between your Oura Ring’s flash memory and your iPhone. It bypasses cloud accounts and recurring subscription paywalls — running natively in Swift 6 & SwiftUI with zero network APIs in code, local SQLite WAL persistence, deterministic digital signal processing (DSP), and a local-first Edge AI coaching architecture.
 
 > [!NOTE]
-> **Current Release ([`v0.3.1.1`](https://github.com/AMathur20/OpenRing/releases/tag/v0.3.1.1) / `0.3.1.1`, build `6`):** Cracks physical **Oura Ring Gen 3** (`fw 2.10.4`) post-wake **`0x5A` MSB-first 30-second chunk hardware hypnograms** anchored to **`0x76` (`bedtime_period`)**, filters `0x80` daytime IBI motion spikes (`|diff| <= 300 ms`), runs a lossless `v2` launch auto-heal reprocess preserving AI syntheses, and introduces a dedicated **`RingConnectionView`** in Settings. Verified with **131 Swift Testing tests + 58 `TestRunner` tests** (0 warnings on Swift `6.1.2` & `6.4.4`). **No `.gguf` download is required to build or run.** See [`docs/releases/RELEASE_v0.3.1.1.md`](docs/releases/RELEASE_v0.3.1.1.md).
+> **Current Release ([`v0.3.2`](https://github.com/AMathur20/OpenRing/releases/tag/v0.3.2) / `0.3.2`, build `7`):** Ships the **`DEC-024`** scoring calibration across DSP, SQLite (`v4_dec024_scoring_v2`), AI prompts, and SwiftUI — adding a **7-contributor Sleep Score**, **3-pillar multi-window Readiness** (6-Hour Recovery Index, `±2.5 bpm` RHR deadband, two-sided `±0.50 °C` temperature symmetry, 14d/60d slow EMA baselines), `85/70/60` qualitative `ScoreTier` labels, Gen 3 **`0x58`** contributor decoding, Readiness/Sleep contributor cards, and lossless `v3` launch auto-recompute. Verified with **141 Swift Testing tests (`64/10/36/11/20`) + 58 `TestRunner` tests** (0 warnings on Swift `6.1.2` & `6.4.4`). **No `.gguf` download is required to build or run.** See [`docs/releases/RELEASE_v0.3.2.md`](docs/releases/RELEASE_v0.3.2.md).
 
 ---
 
@@ -13,8 +13,8 @@ OpenRing restores device sovereignty by establishing an offline BLE bridge direc
 
 * **Zero-Telemetry Biometric Air-Gap:** Zero analytics, cloud accounts, or biometric network egress ever (`DEC-006` amended by `DEC-021`). All BLE sync, SQLite storage, scoring, and inference run locally on-device.
 * **Direct Gen 3 BLE Protocol & Keychain Security:** Native CoreBluetooth (`0x98ED`), AES-128-ECB-PKCS#7 challenge-response auth (`0x2F`), pre-paired hex key import & factory-reset `0x24`→`0x25` provisioning persisted in Apple Keychain, fast `bytesLeft`-driven incremental pagination (`64` events/page), `autoSyncOnConnect`, and automatic foreground reconnect.
-* **Lossless Raw Archival & Hardware Hypnograms:** Every BLE frame persists losslessly in native `libsqlite3` WAL (`raw_ingestion_log`, zero external dependencies) with chunked reprocessing. Decodes Gen 3 `0x5A`+`0x76` hardware hypnograms, `0x5D` nocturnal HRV, `0x46`/`0x75` skin temperature, `0x6A`/`0x72`/`0x60` overnight streams, and `0x80` daytime vitals, with a calibrated 4-stage heuristic fallback when hardware stages are absent.
-* **Native 4-Tab SwiftUI Experience:** **Readiness** (radial gauge, 14-day EMA deltas, Live Daytime Vitals, 7d/14d/30d trends), **Sleep** (interactive 60 FPS floating `RectangleMark` hypnogram), **Recovery** (foreground-gated Markdown coaching with non-diagnostic framing; `MockInferenceBackend` active today, real `llama.cpp` + Metal GPU in `v0.4`), and **Settings** (`RingConnectionView`, `°F`/`°C` preference, file-based CSV/JSON export, and offline Raw Event Tag Inspector).
+* **Lossless Raw Archival, Hardware Hypnograms & `DEC-024` Scoring:** Every BLE frame persists losslessly in native `libsqlite3` WAL (`raw_ingestion_log`, zero external dependencies) with chunked reprocessing. Decodes Gen 3 `0x5A`+`0x76` hardware hypnograms, `0x58` sleep contributors, `0x5D` nocturnal HRV, `0x46`/`0x75` skin temperature, `0x6A`/`0x72`/`0x60` overnight streams, and `0x80` daytime vitals (`|diff| <= 300 ms`), powering 7-contributor Sleep and 3-pillar dual-window (14d/60d) Readiness scoring.
+* **Native 4-Tab SwiftUI Experience:** **Readiness** (radial gauge, `ScoreTier` badge, 14d/60d deltas, `Readiness Contributors`, Live Daytime Vitals, 7d/14d/30d trends), **Sleep** (interactive 60 FPS floating `RectangleMark` hypnogram & 7-factor `Sleep Contributors`), **Recovery** (foreground-gated Markdown coaching; `MockInferenceBackend` active today, real `llama.cpp` + Metal GPU in `v0.4`), and **Settings** (`RingConnectionView`, `°F`/`°C` preference, file-based CSV/JSON export, and offline Raw Event Tag Inspector).
 
 ---
 
@@ -22,10 +22,9 @@ OpenRing restores device sovereignty by establishing an offline BLE bridge direc
 
 | Milestone | Status | Focus |
 | :--- | :--- | :--- |
-| **`v0.1` – `v0.3.1`** | Completed | Core BLE/Crypto, Gen 3 odd opcodes & fast incremental sync, SQLite WAL hardening, Core UX, CI, overnight Gen 3 decoders & heuristic sleep |
-| **`v0.3.1.1`** | **Current Release** | Gen 3 `0x5A` MSB-first 30s + `0x76` bedtime-anchored hardware hypnograms, `0x80` artifact filter, lossless `v2` auto-heal, `RingConnectionView` |
-| **`v0.3.2`** | Planned *(Next)* | `DEC-016` v2 Scoring Calibration (7-contributor Sleep Score, Recovery Index 6-hour rule, RHR deadband, two-sided temp, 14d/60d baselines; gated on 1 additional overnight capture — [`DEC-024`](docs/Decisions%20Log.md#dec-024-scoring-calibration-v2-7-contributor-sleep-score--multi-window-readiness-model-v032-amends-dec-016)) |
-| **`v0.4`** | Planned | Phase 6B real on-device `llama.cpp` + Metal GPU with opt-in, RAM-recommended, SHA-256-verified `.gguf` downloader |
+| **`v0.1` – `v0.3.1.1`** | Completed | Core BLE/Crypto, Gen 3 odd opcodes & fast incremental sync, SQLite WAL hardening, Core UX, CI, overnight Gen 3 decoders, `0x5A`+`0x76` hardware hypnograms, `0x80` filter, `RingConnectionView` |
+| **`v0.3.2`** | **Current Release** | `DEC-024` Scoring Calibration (7-contributor Sleep Score, Recovery Index 6-hour rule, `±2.5 bpm` RHR deadband, two-sided `±0.50 °C` temp, 14d/60d baselines, `85/70/60` tiers, `0x58` decoder, `v4` SQLite migration & contributor cards) |
+| **`v0.4`** | Planned *(Next)* | Phase 6B real on-device `llama.cpp` + Metal GPU with opt-in, RAM-recommended, SHA-256-verified `.gguf` downloader |
 | **`v1.0`** | Planned | Background `willRestoreState` BLE sync, native `completeUnlessOpen` SQLite encryption, App Icon & sideload release |
 | **`v2.0` / `v3.0`** | Future | Opt-in model updater, custom GGUF import, Daily Steps Counter, Workouts, iPad/macOS & Android (`v2.0`); opt-in Write to Apple Health (`v3.0`) |
 
@@ -37,7 +36,7 @@ See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the full milestone tracker and rele
 
 ### Prerequisites
 * macOS 14.0+ with Swift 6.0+ (Xcode 16+ / Swift `6.1.2` or Xcode 27.3 / Swift `6.4.4`)
-* **No `.gguf` model download required** for building, testing, or deploying `v0.3.1.1`.
+* **No `.gguf` model download required** for building, testing, or deploying `v0.3.2`.
 
 ### Run on iPhone (Xcode)
 1. Open [`OpenRing.xcodeproj`](OpenRing.xcodeproj) in Xcode.
@@ -56,10 +55,10 @@ For full dual-toolchain CLI verification, the 58-test standalone `TestRunner`, `
 
 ## Documentation
 
-* [**`docs/releases/RELEASE_v0.3.1.1.md`**](docs/releases/RELEASE_v0.3.1.1.md) — Current `v0.3.1.1` release notes *(earlier releases in [`docs/releases/`](docs/releases))*
-* [**`docs/ROADMAP.md`**](docs/ROADMAP.md) — Live `v0.3.1.1 → v0.3.2 → v0.4 → v1.0 → v2.0 → v3.0` milestone tracker
-* [**`docs/TESTING.md`**](docs/TESTING.md) — Automated test suites (`131 + 58`), `MockRunner`, CI, and physical iPhone + Gen 3 pairing runbook
-* [**`docs/Math_Logic.md`**](docs/Math_Logic.md) — Shipped `v0.3.1.1` DSP/scoring math and planned `v0.3.2` (`DEC-024`) calibration spec
+* [**`docs/releases/RELEASE_v0.3.2.md`**](docs/releases/RELEASE_v0.3.2.md) — Current `v0.3.2` release notes *(earlier releases in [`docs/releases/`](docs/releases))*
+* [**`docs/ROADMAP.md`**](docs/ROADMAP.md) — Live `v0.3.2 → v0.4 → v1.0 → v2.0 → v3.0` milestone tracker
+* [**`docs/TESTING.md`**](docs/TESTING.md) — Automated test suites (`141 + 58`), `MockRunner`, CI, and physical iPhone + Gen 3 pairing runbook
+* [**`docs/Math_Logic.md`**](docs/Math_Logic.md) — Shipped `v0.3.2` (`DEC-024`) scoring formulas, curves, and legacy `v0.3.1.1` reference
 * [**`docs/Decisions Log.md`**](docs/Decisions%20Log.md) — Architecture Decision Records (`DEC-001` – `DEC-024`)
 * [**`docs/Implementation Plan.md`**](docs/Implementation%20Plan.md) — Detailed phased execution plan and completed T1–T5 tracks
 * [**`docs/OpenRing App Engineering Docs.md`**](docs/OpenRing%20App%20Engineering%20Docs.md) — Unified PRD, Technical Design Document, and Gen 3 BLE tag catalog

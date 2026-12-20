@@ -326,5 +326,25 @@ struct EventDecoderTests {
         #expect(n4E == "sleep_phase_details")
         #expect(p4E == .sleepPhases(stages: [.deep, .light, .rem, .awake]))
     }
+
+    @Test("Decode Sleep Summary 4 Contributors (Tag 0x58) from real Gen 3 fw 2.10.4 capture")
+    func testDecodeSleepSummaryContributors0x58() {
+        // Real captured 0x58: 49 60 63 4c 56 47 47 -> [73, 96, 99, 76, 86, 71, 71]
+        let prefixed = Data([0xDE, 0xAD, 0x49, 0x60, 0x63, 0x4C, 0x56, 0x47, 0x47])
+        let slice = prefixed[2...]
+        #expect(slice.startIndex == 2)
+
+        let (name, payload) = RingEvent.decodeEventBody(tag: 0x58, body: slice)
+        #expect(name == "sleep_summary_4")
+        #expect(payload == .sleepSummaryContributors(SleepSummaryContributors(
+            rawScores: [73, 96, 99, 76, 86, 71, 71]
+        )))
+
+        // Short (< 7B) payload falls back cleanly to .raw
+        let shortBody = Data([0x49, 0x60, 0x63])
+        let (nShort, pShort) = RingEvent.decodeEventBody(tag: 0x58, body: shortBody)
+        #expect(nShort == "sleep_summary_4")
+        #expect(pShort == .raw(bytes: shortBody))
+    }
 }
 

@@ -62,7 +62,7 @@ public struct ReadinessDashboardView: View {
                         ScoreGaugeView(
                             score: viewModel.readinessScore,
                             title: "Readiness",
-                            subtitle: viewModel.readinessTitle,
+                            subtitle: viewModel.readinessTierLabel,
                             size: 190,
                             lineWidth: 16
                         )
@@ -109,6 +109,11 @@ public struct ReadinessDashboardView: View {
 
                         // Driver-Aware Autonomic Load Summary Card
                         autonomicSummaryCard
+
+                        // DEC-024 Readiness Contributors Breakdown Card
+                        if let contributors = viewModel.readinessContributors {
+                            readinessContributorsCard(contributors)
+                        }
 
                         // Live Daytime Vitals (0x80 IBI & 0x46 Temp)
                         if viewModel.hasDaytimeTelemetry, let summary = viewModel.daytimeSummary {
@@ -468,7 +473,7 @@ public struct ReadinessDashboardView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Image(systemName: "bolt.heart")
-                    .foregroundColor(Theme.scoreColor(for: viewModel.readinessScore))
+                    .foregroundColor(tierColor(for: viewModel.readinessTier))
                 Text("Autonomic Balance")
                     .font(.subheadline)
                     .fontWeight(.semibold)
@@ -488,6 +493,123 @@ public struct ReadinessDashboardView: View {
             RoundedRectangle(cornerRadius: 14)
                 .stroke(Theme.cardBorder, lineWidth: 1)
         )
+    }
+
+    private func readinessContributorsCard(_ contributors: ReadinessContributors) -> some View {
+        let recHours = viewModel.recoveryIndexHours ?? contributors.recoveryIndexHours
+        let recDetail = recHours.map { Self.formatHoursAndMinutes($0) }
+
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("Readiness Contributors")
+                    .font(.headline)
+                    .foregroundColor(.primary)
+                Spacer()
+                Text(contributors.tier.label)
+                    .font(.caption)
+                    .fontWeight(.semibold)
+                    .foregroundColor(tierColor(for: contributors.tier))
+                    .lineLimit(1)
+            }
+
+            VStack(spacing: 12) {
+                contributorRow(title: "HRV Balance", score: contributors.hrvBalanceScore)
+                contributorRow(title: "Resting HR", score: contributors.rhrScore)
+                contributorRow(title: "Recovery Index", detail: recDetail, score: contributors.recoveryIndexScore)
+                contributorRow(title: "Previous Night", score: contributors.previousNightSleepScore)
+                contributorRow(title: "Sleep Balance", score: contributors.sleepBalanceScore)
+                contributorRow(title: "Body Temp", score: contributors.temperatureScore)
+                if let respScore = contributors.respiratoryRateScore {
+                    contributorRow(title: "Respiratory Rate", score: respScore)
+                }
+            }
+        }
+        .padding(16)
+        .background(Theme.secondaryBackground)
+        .cornerRadius(16)
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(Theme.cardBorder, lineWidth: 1)
+        )
+    }
+
+    private func contributorRow(
+        title: String,
+        detail: String? = nil,
+        score: Int
+    ) -> some View {
+        let clamped = min(max(score, 0), 100)
+        let tier = ScoreTier(score: clamped)
+        let color = tierColor(for: tier)
+        let fraction = Double(clamped) / 100.0
+
+        return VStack(spacing: 5) {
+            HStack(spacing: 6) {
+                Text(title)
+                    .font(.subheadline)
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+
+                if let detail {
+                    Text(detail)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 8)
+
+                Text(tier.label)
+                    .font(.caption2)
+                    .fontWeight(.semibold)
+                    .foregroundColor(color)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(color.opacity(0.12))
+                    .clipShape(Capsule())
+
+                Text("\(clamped)")
+                    .font(.subheadline)
+                    .fontWeight(.bold)
+                    .monospacedDigit()
+                    .foregroundColor(.primary)
+                    .frame(minWidth: 28, alignment: .trailing)
+            }
+
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(color.opacity(0.18))
+                        .frame(height: 6)
+                    Capsule()
+                        .fill(color)
+                        .frame(width: geo.size.width * CGFloat(fraction), height: 6)
+                }
+            }
+            .frame(height: 6)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(title)
+        .accessibilityValue("\(clamped) out of 100, \(tier.label)\(detail.map { ", \($0)" } ?? "")")
+    }
+
+    private func tierColor(for tier: ScoreTier) -> Color {
+        switch tier {
+        case .optimal: return Theme.optimal
+        case .good: return Theme.nominal
+        case .fair: return Theme.strain
+        case .payAttention: return Theme.critical
+        }
+    }
+
+    private static func formatHoursAndMinutes(_ hours: Double) -> String {
+        let totalMinutes = max(0, Int(round(hours * 60.0)))
+        let h = totalMinutes / 60
+        let m = totalMinutes % 60
+        return h > 0 ? "\(h)h \(m)m" : "\(m)m"
     }
 
     // MARK: - Computed Status Helpers

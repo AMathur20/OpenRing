@@ -521,6 +521,9 @@ public actor SyncCoordinator {
                 let dirtyIdx = recordSleepPhaseDataChunk(chunk, summaryTimestampMs: baseTimestampMs)
                 dirtyPhaseSummaryIndices.insert(dirtyIdx)
 
+            case .sleepSummaryContributors:
+                recognizedCount += 1
+
             case .sleepPhases(let stages):
                 recognizedCount += 1
                 guard !stages.isEmpty else { break }
@@ -683,7 +686,7 @@ public actor SyncCoordinator {
     /// and optionally cascading `DailyEvaluationEngine.recomputeEvaluations(from:)` while preserving AI summaries.
     @discardableResult
     public func reprocessStoredRawPackets(recomputeEvaluations: Bool = true) async throws -> RawReprocessSummary {
-        let reprocessTags: [UInt8] = [0x42, 0x46, 0x4B, 0x4E, 0x5A, 0x5D, 0x60, 0x69, 0x6A, 0x72, 0x75, 0x76, 0x80]
+        let reprocessTags: [UInt8] = [0x42, 0x46, 0x4B, 0x4E, 0x58, 0x5A, 0x5D, 0x60, 0x69, 0x6A, 0x72, 0x75, 0x76, 0x80]
         let pageSize = 2000
 
         // 1. Collect all stored 0x42 time-sync anchors in insertion order

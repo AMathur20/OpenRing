@@ -165,6 +165,13 @@ public actor LLMInferenceService {
                         rhrBaseline: evaluation.rhrBaseline,
                         hrvBaseline: evaluation.hrvBaseline,
                         temperatureBaseline: evaluation.temperatureBaseline,
+                        rhrBaseline60d: evaluation.rhrBaseline60d,
+                        hrvBaseline60d: evaluation.hrvBaseline60d,
+                        sleepDurationBaseline14d: evaluation.sleepDurationBaseline14d,
+                        sleepDurationBaseline60d: evaluation.sleepDurationBaseline60d,
+                        recoveryIndexHours: evaluation.recoveryIndexHours,
+                        sleepContributors: evaluation.sleepContributors,
+                        readinessContributors: evaluation.readinessContributors,
                         aiSynthesisMarkdown: accumulatedText,
                         aiModelTag: backendTag,
                         generatedAt: completedAtMs

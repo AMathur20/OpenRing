@@ -1006,9 +1006,13 @@ func runAllTests() async {
         try expect(abs(updatedEpisode.temperatureDeviation) < 0.01, "First night establishes rolling thermal EMA baseline (deviation ~0.0 C)")
         try expect(abs((evaluation.temperatureBaseline ?? 0.0) - 33.65) < 0.01, "First night temperature baseline should be mean raw temp (33.65 C)")
         
-        // Verify scores & baselines
-        try expect(evaluation.sleepScore == 100, "8 hours, 90% efficiency, >90m deep/REM must achieve Sleep Score 100")
-        try expect(evaluation.readinessScore >= 95, "Optimal biometrics should yield readiness >= 95")
+        // Verify scores, DEC-024 v2 contributors, ScoreTier, & baselines
+        try expect(evaluation.sleepScore >= 90, "8 hours, 90% efficiency, >90m deep/REM must achieve Sleep Score >= 90 under DEC-024 v2, got \(evaluation.sleepScore)")
+        try expect(evaluation.sleepContributors != nil, "DEC-024 v2 evaluation must persist SleepContributors")
+        try expect(evaluation.readinessContributors != nil, "DEC-024 v2 evaluation must persist ReadinessContributors")
+        try expect(ScoreTier(score: evaluation.sleepScore) == .optimal, "Sleep Score >= 85 must map to ScoreTier.optimal")
+        try expect(ScoreTier(score: evaluation.readinessScore) == .optimal, "Readiness Score >= 85 must map to ScoreTier.optimal")
+        try expect(evaluation.readinessScore >= 90, "Optimal biometrics should yield readiness >= 90, got \(evaluation.readinessScore)")
         try expect(evaluation.rhrBaseline == 48.0, "First night RHR baseline should be 48.0")
         try expect(abs(evaluation.hrvBaseline - 76.0) < 0.1, "First night HRV baseline should be 76.0")
     }

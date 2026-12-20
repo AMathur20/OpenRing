@@ -155,7 +155,7 @@ public enum PromptBuilder {
         default: sleepTier = "Fragmented Rest"
         }
         
-        return """
+        var table = """
         | Metric | Last Night | 14-Day Baseline | Status Delta |
         |---|---|---|---|
         | Resting Heart Rate (RHR) | \(rhrLastNightStr) | \(rhrBase) bpm | \(rhrDeltaStr) |
@@ -168,6 +168,20 @@ public enum PromptBuilder {
         | Readiness Index | \(evaluation.readinessScore) / 100 | 85 / 100 | \(readinessTier) |
         | Sleep Score | \(evaluation.sleepScore) / 100 | 85 / 100 | \(sleepTier) |
         """
+
+        if let recoveryHours = evaluation.recoveryIndexHours {
+            let recoveryStatus = recoveryHours >= 6.0 ? "Optimal (Early HR Dip)" : (recoveryHours >= 3.0 ? "Moderate (Mid-Night Dip)" : "Late HR Dip")
+            table += "\n| Recovery Index | \(String(format: "%.1f", recoveryHours)) h | >= 6.0 h (Target) | \(recoveryStatus) |"
+        }
+
+        if let sleepContrib = evaluation.sleepContributors {
+            let latencyStatus = sleepContrib.latency >= 85 ? "Optimal" : (sleepContrib.latency >= 70 ? "Good" : "Suboptimal")
+            let restfulnessStatus = sleepContrib.restfulness >= 85 ? "Calm" : (sleepContrib.restfulness >= 70 ? "Moderate Movement" : "Restless")
+            table += "\n| Sleep Latency Score | \(sleepContrib.latency) / 100 | 85 / 100 | \(latencyStatus) |"
+            table += "\n| Sleep Restfulness Score | \(sleepContrib.restfulness) / 100 | 85 / 100 | \(restfulnessStatus) |"
+        }
+
+        return table
     }
     
     // MARK: - Validation

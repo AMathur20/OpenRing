@@ -49,7 +49,7 @@ public struct SleepArchitectureView: View {
                         ScoreGaugeView(
                             score: viewModel.sleepScore,
                             title: "Sleep Score",
-                            subtitle: viewModel.sleepTitle,
+                            subtitle: viewModel.sleepTierLabel,
                             size: 190,
                             lineWidth: 16
                         )
@@ -80,6 +80,11 @@ public struct SleepArchitectureView: View {
 
                         // Sleep Architecture Stage Durations Breakdown
                         stageBreakdownCard
+
+                        // DEC-024 Sleep Contributors Breakdown Card
+                        if let contributors = viewModel.sleepContributors {
+                            sleepContributorsCard(contributors)
+                        }
 
                         // Nocturnal Vitals Summary Card
                         nocturnalVitalsCard
@@ -252,6 +257,103 @@ public struct SleepArchitectureView: View {
         .accessibilityElement(children: .combine)
         .accessibilityLabel(title)
         .accessibilityValue("\(timeStr), \(pct) percent")
+    }
+
+    private func sleepContributorsCard(_ contributors: SleepContributors) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("Sleep Contributors")
+                    .font(.headline)
+                    .foregroundColor(.primary)
+                Spacer()
+                Text(contributors.tier.label)
+                    .font(.caption)
+                    .fontWeight(.semibold)
+                    .foregroundColor(tierColor(for: contributors.tier))
+                    .lineLimit(1)
+            }
+
+            VStack(spacing: 12) {
+                contributorRow(title: "Total Sleep", score: contributors.totalSleep)
+                contributorRow(title: "Efficiency", score: contributors.efficiency)
+                contributorRow(title: "Deep Sleep", score: contributors.deepSleep)
+                contributorRow(title: "REM Sleep", score: contributors.remSleep)
+                contributorRow(title: "Latency", score: contributors.latency)
+                contributorRow(title: "Timing", score: contributors.timing)
+                contributorRow(title: "Restfulness", score: contributors.restfulness)
+            }
+        }
+        .padding(16)
+        .background(Theme.secondaryBackground)
+        .cornerRadius(16)
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(Theme.cardBorder, lineWidth: 1)
+        )
+    }
+
+    private func contributorRow(
+        title: String,
+        score: Int
+    ) -> some View {
+        let clamped = min(max(score, 0), 100)
+        let tier = ScoreTier(score: clamped)
+        let color = tierColor(for: tier)
+        let fraction = Double(clamped) / 100.0
+
+        return VStack(spacing: 5) {
+            HStack(spacing: 6) {
+                Text(title)
+                    .font(.subheadline)
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+
+                Spacer(minLength: 8)
+
+                Text(tier.label)
+                    .font(.caption2)
+                    .fontWeight(.semibold)
+                    .foregroundColor(color)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(color.opacity(0.12))
+                    .clipShape(Capsule())
+
+                Text("\(clamped)")
+                    .font(.subheadline)
+                    .fontWeight(.bold)
+                    .monospacedDigit()
+                    .foregroundColor(.primary)
+                    .frame(minWidth: 28, alignment: .trailing)
+            }
+
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(color.opacity(0.18))
+                        .frame(height: 6)
+                    Capsule()
+                        .fill(color)
+                        .frame(width: geo.size.width * CGFloat(fraction), height: 6)
+                }
+            }
+            .frame(height: 6)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(title)
+        .accessibilityValue("\(clamped) out of 100, \(tier.label)")
+    }
+
+    private func tierColor(for tier: ScoreTier) -> Color {
+        switch tier {
+        case .optimal: return Theme.optimal
+        case .good: return Theme.nominal
+        case .fair: return Theme.strain
+        case .payAttention: return Theme.critical
+        }
     }
 
     private var nocturnalVitalsCard: some View {

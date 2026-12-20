@@ -509,4 +509,69 @@ struct OpenRingAITests {
         #expect(!may9Prompt.contains("48 bpm"))
         #expect(!may9Prompt.contains("0h 0m"))
     }
+
+    @Test("PromptBuilder includes DEC-024 Recovery Index & sleep latency/restfulness when available and LLMInferenceService preserves v4 fields on save")
+    func testDec024PromptEnrichmentAndV4FieldPreservation() async throws {
+        let db = try DatabaseService(inMemory: true)
+        let backend = CapturingBackend()
+        let service = LLMInferenceService(backend: backend, database: db, isForeground: true)
+
+        let sleepContrib = SleepContributors(
+            totalSleep: 96,
+            efficiency: 100,
+            deepSleep: 90,
+            remSleep: 95,
+            latency: 100,
+            timing: 92,
+            restfulness: 88
+        )
+        let readinessContrib = ReadinessContributors(
+            rhrScore: 100,
+            hrvBalanceScore: 94,
+            recoveryIndexScore: 100,
+            recoveryIndexHours: 6.4,
+            previousNightSleepScore: sleepContrib.compositeScore,
+            sleepBalanceScore: 96,
+            temperatureScore: 100,
+            respiratoryRateScore: nil
+        )
+        let record = DailyEvaluationRecord(
+            evaluationDate: "2026-12-19",
+            readinessScore: readinessContrib.compositeScore,
+            sleepScore: sleepContrib.compositeScore,
+            rhrBaseline: 51.0,
+            hrvBaseline: 64.0,
+            temperatureBaseline: 33.5,
+            rhrBaseline60d: 52.0,
+            hrvBaseline60d: 62.0,
+            sleepDurationBaseline14d: 450.0,
+            sleepDurationBaseline60d: 445.0,
+            recoveryIndexHours: 6.4,
+            sleepContributors: sleepContrib,
+            readinessContributors: readinessContrib,
+            generatedAt: 1_000
+        )
+        try await db.saveDailyEvaluation(record)
+
+        let stream = try await service.synthesizeDailyRecovery(for: "2026-12-19")
+        for await _ in stream {}
+
+        let prompts = await backend.capturedPrompts
+        #expect(prompts.count == 1)
+        #expect(prompts[0].contains("| Recovery Index | 6.4 h |"))
+        #expect(prompts[0].contains("| Sleep Latency Score | 100 / 100 |"))
+        #expect(prompts[0].contains("| Sleep Restfulness Score | 88 / 100 |"))
+        #expect(PromptBuilder.validatePromptStructure(prompts[0]) == true)
+
+        // Persisting AI synthesis MUST preserve all 7 v4 columns intact!
+        let persisted = try #require(try await db.fetchDailyEvaluation(for: "2026-12-19"))
+        #expect(persisted.aiSynthesisMarkdown != nil)
+        #expect(persisted.rhrBaseline60d == 52.0)
+        #expect(persisted.hrvBaseline60d == 62.0)
+        #expect(persisted.sleepDurationBaseline14d == 450.0)
+        #expect(persisted.sleepDurationBaseline60d == 445.0)
+        #expect(persisted.recoveryIndexHours == 6.4)
+        #expect(persisted.sleepContributors == sleepContrib)
+        #expect(persisted.readinessContributors == readinessContrib)
+    }
 }

@@ -119,69 +119,158 @@ public actor DailyEvaluationEngine {
             return (existingToday, updatedEpisode)
         }
 
-        // 6. Compute Sleep Score (0 - 100)
-        let sleepScore = SignalProcessor.computeSleepScore(
-            durationSeconds: updatedEpisode.durationSeconds,
-            efficiencyRatio: updatedEpisode.efficiencyRatio,
-            deepSleepSeconds: updatedEpisode.deepSleepSeconds,
-            remSleepSeconds: updatedEpisode.remSleepSeconds
+        // 6. Compute DEC-024 7-factor Sleep Score v2 contributors
+        let asleepFromStages = updatedEpisode.deepSleepSeconds + updatedEpisode.remSleepSeconds + updatedEpisode.lightSleepSeconds
+        let totalSleepSeconds = asleepFromStages > 0
+            ? asleepFromStages
+            : max(0, updatedEpisode.durationSeconds - updatedEpisode.awakeSeconds)
+
+        let latencyMinutes: Double?
+        let wakeTransitionsPerHour: Double
+        if let stages = updatedEpisode.sleepStages, !stages.isEmpty {
+            latencyMinutes = SignalProcessor.computeSleepLatencyMinutes(stages: stages, epochSeconds: 300.0)
+            wakeTransitionsPerHour = SignalProcessor.computeWakeTransitionsPerHour(
+                stages: stages,
+                totalSleepSeconds: Double(totalSleepSeconds)
+            )
+        } else {
+            latencyMinutes = nil
+            wakeTransitionsPerHour = 0.0
+        }
+
+        let midpointLocalHours = SignalProcessor.computeLocalMidpointHours(
+            startMs: updatedEpisode.startTime,
+            endMs: updatedEpisode.endTime,
+            timeZone: timeZone
         )
 
-        // 7. Update 14-day EMA baselines from prior evaluation only when actual nocturnal vitals exist.
+        let highMotionBurstRatio: Double
+        if !biometrics.isEmpty {
+            let highMotionCount = biometrics.filter { $0.motionIntensity > 0.30 }.count
+            highMotionBurstRatio = Double(highMotionCount) / Double(biometrics.count)
+        } else {
+            highMotionBurstRatio = 0.0
+        }
+
+        let sleepContributors = SignalProcessor.computeSleepContributors(
+            totalSleepSeconds: totalSleepSeconds,
+            efficiencyRatio: updatedEpisode.efficiencyRatio,
+            deepSleepSeconds: updatedEpisode.deepSleepSeconds,
+            remSleepSeconds: updatedEpisode.remSleepSeconds,
+            latencyMinutes: latencyMinutes,
+            midpointLocalHours: midpointLocalHours,
+            wakeTransitionsPerHour: wakeTransitionsPerHour,
+            highMotionBurstRatio: highMotionBurstRatio
+        )
+        let sleepScore = sleepContributors.compositeScore
+
+        // 7. Compute Recovery Index (6-Hour Rule) from timestamped nocturnal heart rates
+        let nocturnalHeartRates: [(timestampMs: Int64, bpm: Double)] = biometrics.compactMap { sample in
+            guard sample.heartRateBpm > 0 else { return nil }
+            return (timestampMs: sample.timestamp, bpm: sample.heartRateBpm)
+        }
+        let recoveryIndexHours = SignalProcessor.computeRecoveryIndexHours(
+            nocturnalHeartRates: nocturnalHeartRates,
+            sleepStartMs: updatedEpisode.startTime,
+            sleepEndMs: updatedEpisode.endTime
+        )
+
+        // 8. Update dual-window 14-day & 60-day EMA baselines from prior evaluation only when actual nocturnal vitals exist.
         //    When biometrics are absent, carry forward priorEvaluation baselines unchanged (falling back
         //    to 60.0 bpm / 45.0 ms only when no prior baseline exists).
         let hasHr = (lowestHr > 0 || avgHr > 0)
         let nightlyRhr: Double
-        let updatedRhrBaseline: Double
+        let updatedRhrBaseline14d: Double
+        let updatedRhrBaseline60d: Double?
+        let priorRhr60d = priorEvaluation?.rhrBaseline60d ?? priorEvaluation?.rhrBaseline
         if hasHr {
             nightlyRhr = (lowestHr > 0) ? Double(lowestHr) : avgHr
-            updatedRhrBaseline = SignalProcessor.updateExponentialMovingAverage(
+            updatedRhrBaseline14d = SignalProcessor.updateExponentialMovingAverage(
                 currentBaseline: priorEvaluation?.rhrBaseline,
                 newDailyValue: nightlyRhr,
                 windowDays: 14.0
             )
+            updatedRhrBaseline60d = SignalProcessor.updateEMA60d(
+                current: nightlyRhr,
+                previous: priorRhr60d
+            )
         } else {
             nightlyRhr = priorEvaluation?.rhrBaseline ?? 60.0
-            updatedRhrBaseline = priorEvaluation?.rhrBaseline ?? 60.0
+            updatedRhrBaseline14d = priorEvaluation?.rhrBaseline ?? 60.0
+            updatedRhrBaseline60d = priorRhr60d
         }
 
         let hasHrv = (avgRmssd > 0)
         let nightlyHrv: Double
-        let updatedHrvBaseline: Double
+        let updatedHrvBaseline14d: Double
+        let updatedHrvBaseline60d: Double?
+        let priorHrv60d = priorEvaluation?.hrvBaseline60d ?? priorEvaluation?.hrvBaseline
         if hasHrv {
             nightlyHrv = avgRmssd
-            updatedHrvBaseline = SignalProcessor.updateExponentialMovingAverage(
+            updatedHrvBaseline14d = SignalProcessor.updateExponentialMovingAverage(
                 currentBaseline: priorEvaluation?.hrvBaseline,
                 newDailyValue: nightlyHrv,
                 windowDays: 14.0
             )
+            updatedHrvBaseline60d = SignalProcessor.updateEMA60d(
+                current: nightlyHrv,
+                previous: priorHrv60d
+            )
         } else {
             nightlyHrv = priorEvaluation?.hrvBaseline ?? 45.0
-            updatedHrvBaseline = priorEvaluation?.hrvBaseline ?? 45.0
+            updatedHrvBaseline14d = priorEvaluation?.hrvBaseline ?? 45.0
+            updatedHrvBaseline60d = priorHrv60d
         }
 
-        // 8. Compute Readiness Score (0 - 100)
-        let baselineRhr = priorEvaluation?.rhrBaseline ?? nightlyRhr
-        let baselineHrv = priorEvaluation?.hrvBaseline ?? nightlyHrv
-
-        let readinessScore = SignalProcessor.computeReadinessScore(
-            nightlyRhr: nightlyRhr,
-            baselineRhr: baselineRhr,
-            nightlyHrv: nightlyHrv,
-            baselineHrv: baselineHrv,
-            temperatureDeviationCelsius: tempDev,
-            sleepEfficiencyPercent: updatedEpisode.efficiencyRatio * 100.0
+        let nightlySleepMinutes = Double(totalSleepSeconds) / 60.0
+        let priorSleep14d = priorEvaluation?.sleepDurationBaseline14d
+        let priorSleep60d = priorEvaluation?.sleepDurationBaseline60d ?? priorEvaluation?.sleepDurationBaseline14d
+        let updatedSleepDurationBaseline14d = SignalProcessor.updateExponentialMovingAverage(
+            currentBaseline: priorSleep14d,
+            newDailyValue: nightlySleepMinutes,
+            windowDays: 14.0
+        )
+        let updatedSleepDurationBaseline60d = SignalProcessor.updateEMA60d(
+            current: nightlySleepMinutes,
+            previous: priorSleep60d
         )
 
-        // 9. Persist Daily Evaluation Record — preserve ONLY today's existing AI synthesis (never prior day's!)
+        // 9. Compute DEC-024 3-pillar Readiness Score v2 contributors
+        let baselineRhr = priorEvaluation?.rhrBaseline ?? nightlyRhr
+        let baselineHrv14d = priorEvaluation?.hrvBaseline ?? nightlyHrv
+        let baselineHrv60d = priorHrv60d ?? baselineHrv14d
+        let sleepBalance60d = priorSleep60d ?? updatedSleepDurationBaseline60d
+
+        let readinessContributors = SignalProcessor.computeReadinessContributors(
+            nightlyRhr: nightlyRhr,
+            rhrBaseline: baselineRhr,
+            nightlyHrv: nightlyHrv,
+            hrvBaseline14d: baselineHrv14d,
+            hrvBaseline60d: baselineHrv60d,
+            recoveryIndexHours: recoveryIndexHours,
+            previousNightSleepScore: sleepScore,
+            sleepDurationBaseline14dMinutes: updatedSleepDurationBaseline14d,
+            sleepDurationBaseline60dMinutes: sleepBalance60d,
+            temperatureDeviationCelsius: tempDev
+        )
+        let readinessScore = readinessContributors.compositeScore
+
+        // 10. Persist Daily Evaluation Record — preserve ONLY today's existing AI synthesis (never prior day's!)
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let evaluation = DailyEvaluationRecord(
             evaluationDate: evalDate,
             readinessScore: readinessScore,
             sleepScore: sleepScore,
-            rhrBaseline: updatedRhrBaseline,
-            hrvBaseline: updatedHrvBaseline,
+            rhrBaseline: updatedRhrBaseline14d,
+            hrvBaseline: updatedHrvBaseline14d,
             temperatureBaseline: updatedTempBaseline,
+            rhrBaseline60d: updatedRhrBaseline60d,
+            hrvBaseline60d: updatedHrvBaseline60d,
+            sleepDurationBaseline14d: updatedSleepDurationBaseline14d,
+            sleepDurationBaseline60d: updatedSleepDurationBaseline60d,
+            recoveryIndexHours: recoveryIndexHours,
+            sleepContributors: sleepContributors,
+            readinessContributors: readinessContributors,
             aiSynthesisMarkdown: existingToday?.aiSynthesisMarkdown,
             aiModelTag: existingToday?.aiModelTag,
             generatedAt: nowMs

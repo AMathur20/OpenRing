@@ -103,6 +103,7 @@ public struct RawTagSummary: Sendable, Identifiable, Equatable {
         case 0x75: return ("sleep_temp", true)
         case 0x4B: return ("sleep_phase_info", true)
         case 0x4E: return ("sleep_phase_details", true)
+        case 0x58: return ("sleep_summary_4", true)
         case 0x5A: return ("sleep_phase_data", true)
         case 0x47: return ("motion_event", true)
         case 0x6B: return ("motion_period", true)
@@ -131,7 +132,6 @@ public struct RawTagSummary: Sendable, Identifiable, Equatable {
         case 0x49: return ("sleep_summary_1 (raw)", false)
         case 0x4C: return ("sleep_summary_2 (raw)", false)
         case 0x4F: return ("sleep_summary_3 (raw)", false)
-        case 0x58: return ("sleep_summary_4 (raw)", false)
         default:
             return ("unknown_0x\(String(format: "%02X", tag))", false)
         }
@@ -257,6 +257,20 @@ public struct DailyEvaluationRecord: Codable, Sendable, Equatable, Identifiable 
     public let hrvBaseline: Double
     /// Rolling 14-day nocturnal skin temperature baseline in °C (persisted in `v2_testable_columns`).
     public let temperatureBaseline: Double?
+    /// Slow 60-day resting heart rate EMA baseline in bpm (persisted in `v4_dec024_scoring_v2`).
+    public let rhrBaseline60d: Double?
+    /// Slow 60-day HRV rMSSD EMA baseline in ms (persisted in `v4_dec024_scoring_v2`).
+    public let hrvBaseline60d: Double?
+    /// Rolling 14-day total sleep duration EMA baseline in minutes (persisted in `v4_dec024_scoring_v2`).
+    public let sleepDurationBaseline14d: Double?
+    /// Slow 60-day total sleep duration EMA baseline in minutes (persisted in `v4_dec024_scoring_v2`).
+    public let sleepDurationBaseline60d: Double?
+    /// Hours remaining after the lowest smoothed nocturnal heart rate (6-Hour Recovery Index, `v4_dec024_scoring_v2`).
+    public let recoveryIndexHours: Double?
+    /// Full 7-factor DEC-024 Sleep Score v2 contributor breakdown (persisted as JSON in `v4_dec024_scoring_v2`).
+    public let sleepContributors: SleepContributors?
+    /// Full 3-pillar DEC-024 Readiness Score v2 contributor breakdown (persisted as JSON in `v4_dec024_scoring_v2`).
+    public let readinessContributors: ReadinessContributors?
     public let aiSynthesisMarkdown: String?
     public let aiModelTag: String?
     public let generatedAt: Int64
@@ -268,6 +282,13 @@ public struct DailyEvaluationRecord: Codable, Sendable, Equatable, Identifiable 
         rhrBaseline: Double,
         hrvBaseline: Double,
         temperatureBaseline: Double? = nil,
+        rhrBaseline60d: Double? = nil,
+        hrvBaseline60d: Double? = nil,
+        sleepDurationBaseline14d: Double? = nil,
+        sleepDurationBaseline60d: Double? = nil,
+        recoveryIndexHours: Double? = nil,
+        sleepContributors: SleepContributors? = nil,
+        readinessContributors: ReadinessContributors? = nil,
         aiSynthesisMarkdown: String? = nil,
         aiModelTag: String? = nil,
         generatedAt: Int64
@@ -278,6 +299,13 @@ public struct DailyEvaluationRecord: Codable, Sendable, Equatable, Identifiable 
         self.rhrBaseline = rhrBaseline
         self.hrvBaseline = hrvBaseline
         self.temperatureBaseline = temperatureBaseline
+        self.rhrBaseline60d = rhrBaseline60d
+        self.hrvBaseline60d = hrvBaseline60d
+        self.sleepDurationBaseline14d = sleepDurationBaseline14d
+        self.sleepDurationBaseline60d = sleepDurationBaseline60d
+        self.recoveryIndexHours = recoveryIndexHours
+        self.sleepContributors = sleepContributors
+        self.readinessContributors = readinessContributors
         self.aiSynthesisMarkdown = aiSynthesisMarkdown
         self.aiModelTag = aiModelTag
         self.generatedAt = generatedAt

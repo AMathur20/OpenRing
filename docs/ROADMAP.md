@@ -1,10 +1,10 @@
-# OpenRing Roadmap: `v0.3.1.1` → `v1.0` (and `v2.0` / `v3.0`)
+# OpenRing Roadmap: `v0.3.2` → `v1.0` (and `v2.0` / `v3.0`)
 
-This roadmap synthesizes every requirement, bug, architectural gap, and release gate across `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`/`OpenRingApp`, `OpenRing.xcodeproj`, and the project docs ([`Implementation Plan.md`](Implementation%20Plan.md), [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md), [`Decisions Log.md`](Decisions%20Log.md), [`RELEASE_v0.3.1.1.md`](releases/RELEASE_v0.3.1.1.md), [`RELEASE_v0.3.1.md`](releases/RELEASE_v0.3.1.md)).
+This roadmap synthesizes every requirement, bug, architectural gap, and release gate across `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`/`OpenRingApp`, `OpenRing.xcodeproj`, and the project docs ([`Implementation Plan.md`](Implementation%20Plan.md), [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md), [`Decisions Log.md`](Decisions%20Log.md), [`RELEASE_v0.3.2.md`](releases/RELEASE_v0.3.2.md), [`RELEASE_v0.3.1.1.md`](releases/RELEASE_v0.3.1.1.md)).
 
 > [!TIP]
-> **Current Release (`v0.3.1.1` / `0.3.1.1`, build `6` @ `88c3a95`) & Next Up (`v0.3.2` Scoring Calibration → `v0.4` Phase 6B On-Device Edge AI):**
-> **[`v0.3.1.1`](https://github.com/AMathur20/OpenRing/releases/tag/v0.3.1.1)** delivers real Gen 3 (`fw 2.10.4`) post-wake **`0x5A` (`sleep_phase_data`) MSB-first 30-second chunk decoding** anchored to **`0x76` (`bedtime_period`)** (eliminating the `88h 40m` noon-anchor duration bug), adds the `|diff| <= 300 ms` adjacent-beat artifact filter to `0x80` daytime IBI (eliminating the `589 ms` HRV spike), runs a lossless `v2` launch auto-heal reprocess (`org.openring.rawReprocessVersion = 2`) preserving AI syntheses, and extracts ring controls into a dedicated **`RingConnectionView`** sub-page in Settings — verified with **131/131 Swift Testing tests across 9 suites (`59/10/33/10/19`)** + **58/58 `TestRunner` tests** (0 errors, 0 warnings on **both** Apple CLT Swift `6.1.2` / Xcode 16 and Xcode 27.3 / Swift `6.4.4`). **Next up:** **`v0.3.2` (Phase B.3: `DEC-016` v2 Scoring Calibration, `DEC-024`)** once 1 additional overnight Gen 3 dataset is captured, followed by **`v0.4` (Phase 6B): real `llama.cpp` + Apple Metal GPU inference** with the opt-in, RAM-recommended in-app `.gguf` downloader.
+> **Current Release (`v0.3.2` / `0.3.2`, build `7`, `DEC-024`) & Next Up (`v0.4` Phase 6B On-Device Edge AI):**
+> **[`v0.3.2`](https://github.com/AMathur20/OpenRing/releases/tag/v0.3.2)** ships the full **`DEC-024`** scoring calibration after Night 2 physical Gen 3 (`fw 2.10.4`) validation (`2026-12-20`: 181-page incremental sync, `51,199` raw packets, zero BLE errors) — delivering a **7-contributor Sleep Score**, **3-pillar multi-window Readiness Score** (6-Hour Recovery Index, `±2.5 bpm` RHR deadband, two-sided `±0.50 °C` temperature symmetry, 14d vs. 60d slow EMA baselines), `85/70/60` qualitative `ScoreTier` labels, Gen 3 **`0x58`** contributor decoding, idempotent **`v4_dec024_scoring_v2`** SQLite migration, Readiness/Sleep contributor breakdown cards, and lossless `v3` launch auto-recompute — verified with **141/141 Swift Testing tests across 9 suites (`64/10/36/11/20`)** + **58/58 `TestRunner` tests** (0 errors, 0 warnings on **both** Apple CLT Swift `6.1.2` / Xcode 16 and Xcode 27.3 / Swift `6.4.4`). **Next up is `v0.4` (Phase 6B): real `llama.cpp` + Apple Metal GPU inference** with the opt-in, RAM-recommended in-app `.gguf` downloader.
 
 ---
 
@@ -12,9 +12,9 @@ This roadmap synthesizes every requirement, bug, architectural gap, and release 
 
 ```mermaid
 flowchart LR
-    V031["v0.3.1 (36ab9d4)"] --> V0311["v0.3.1.1 Current Release (88c3a95)"]
-    V0311 --> V032["v0.3.2 Scoring Calibration (DEC-024, Next)"]
-    V032 --> V04["v0.4 Phase 6B On-Device Edge AI"]
+    V031["v0.3.1 (36ab9d4)"] --> V0311["v0.3.1.1 (88c3a95)"]
+    V0311 --> V032["v0.3.2 Current Release (DEC-024)"]
+    V032 --> V04["v0.4 Phase 6B On-Device Edge AI (Next)"]
     V04 --> V10["v1.0 Production Sideload Release"]
     V10 --> V20["v2.0 Model Updater, Steps & Workouts"]
     V20 --> V30["v3.0 Write to Apple Health (HealthKit)"]
@@ -71,7 +71,7 @@ flowchart LR
 
 ---
 
-## Phase B.2 — `v0.3.1.1` Hardware `0x5A`/`0x76` Hypnograms, `0x80` Artifact Filter & `RingConnectionView` (COMPLETED — Current Release `88c3a95`, `0.3.1.1`, build `6`, `DEC-023`)
+## Phase B.2 — `v0.3.1.1` Hardware `0x5A`/`0x76` Hypnograms, `0x80` Artifact Filter & `RingConnectionView` (COMPLETED — `88c3a95`, `DEC-023`)
 - [x] **Gen 3 `fw 2.10.4` `0x5A` MSB-First 30s & `0x76` Bedtime-Anchored Hypnograms ([`EventPayloads.swift`](../Sources/OpenRingCore/Decoders/EventPayloads.swift), [`RingEvent.swift`](../Sources/OpenRingCore/Decoders/RingEvent.swift), [`SyncCoordinator.swift`](../Sources/OpenRingStorage/SyncCoordinator.swift)):**
   - Decoded `0x5A` (`sleep_phase_data`, 14B) with `b[0]` chunk index + `b[1...13]` 52× 30s MSB-first stages (stripping trailing `0xFF` only on final chunk) and `0x76` (`bedtime_period`, 8B `[startRingDeciseconds, endRingDeciseconds]`).
   - Anchored assembled `0x5A` chunks to `0x76` bedtime/wake windows and majority-downsampled 10× 30s → 5-minute epochs — eliminating the `88h 40m` noon-anchor explosion — and labeled `0x67`/`0x68` PPG `.raw` tags.
@@ -79,30 +79,27 @@ flowchart LR
 - [x] **Lossless `v2` Launch Auto-Heal Reprocess (`org.openring.rawReprocessVersion = 2`):** Automatically clears stale bogus episodes/evaluations on launch and rebuilds from `raw_ingestion_log` while preserving per-day `aiSynthesisMarkdown` & `aiModelTag` ([`OpenRingApp.swift`](../Sources/OpenRingApp/OpenRingApp.swift), [`DatabaseService.swift`](../Sources/OpenRingStorage/DatabaseService.swift)).
 - [x] **Dedicated `RingConnectionView` Settings Sub-Page ([`RingConnectionView.swift`](../Sources/OpenRingUI/Views/RingConnectionView.swift), [`SettingsView.swift`](../Sources/OpenRingUI/Views/SettingsView.swift)):** Moved `Scan`, `Sync History`, `Disconnect`, and `Pairing & Setup Guide...` into a dedicated **Ring Connection** sub-screen.
 - [x] **Expanded Verification Gate:** **131 Swift Testing tests across 9 suites (`59/10/33/10/19`)** + **58 standalone `TestRunner` tests**, 0 errors/0 warnings on both Swift `6.1.2` and Swift `6.4.4`.
-- [ ] **Optional Remaining Firmware Tags (Deferred to `v0.3.2` / `v1.0` as observed):** Structural decoding of `0x58` (`sleep_summary_4`, slated for `v0.3.2` contributor cross-check), `0x49`/`0x4C`/`0x4F` sleep summaries (layouts documented in [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md)), `0x44` IBI, and `0x6F`/`0x70` SpO2 if needed.
 
 ---
 
-## Phase B.3 — `v0.3.2`: `DEC-016` v2 Scoring Calibration (Oura Published Methodology — PLANNED, `DEC-024`)
-*Upgrades OpenRing's transparent Sleep Score and Readiness Score models to align with Oura's published methodology ([`Math_Logic.md`](Math_Logic.md), [`Decisions Log.md`](Decisions%20Log.md) `DEC-024`). **Implementation Gate:** capture **1 additional overnight Gen 3 `fw 2.10.4` dataset** first to cross-verify `0x58` 7-byte contributor byte order and multi-night `0x76`/`0x5A` calibration.*
+## Phase B.3 — `v0.3.2`: `DEC-016` v2 Scoring Calibration (SHIPPED — Current Release `0.3.2`, build `7`, `DEC-024`)
+*Upgrades OpenRing's transparent Sleep Score and Readiness Score models to align with Oura's published methodology ([`Math_Logic.md`](Math_Logic.md), [`Decisions Log.md`](Decisions%20Log.md) `DEC-024`) following Night 2 physical Gen 3 `fw 2.10.4` validation.*
 
-- [ ] **Pre-Implementation Hardware Capture Gate (`P0`):**
-  - Capture a second full overnight Gen 3 `fw 2.10.4` dataset and cross-check `0x58` (`sleep_summary_4`) 7-byte `0–100` contributor vectors (e.g., `[73, 96, 99, 76, 86, 71, 71]` from 2026-12-19) across 2+ nights to confirm exact byte-to-contributor order alongside `0x76`/`0x5A` timing/latency behavior.
-- [ ] **Sleep Score v2: 4 → 7 Contributors ([`SignalProcessor.swift`](../Sources/OpenRingCore/DSP/SignalProcessor.swift), [`Math_Logic.md`](Math_Logic.md)):**
-  - **Total Sleep:** `7–9 h` optimal (adults).
-  - **Efficiency:** `≥ 85%` optimal (already aligned).
-  - **Deep Sleep:** `13–23%` of total sleep blended with duration (`~90m` younger / `~45m` older, replacing flat `90m`).
-  - **REM Sleep:** `20–25%` of total sleep (replacing flat `90m`).
-  - **Latency (New):** U-curve — optimal `10–20 min`; penalizes **both** `< 5 min` (sleep deprivation) **and** `> 20 min` (computed from `0x76` bedtime start → first asleep `0x5A` epoch).
-  - **Timing (New):** Optimal sleep midpoint `12:00 AM – 3:00 AM` (computed from `0x76` start/end midpoint).
-  - **Restfulness (New):** Penalizes nocturnal wake-ups and excessive tossing/turning (computed from `0x5A` wake transitions + `0x72`/`0x6A` motion bursts).
-- [ ] **Readiness Score v2 Upgrades ([`SignalProcessor.swift`](../Sources/OpenRingCore/DSP/SignalProcessor.swift), [`DailyEvaluationEngine.swift`](../Sources/OpenRingStorage/DailyEvaluationEngine.swift), [`DatabaseService.swift`](../Sources/OpenRingStorage/DatabaseService.swift)):**
-  - **Recovery Index ("6-Hour Rule" / Hammock Curve, New):** Optimal when `≥ 6 h` of sleep remains *after* nocturnal HR hits its minimum (computed from timestamped `0x5D` nocturnal HR; late downward-slope minimum penalized).
-  - **RHR Deadband:** Add `±2–3 bpm` deadband before linear penalty (Oura flags `+3 to +5 bpm` above or `10–15 bpm` below baseline; removes normal 1–2 bpm jitter penalties).
-  - **Two-Sided Temperature Deviation:** Penalize **both upward AND downward** deviations beyond `±0.5 °C` (`±0.9 °F`), not only upward spikes `> +0.5 °C`.
-  - **Dual-Window Baselines (14-Day vs. 60-Day Slow EMA):** Keep 14-day EMA (`α = 2/15`) and add a 60-day slow EMA (`α = 2/61`, plus 60–90d long-term reference) to compute true **HRV Balance** & **Sleep Balance** trends for multi-week strain/overtraining detection.
-  - **Pillar Alignment & Score Tiers:** Align Readiness pillars across **Recovery** (HRV Balance, RHR, Recovery Index) + **Sleep** + **Body Balance** (temperature, respiratory rate), with no direct previous-day step penalty; adopt standard tiers (`85–100` Optimal, `70–84` Good, `60–69` Fair, `0–59` Pay Attention).
-- [ ] **Lossless Reprocessing & Regression Gate:** Bump launch auto-reprocess version (`v3`) if schema/scores change so existing stored `raw_ingestion_log` nights recalculate cleanly while preserving AI markdown, and expand Swift Testing coverage across all new contributors and dual-window EMAs.
+- [x] **Night 2 Physical Hardware Capture & `0x58` Decoder (`P0`, [`EventPayloads.swift`](../Sources/OpenRingCore/Decoders/EventPayloads.swift), [`RingEvent.swift`](../Sources/OpenRingCore/Decoders/RingEvent.swift)):**
+  - Verified Night 2 (`2026-12-20`) clean 181-page incremental sync (`11,555` new events, `51,199` total raw packets, battery `71%`, zero BLE errors) confirming immediate morning heuristic scoring (`readiness=82, sleep=84`) while Gen 3's post-wake `0x5A`/`0x76`/`0x58` summary burst arrives ~3–4h post-wake.
+  - Added `SleepSummaryContributors` (`0x58` `sleep_summary_4` 7-byte decoder, verified on real `[73, 96, 99, 76, 86, 71, 71]`) and promoted `0x58` to **Recognized** in `RawTagSummary`.
+- [x] **Sleep Score v2: 7 Contributors (`SleepContributors`, [`SignalProcessor.swift`](../Sources/OpenRingCore/DSP/SignalProcessor.swift)):**
+  - Total Sleep (`7–9 h`, `w=0.30`), Efficiency (`≥ 85%`, `w=0.15`), Deep Sleep (`60%` proportion `13–23%` + `40%` duration floor `60m`, `w=0.15`), REM Sleep (`20–25%`, `w=0.15`), **Latency** U-curve (`10–20 min`, penalizes `< 10m` & `> 20m`, `w=0.08`), **Timing** (`12:00 AM – 3:00 AM` midpoint, `w=0.07`), and **Restfulness** (`0x5A` wake transitions + `0x72`/`0x6A` motion bursts, `w=0.10`).
+- [x] **Readiness Score v2: 3 Pillars, Dual-Window EMAs & `ScoreTier` ([`SignalProcessor.swift`](../Sources/OpenRingCore/DSP/SignalProcessor.swift), [`DailyEvaluationEngine.swift`](../Sources/OpenRingStorage/DailyEvaluationEngine.swift), [`DatabaseService.swift`](../Sources/OpenRingStorage/DatabaseService.swift)):**
+  - **Recovery Index ("6-Hour Rule"):** `computeRecoveryIndexHours` from timestamped `0x5D` nocturnal HR (`≥ 6.0 h` post-minimum → `100`, decaying to `40` at `≤ 0.5 h`).
+  - **RHR Deadband & Outlier Guard:** `±2.5 bpm` deadband, `-12 pts/bpm` above `+2.5 bpm`, `-5 pts/bpm` below `-10.0 bpm`.
+  - **Two-Sided Temperature Symmetry:** Penalizes **both** upward and downward deviations beyond `±0.50 °C` (`±0.9 °F`).
+  - **Dual-Window Baselines:** Retained 14-day EMA (`α = 2/15`) and added 60-day slow EMA (`updateEMA60d`, `α = 2/61`) for HRV Balance & Sleep Balance across **Recovery (45%) + Sleep (35%) + Body Balance (20%)** (no step penalty) with `ScoreTier` (`85–100` Optimal, `70–84` Good, `60–69` Fair, `0–59` Pay Attention).
+  - **Idempotent `v4_dec024_scoring_v2` Migration & AI Preservation:** Added 7 nullable columns on `daily_evaluations`, preserved all `v4` fields in `LLMInferenceService`, enriched `PromptBuilder` with Recovery Index & sleep latency/restfulness, and bumped `org.openring.rawReprocessVersion = 3` for automatic lossless recompute on launch.
+- [x] **Readiness & Sleep Contributor UI & Expanded Verification Gate ([`ReadinessDashboardView.swift`](../Sources/OpenRingUI/Views/ReadinessDashboardView.swift), [`SleepArchitectureView.swift`](../Sources/OpenRingUI/Views/SleepArchitectureView.swift)):**
+  - Surfaced `ScoreTier` labels and single-line **`Readiness Contributors`** & **`Sleep Contributors`** cards on Readiness & Sleep tabs (preserving the top 2×2 Readiness grid).
+  - Verified **141 Swift Testing tests across 9 suites (`64/10/36/11/20`)** + **58 standalone `TestRunner` tests** (0 errors/0 warnings on both Swift `6.1.2` and Swift `6.4.4`).
+- [ ] **Optional Remaining Firmware Tags (Deferred to `v1.0` / as observed):** Structural decoding of `0x49`/`0x4C`/`0x4F` sleep summaries (layouts documented in [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md)), `0x44` IBI, and `0x6F`/`0x70` SpO2 if needed.
 
 ---
 
@@ -159,7 +156,7 @@ flowchart LR
 
 | Area | Locked-In Decision |
 |---|---|
-| **Scoring Calibration (`v0.3.2`, `DEC-024`)** | **Planned (gated on 1 additional overnight Gen 3 capture):** Upgrade Sleep Score (4 → 7 contributors: Total Sleep, Efficiency, Deep %, REM %, Latency U-curve, Timing midpoint, Restfulness) and Readiness (Recovery Index 6-hour rule, `±2–3 bpm` RHR deadband, two-sided `±0.5 °C` temp deviation, dual-window 14d vs. 60d slow EMA baselines, pillar alignment & `85/70/60` tiers), cross-checked against `0x58` 7-byte hardware vectors ([`Math_Logic.md`](Math_Logic.md)). |
+| **Scoring Calibration (`v0.3.2`, `DEC-024`)** | **Implemented (`v0.3.2`):** Upgraded Sleep Score (7 contributors: Total Sleep, Efficiency, Deep, REM, Latency U-curve, Timing midpoint, Restfulness) and Readiness (3 pillars: Recovery Index 6-hour rule, `±2.5 bpm` RHR deadband, two-sided `±0.50 °C` temp symmetry, dual-window 14d/60d slow EMA baselines, `85/70/60` `ScoreTier`), `0x58` decoder, `v4_dec024_scoring_v2` migration, and contributor cards ([`Math_Logic.md`](Math_Logic.md)). |
 | **Edge AI Model Delivery & RAM Tiers** | **Amended `DEC-006`:** Strict zero-telemetry biometric air-gap + explicit, user-triggered in-app `.gguf` download only (`Application Support/openring/models/`, `isExcludedFromBackup = true`, SHA-256 verified). Recommend **Standard (`~2.02 GB` `Llama-3.2-3B-Instruct-Q4_K_M`, 8 GB+ iPhones + `increased-memory-limit`)** or **Compact (`~0.80 GB` `Llama-3.2-1B-Instruct-Q4_K_M`, 4–6 GB iPhones)** via `ProcessInfo.physicalMemory`. |
 | **`v2.0` Model Updater** | Enhance the in-app downloader in **`v2.0`** to discover and update to a newer similarly-sized model when available (opt-in, pinned SHA-256, zero biometric egress). |
 | **SQLite Encryption at Rest** | Native Apple **`SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN`** + `FileProtectionType.completeUnlessOpen` (hardware AES-256, zero external deps per `DEC-015`, background-sync compatible). |

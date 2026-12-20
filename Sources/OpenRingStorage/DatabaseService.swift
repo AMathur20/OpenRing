@@ -390,6 +390,44 @@ public actor DatabaseService {
                 throw DatabaseError.migrationFailed("v3_storage_hardening: \(error.localizedDescription)")
             }
         }
+
+        // Migration v4: DEC-024 dual-window 60d baselines, Recovery Index, and Sleep/Readiness contributor JSON
+        if !(try hasMigration("v4_dec024_scoring_v2", db: db, logger: logger)) {
+            try execute(sql: "BEGIN TRANSACTION;", db: db, logger: logger)
+            do {
+                let columnsToAdd: [(name: String, type: String)] = [
+                    ("rhr_baseline_60d", "REAL"),
+                    ("hrv_baseline_60d", "REAL"),
+                    ("sleep_duration_baseline_14d", "REAL"),
+                    ("sleep_duration_baseline_60d", "REAL"),
+                    ("recovery_index_hours", "REAL"),
+                    ("sleep_contributors_json", "TEXT"),
+                    ("readiness_contributors_json", "TEXT")
+                ]
+                for col in columnsToAdd {
+                    if !(try tableHasColumn(DailyEvaluationRecord.databaseTableName, column: col.name, db: db, logger: logger)) {
+                        try execute(
+                            sql: "ALTER TABLE \(DailyEvaluationRecord.databaseTableName) ADD COLUMN \(col.name) \(col.type);",
+                            db: db,
+                            logger: logger
+                        )
+                    }
+                }
+
+                let now = Int64(Date().timeIntervalSince1970 * 1000)
+                try execute(
+                    sql: "INSERT INTO schema_migrations (version, applied_at) VALUES ('v4_dec024_scoring_v2', \(now));",
+                    db: db,
+                    logger: logger
+                )
+                try execute(sql: "COMMIT;", db: db, logger: logger)
+                logger.logAsync(.database, level: .info, "Applied migration v4_dec024_scoring_v2")
+            } catch {
+                try? execute(sql: "ROLLBACK;", db: db, logger: logger)
+                logger.logAsync(.database, level: .error, "Migration v4_dec024_scoring_v2 rolled back: \(error.localizedDescription)")
+                throw DatabaseError.migrationFailed("v4_dec024_scoring_v2: \(error.localizedDescription)")
+            }
+        }
     }
 
     // MARK: - Transaction Management
@@ -646,13 +684,16 @@ public actor DatabaseService {
         }
     }
 
-    /// Persists a daily readiness and sleep score evaluation (including optional rolling `temperatureBaseline`).
+    /// Persists a daily readiness and sleep score evaluation (including DEC-024 dual-window baselines and contributors).
     public func saveDailyEvaluation(_ evaluation: DailyEvaluationRecord) throws {
         guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
         let sql = """
             INSERT OR REPLACE INTO \(DailyEvaluationRecord.databaseTableName)
-            (evaluationDate, readinessScore, sleepScore, rhrBaseline, hrvBaseline, temperatureBaseline, aiSynthesisMarkdown, aiModelTag, generatedAt)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+            (evaluationDate, readinessScore, sleepScore, rhrBaseline, hrvBaseline, temperatureBaseline,
+             aiSynthesisMarkdown, aiModelTag, generatedAt,
+             rhr_baseline_60d, hrv_baseline_60d, sleep_duration_baseline_14d, sleep_duration_baseline_60d,
+             recovery_index_hours, sleep_contributors_json, readiness_contributors_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -687,6 +728,48 @@ public actor DatabaseService {
         }
 
         sqlite3_bind_int64(stmt, 9, evaluation.generatedAt)
+
+        if let rhr60 = evaluation.rhrBaseline60d {
+            sqlite3_bind_double(stmt, 10, rhr60)
+        } else {
+            sqlite3_bind_null(stmt, 10)
+        }
+
+        if let hrv60 = evaluation.hrvBaseline60d {
+            sqlite3_bind_double(stmt, 11, hrv60)
+        } else {
+            sqlite3_bind_null(stmt, 11)
+        }
+
+        if let sleep14 = evaluation.sleepDurationBaseline14d {
+            sqlite3_bind_double(stmt, 12, sleep14)
+        } else {
+            sqlite3_bind_null(stmt, 12)
+        }
+
+        if let sleep60 = evaluation.sleepDurationBaseline60d {
+            sqlite3_bind_double(stmt, 13, sleep60)
+        } else {
+            sqlite3_bind_null(stmt, 13)
+        }
+
+        if let recoveryHours = evaluation.recoveryIndexHours {
+            sqlite3_bind_double(stmt, 14, recoveryHours)
+        } else {
+            sqlite3_bind_null(stmt, 14)
+        }
+
+        if let sleepJSON = Self.encodeJSONString(evaluation.sleepContributors) {
+            sqlite3_bind_text(stmt, 15, (sleepJSON as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        } else {
+            sqlite3_bind_null(stmt, 15)
+        }
+
+        if let readinessJSON = Self.encodeJSONString(evaluation.readinessContributors) {
+            sqlite3_bind_text(stmt, 16, (readinessJSON as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        } else {
+            sqlite3_bind_null(stmt, 16)
+        }
 
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             let msg = String(cString: sqlite3_errmsg(db))
@@ -857,12 +940,19 @@ public actor DatabaseService {
         return Self.decodeSleepEpisode(from: stmt)
     }
 
+    private static let dailyEvaluationSelectColumns = """
+        evaluationDate, readinessScore, sleepScore, rhrBaseline, hrvBaseline,
+        temperatureBaseline, aiSynthesisMarkdown, aiModelTag, generatedAt,
+        rhr_baseline_60d, hrv_baseline_60d, sleep_duration_baseline_14d,
+        sleep_duration_baseline_60d, recovery_index_hours,
+        sleep_contributors_json, readiness_contributors_json
+    """
+
     /// Queries the latest computed daily evaluation records.
     public func fetchLatestDailyEvaluations(limit: Int = 30) throws -> [DailyEvaluationRecord] {
         guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
         let sql = """
-            SELECT evaluationDate, readinessScore, sleepScore, rhrBaseline, hrvBaseline,
-                   temperatureBaseline, aiSynthesisMarkdown, aiModelTag, generatedAt
+            SELECT \(Self.dailyEvaluationSelectColumns)
             FROM \(DailyEvaluationRecord.databaseTableName)
             ORDER BY evaluationDate DESC
             LIMIT ?;
@@ -895,8 +985,7 @@ public actor DatabaseService {
     public func fetchDailyEvaluation(for date: String) throws -> DailyEvaluationRecord? {
         guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
         let sql = """
-            SELECT evaluationDate, readinessScore, sleepScore, rhrBaseline, hrvBaseline,
-                   temperatureBaseline, aiSynthesisMarkdown, aiModelTag, generatedAt
+            SELECT \(Self.dailyEvaluationSelectColumns)
             FROM \(DailyEvaluationRecord.databaseTableName)
             WHERE evaluationDate = ?;
         """
@@ -926,8 +1015,7 @@ public actor DatabaseService {
         let sql: String
         if date != nil {
             sql = """
-                SELECT evaluationDate, readinessScore, sleepScore, rhrBaseline, hrvBaseline,
-                       temperatureBaseline, aiSynthesisMarkdown, aiModelTag, generatedAt
+                SELECT \(Self.dailyEvaluationSelectColumns)
                 FROM \(DailyEvaluationRecord.databaseTableName)
                 WHERE evaluationDate < ?
                 ORDER BY evaluationDate DESC
@@ -935,8 +1023,7 @@ public actor DatabaseService {
             """
         } else {
             sql = """
-                SELECT evaluationDate, readinessScore, sleepScore, rhrBaseline, hrvBaseline,
-                       temperatureBaseline, aiSynthesisMarkdown, aiModelTag, generatedAt
+                SELECT \(Self.dailyEvaluationSelectColumns)
                 FROM \(DailyEvaluationRecord.databaseTableName)
                 ORDER BY evaluationDate DESC
                 LIMIT 1;
@@ -1458,8 +1545,7 @@ public actor DatabaseService {
     public func fetchDailyEvaluations(from startDate: String, to endDate: String) throws -> [DailyEvaluationRecord] {
         guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
         let sql = """
-            SELECT evaluationDate, readinessScore, sleepScore, rhrBaseline, hrvBaseline,
-                   temperatureBaseline, aiSynthesisMarkdown, aiModelTag, generatedAt
+            SELECT \(Self.dailyEvaluationSelectColumns)
             FROM \(DailyEvaluationRecord.databaseTableName)
             WHERE evaluationDate >= ? AND evaluationDate <= ?
             ORDER BY evaluationDate ASC;
@@ -1493,8 +1579,7 @@ public actor DatabaseService {
     public func fetchAllDailyEvaluations() throws -> [DailyEvaluationRecord] {
         guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
         let sql = """
-            SELECT evaluationDate, readinessScore, sleepScore, rhrBaseline, hrvBaseline,
-                   temperatureBaseline, aiSynthesisMarkdown, aiModelTag, generatedAt
+            SELECT \(Self.dailyEvaluationSelectColumns)
             FROM \(DailyEvaluationRecord.databaseTableName)
             ORDER BY evaluationDate DESC;
         """
@@ -1765,6 +1850,13 @@ public actor DatabaseService {
         let markdown: String? = sqlite3_column_text(stmt, 6).map { String(cString: $0) }
         let modelTag: String? = sqlite3_column_text(stmt, 7).map { String(cString: $0) }
         let generatedAt = sqlite3_column_int64(stmt, 8)
+        let rhr60d: Double? = (sqlite3_column_type(stmt, 9) == SQLITE_NULL) ? nil : sqlite3_column_double(stmt, 9)
+        let hrv60d: Double? = (sqlite3_column_type(stmt, 10) == SQLITE_NULL) ? nil : sqlite3_column_double(stmt, 10)
+        let sleepDur14d: Double? = (sqlite3_column_type(stmt, 11) == SQLITE_NULL) ? nil : sqlite3_column_double(stmt, 11)
+        let sleepDur60d: Double? = (sqlite3_column_type(stmt, 12) == SQLITE_NULL) ? nil : sqlite3_column_double(stmt, 12)
+        let recoveryHours: Double? = (sqlite3_column_type(stmt, 13) == SQLITE_NULL) ? nil : sqlite3_column_double(stmt, 13)
+        let sleepContribJSON: String? = sqlite3_column_text(stmt, 14).map { String(cString: $0) }
+        let readinessContribJSON: String? = sqlite3_column_text(stmt, 15).map { String(cString: $0) }
 
         return DailyEvaluationRecord(
             evaluationDate: evalDate,
@@ -1773,10 +1865,28 @@ public actor DatabaseService {
             rhrBaseline: rhr,
             hrvBaseline: hrv,
             temperatureBaseline: tempBaseline,
+            rhrBaseline60d: rhr60d,
+            hrvBaseline60d: hrv60d,
+            sleepDurationBaseline14d: sleepDur14d,
+            sleepDurationBaseline60d: sleepDur60d,
+            recoveryIndexHours: recoveryHours,
+            sleepContributors: decodeJSONString(SleepContributors.self, from: sleepContribJSON),
+            readinessContributors: decodeJSONString(ReadinessContributors.self, from: readinessContribJSON),
             aiSynthesisMarkdown: markdown,
             aiModelTag: modelTag,
             generatedAt: generatedAt
         )
+    }
+
+    private static func encodeJSONString<T: Encodable>(_ value: T?) -> String? {
+        guard let value else { return nil }
+        guard let data = try? JSONEncoder().encode(value) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private static func decodeJSONString<T: Decodable>(_ type: T.Type, from json: String?) -> T? {
+        guard let json, let data = json.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(type, from: data)
     }
 
     private static func encodeSleepStages(_ stages: [SleepStage]?) -> String? {

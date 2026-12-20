@@ -123,6 +123,14 @@ public struct RingEvent: Sendable, Equatable {
             let name = (tag == 0x4B ? "sleep_phase_info" : "sleep_phase_details")
             return (name, .sleepPhases(stages: stages))
 
+        case 0x58:
+            // Sleep summary 4 (7 bytes): 7x UInt8 0..100 hardware sleep score contributor vector
+            guard body.count >= 7 else {
+                return ("sleep_summary_4", .raw(bytes: body))
+            }
+            let scores = Array(body.prefix(7))
+            return ("sleep_summary_4", .sleepSummaryContributors(SleepSummaryContributors(rawScores: scores)))
+
         case 0x5A:
             // Gen 3 sleep phase data chunk: [u8 packetIndex][1..13B of 30s 2-bit stages, MSB-first]
             guard body.count >= 2 else {

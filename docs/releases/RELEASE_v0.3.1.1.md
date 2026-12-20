@@ -1,5 +1,8 @@
 # OpenRing `v0.3.1.1` (`0.3.1.1`) Release Notes
 
+> [!NOTE]
+> Superseded by **[`v0.3.2`](RELEASE_v0.3.2.md)** (`0.3.2`, build `7`), which ships the `DEC-024` scoring calibration (7-contributor Sleep Score, 3-pillar multi-window Readiness with 6-Hour Recovery Index, `±2.5 bpm` RHR deadband, two-sided `±0.50 °C` temp symmetry, 14d/60d slow EMA baselines, `0x58` decoder, `v4` SQLite migration, and Readiness/Sleep contributor UI). The historical `v0.3.1.1` release notes are preserved below.
+
 **Release Version:** `v0.3.1.1` (`0.3.1.1`, build `6`)  
 **Release Tag:** [`v0.3.1.1`](https://github.com/AMathur20/OpenRing/releases/tag/v0.3.1.1)  
 **Builds On:** [`v0.3.1`](RELEASE_v0.3.1.md) (`36ab9d4`), [`v0.3`](RELEASE_v0.3.md) (`689b76c`), [`v0.2-testable`](RELEASE_v0.2.md) (`e3f3a7a`), & [`v0.1-testable`](RELEASE_v0.1.md) (`c3b9226`)  

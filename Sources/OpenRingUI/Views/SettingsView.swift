@@ -273,14 +273,15 @@ public struct SettingsView: View {
                 roadmapMilestoneRow(
                     icon: "checkmark.seal.fill",
                     color: Theme.optimal,
-                    title: "v0.3.1.1 — Current Release",
+                    title: "v0.3.2 — Current Release",
                     badge: "Shipped",
                     items: [
+                        "DEC-024 scoring calibration: 7-contributor Sleep Score (Total, Efficiency, Deep, REM, Latency U-curve, Timing, Restfulness), Recovery Index 6-hour rule, ±2.5 bpm RHR deadband, two-sided ±0.5 °C temperature deviation, 14d/60d dual-window HRV & Sleep Balance, 85/70/60 qualitative tiers, 0x58 contributor decoder, and v3 launch auto-recompute.",
                         "Gen 3 0x5A MSB-first 30-second hardware hypnogram chunk decoder + 0x76 bedtime-period anchoring, 0x80 adjacent-beat HRV artifact filter, v2 auto-heal raw packet reprocessing, and dedicated Ring Connection sub-page in Settings.",
                         "Gen 3 overnight binary decoders (0x6A sleep_period_info, 0x72 sleep_acm_period 6× UInt16 LE, 0x60 ibi_and_amplitude), 0x75 30-second temperature spacing fix, heuristic 4-stage Gen 3 sleep synthesis, and lossless stored raw-packet reprocessing.",
                         "CoreBluetooth GATT 98ED + AES-128-ECB PKCS#7 auth + iOS Keychain key persistence, real Gen 3 odd response tags (0x0D / 0x09 / 0x11 / 0x13 / 0x25), strict FIFO BLE framing & GATT error recovery.",
                         "Native zero-dependency SQLite WAL storage + lossless raw_ingestion_log (with v3 raw dedupe & pruning) and fast 64-event incremental sync with persistent per-page cursor, percentage progress, & foreground auto-reconnect.",
-                        "Deterministic DSP Sleep & Readiness scoring with 14-day RHR / HRV / Temp EMA baselines, live daytime HR & skin temperature vitals, 7d / 14d / 30d trend charts, floating 5-minute hypnogram bands, and °F / °C toggle.",
+                        "Deterministic DSP Sleep & Readiness scoring with 14d/60d RHR / HRV / Temp EMA baselines, live daytime HR & skin temperature vitals, 7d / 14d / 30d trend charts, floating 5-minute hypnogram bands, and °F / °C toggle.",
                         "4-tab SwiftUI app (Readiness, Sleep, Recovery, Settings), offline simulated Edge AI prompt & lifecycle framework, DiagnosticLogger + Copy/Share Raw Packet Tag Inspector, decluttered Settings + Advanced Options, 3-step Pairing Onboarding Wizard, file-based CSV/JSON exports, dual Swift 6.1 / 6.4 parity, and CI."
                     ]
                 )

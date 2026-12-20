@@ -125,6 +125,15 @@ public struct BedtimePeriod: Sendable, Codable, Equatable {
     }
 }
 
+/// 7-byte hardware sleep score contributor vector emitted in `sleep_summary_4` (Tag 0x58).
+public struct SleepSummaryContributors: Sendable, Codable, Equatable {
+    public let rawScores: [UInt8]
+
+    public init(rawScores: [UInt8]) {
+        self.rawScores = rawScores
+    }
+}
+
 /// Typed representations of decoded Oura history event payloads.
 public enum EventPayload: Sendable, Codable, Equatable {
     /// 5-minute rolling HRV and resting heart rate averages (Tag 0x5D).
@@ -141,6 +150,9 @@ public enum EventPayload: Sendable, Codable, Equatable {
 
     /// Ring-reported bedtime start/end window in ring deciseconds (Tag 0x76).
     case bedtimePeriod(BedtimePeriod)
+
+    /// 7-byte hardware sleep score contributor vector (Tag 0x58).
+    case sleepSummaryContributors(SleepSummaryContributors)
     
     /// High-resolution inter-beat intervals in milliseconds (Tags 0x44, 0x60, 0x80).
     case interBeatIntervals(ibiMs: [UInt16], quality: [UInt8])

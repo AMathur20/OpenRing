@@ -90,12 +90,108 @@ struct OpenRingUITests {
         #expect(TemperatureUnit.current == .celsius)
     }
 
-    @Test("OpenRingVersion exposes canonical v0.3.1.1 app version, release tag, and GitHub release URL")
+    @Test("OpenRingVersion exposes canonical v0.3.2 app version, release tag, and GitHub release URL")
     func testOpenRingVersionMetadata() {
-        #expect(OpenRingVersion.appVersion == "0.3.1.1")
-        #expect(OpenRingVersion.releaseTag == "v0.3.1.1")
+        #expect(OpenRingVersion.appVersion == "0.3.2")
+        #expect(OpenRingVersion.releaseTag == "v0.3.2")
         #expect(OpenRingVersion.githubRepoURL.absoluteString == "https://github.com/AMathur20/OpenRing")
-        #expect(OpenRingVersion.githubReleaseURL.absoluteString == "https://github.com/AMathur20/OpenRing/releases/tag/v0.3.1.1")
+        #expect(OpenRingVersion.githubReleaseURL.absoluteString == "https://github.com/AMathur20/OpenRing/releases/tag/v0.3.2")
+    }
+
+    @Test("DEC-024 ScoreTier (85/70/60) and Sleep/Readiness contributors surface cleanly in UI ViewModels")
+    @MainActor
+    func testDec024ScoreTierAndContributorsSurfaceInViewModels() async throws {
+        // Verify 85 / 70 / 60 qualitative tier boundaries
+        #expect(ScoreTier(score: 85) == .optimal)
+        #expect(ScoreTier(score: 85).label == "Optimal")
+        #expect(ScoreTier(score: 84) == .good)
+        #expect(ScoreTier(score: 70) == .good)
+        #expect(ScoreTier(score: 70).label == "Good")
+        #expect(ScoreTier(score: 69) == .fair)
+        #expect(ScoreTier(score: 60) == .fair)
+        #expect(ScoreTier(score: 60).label == "Fair")
+        #expect(ScoreTier(score: 59) == .payAttention)
+        #expect(ScoreTier(score: 59).label == "Pay Attention")
+
+        let db = try DatabaseService(inMemory: true, logger: DiagnosticLogger(capacity: 50))
+        let targetDate = "2026-06-21"
+        let wakeMs = try wakeTimestampMs(forDate: targetDate, hour: 7, minute: 0)
+        let startMs = wakeMs - Int64(8 * 3600 * 1000)
+
+        let episode = SleepEpisodeRecord(
+            sessionId: "sleep_\(startMs)",
+            startTime: startMs,
+            endTime: wakeMs,
+            durationSeconds: 28_800,
+            efficiencyRatio: 0.90,
+            deepSleepSeconds: 5_400,
+            remSleepSeconds: 5_760,
+            lightSleepSeconds: 14_760,
+            awakeSeconds: 2_880,
+            lowestHeartRate: 51,
+            averageHeartRate: 55.0,
+            averageRmssd: 66.0,
+            temperatureDeviation: -0.10,
+            sleepStages: [.light, .deep, .rem, .light]
+        )
+        try await db.saveSleepEpisode(episode)
+
+        let sleepContrib = SleepContributors(
+            totalSleep: 100,
+            efficiency: 100,
+            deepSleep: 96,
+            remSleep: 100,
+            latency: 92,
+            timing: 100,
+            restfulness: 88
+        )
+        let readinessContrib = ReadinessContributors(
+            rhrScore: 100,
+            hrvBalanceScore: 94,
+            recoveryIndexScore: 95,
+            recoveryIndexHours: 5.5,
+            previousNightSleepScore: sleepContrib.compositeScore,
+            sleepBalanceScore: 98,
+            temperatureScore: 100,
+            respiratoryRateScore: 100
+        )
+
+        let evaluation = DailyEvaluationRecord(
+            evaluationDate: targetDate,
+            readinessScore: readinessContrib.compositeScore,
+            sleepScore: sleepContrib.compositeScore,
+            rhrBaseline: 52.0,
+            hrvBaseline: 64.0,
+            temperatureBaseline: 36.2,
+            rhrBaseline60d: 52.5,
+            hrvBaseline60d: 62.0,
+            sleepDurationBaseline14d: 450.0,
+            sleepDurationBaseline60d: 445.0,
+            recoveryIndexHours: 5.5,
+            sleepContributors: sleepContrib,
+            readinessContributors: readinessContrib,
+            generatedAt: wakeMs
+        )
+        try await db.saveDailyEvaluation(evaluation)
+
+        // DashboardViewModel surfaces ReadinessContributors, recoveryIndexHours, and ScoreTier
+        let dashboardVM = DashboardViewModel(database: db)
+        await dashboardVM.refresh(for: targetDate)
+        #expect(dashboardVM.hasEvaluation)
+        #expect(dashboardVM.readinessScore == readinessContrib.compositeScore)
+        #expect(dashboardVM.readinessContributors == readinessContrib)
+        #expect(dashboardVM.recoveryIndexHours == 5.5)
+        #expect(dashboardVM.readinessTier == .optimal)
+        #expect(dashboardVM.readinessTierLabel == "Optimal")
+
+        // SleepViewModel surfaces SleepContributors, persisted DEC-024 sleepScore, and ScoreTier
+        let sleepVM = SleepViewModel(database: db)
+        await sleepVM.selectDate(targetDate)
+        #expect(sleepVM.hasSleepSession)
+        #expect(sleepVM.sleepScore == sleepContrib.compositeScore)
+        #expect(sleepVM.sleepContributors == sleepContrib)
+        #expect(sleepVM.sleepTier == .optimal)
+        #expect(sleepVM.sleepTierLabel == "Optimal")
     }
 
     // MARK: - DashboardViewModel Tests
@@ -788,7 +884,7 @@ struct OpenRingUITests {
 
         let report = vm.formattedRawTagInspectorReport()
         #expect(report.contains("OpenRing Raw Event Tag Inspector Report"))
-        #expect(report.contains("Release Tag: v0.3.1.1"))
+        #expect(report.contains("Release Tag: v0.3.2"))
         #expect(report.contains("Ring Firmware: 3.0.1 | Battery: 84%"))
         #expect(report.contains("=== Observed Packet Tags (2) ==="))
         #expect(report.contains("0x80 green_ibi_quality [Recognized] | 2x"))
