@@ -68,5 +68,36 @@ struct ProtocolAndFramingTests {
         #expect(authReq[1] == 17)
         #expect(authReq[2] == 0x2D)
     }
+
+    @Test("PacketReassemblyEngine enforces maxBufferBytes cap and recovers cleanly from stream desync")
+    func testReassemblyEngineBufferCapAndDesyncRecovery() async {
+        let logger = DiagnosticLogger(capacity: 50)
+        let engine = PacketReassemblyEngine(maxBufferBytes: 32, logger: logger)
+
+        // 1. Corrupt leading bytes: tag 0x00 + impossible frame (len=200 > maxBufferBytes=32) followed by a valid packet
+        let validPacket = Packet(tag: 0x5D, payload: Data([0x10, 0x20, 0x30, 0x40, 58, 64]))
+        let corruptPrefix = Data([0x00, 0xAA, 200]) // 0x00 skipped, (0xAA, len=200) frameLength=202 > 32 skipped -> 0xAA dropped, then (200, 0x5D) frameLength=95 > 32 -> 200 dropped -> lands on 0x5D!
+        let recovered = await engine.ingestChunk(corruptPrefix + validPacket.encode())
+
+        #expect(recovered.count == 1)
+        #expect(recovered[0] == validPacket)
+        #expect(await engine.desyncDropCount == 3)
+        #expect(await engine.metrics().bufferCount <= 32)
+
+        // 2. Flood exceeding maxBufferBytes with incomplete valid-looking headers -> buffer must stay <= maxBufferBytes
+        let floodHeader = Data([0x46, 25]) + Data(repeating: 0x00, count: 50) // exceeds cap, drops stale bytes
+        _ = await engine.ingestChunk(floodHeader)
+        #expect(await engine.metrics().bufferCount <= 32)
+        #expect(await engine.desyncDropCount > 3)
+
+        // 3. Subsequent clean packet still parses normally after desync recovery
+        let trailingValid = Packet(tag: 0x46, payload: Data([0x01, 0x02, 0x03, 0x04, 0x22, 0x0E]))
+        let afterRecovery = await engine.ingestChunk(trailingValid.encode())
+        #expect(afterRecovery.contains(trailingValid))
+
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let bleLogs = await logger.entries(subsystem: .ble)
+        #expect(bleLogs.contains { $0.level == .warning && $0.message.contains("desync recovery dropped") })
+    }
 }
 

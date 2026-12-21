@@ -191,7 +191,7 @@ struct BLEEngineTests {
         #expect(decrypted == nonce)
     }
 
-    @Test("provisionAuthKey validates connection and key length, sends Packet 0x24, and updates key")
+    @Test("provisionAuthKey validates connection and key length, awaits 0x25 ACK before updating key, and triggers re-auth")
     func testProvisionAuthKey() async throws {
         let logger = DiagnosticLogger(capacity: 50)
         let engine = BLEEngine(authKey: defaultKey, logger: logger)
@@ -208,16 +208,75 @@ struct BLEEngineTests {
         }
         #expect(await engine.currentAuthKey() == defaultKey)
 
-        // Connected write path sends 0x24 packet and updates key
+        // Connected write path sends 0x24 packet and waits for 0x25 ACK before mutating authKey
         let recorder = WriteRecorder()
         await engine.setTestWriteHandler { recorder.record($0) }
-        try await engine.provisionAuthKey(newKey)
+        await engine.setLastSyncedTimestamp(5_000)
+
+        let provisionTask = Task {
+            try await engine.provisionAuthKey(newKey)
+        }
+        // Wait briefly for 0x24 write to fire
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        #expect(recorder.all() == [OuraProtocolRequests.setAuthKey(newKey)])
+        // Key must NOT be updated before 0x25 ACK arrives
+        #expect(await engine.currentAuthKey() == defaultKey)
+
+        // Deliver 0x25 ACK status=0x00 -> accepts key, resets cursor, and auto-retriggers auth (0x2F/0x2B)
+        await engine.handleIncomingNotification(data: Packet(tag: 0x25, payload: Data([0x00])).encode())
+        try await provisionTask.value
 
         #expect(await engine.currentAuthKey() == newKey)
-        #expect(recorder.all() == [OuraProtocolRequests.setAuthKey(newKey)])
+        #expect(await engine.lastSyncedTimestamp() == 0)
+        #expect(recorder.all() == [OuraProtocolRequests.setAuthKey(newKey), OuraProtocolRequests.authNonce()])
+        #expect(await engine.state == .authenticating)
 
         let entries = await logger.entries(subsystem: .ble)
         #expect(entries.contains { $0.message.contains("0x24") })
+        #expect(entries.contains { $0.message.contains("0x25") && $0.message.contains("accepted") })
+    }
+
+    @Test("provisionAuthKey rejects non-zero 0x25 ACK, times out cleanly, and cancels on disconnect without mutating key")
+    func testProvisionAuthKeyRejectionTimeoutAndDisconnect() async {
+        let newKey = Data(repeating: 0x99, count: 16)
+
+        // 1. Ring rejects with 0x25 status=0x01 -> throws provisioningFailed(status: 0x01), key unchanged
+        let engineReject = BLEEngine(authKey: defaultKey, logger: DiagnosticLogger(capacity: 50))
+        await engineReject.setTestWriteHandler { _ in }
+        let rejectTask = Task {
+            try await engineReject.provisionAuthKey(newKey)
+        }
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        await engineReject.handleIncomingNotification(data: Packet(tag: 0x25, payload: Data([0x01])).encode())
+
+        await #expect(throws: BLEEngineError.provisioningFailed(status: 0x01)) {
+            try await rejectTask.value
+        }
+        #expect(await engineReject.currentAuthKey() == defaultKey)
+
+        // 2. No 0x25 ACK before timeout -> throws provisioningTimedOut, key unchanged
+        let engineTimeout = BLEEngine(authKey: defaultKey, logger: DiagnosticLogger(capacity: 50))
+        await engineTimeout.setTestWriteHandler { _ in }
+        await engineTimeout.setProvisioningTimeoutForTesting(nanoseconds: 60_000_000)
+
+        await #expect(throws: BLEEngineError.provisioningTimedOut) {
+            try await engineTimeout.provisionAuthKey(newKey)
+        }
+        #expect(await engineTimeout.currentAuthKey() == defaultKey)
+
+        // 3. Disconnect while awaiting 0x25 -> throws notConnected, key unchanged
+        let engineDisconnect = BLEEngine(authKey: defaultKey, logger: DiagnosticLogger(capacity: 50))
+        await engineDisconnect.setTestWriteHandler { _ in }
+        let disconnectTask = Task {
+            try await engineDisconnect.provisionAuthKey(newKey)
+        }
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        await engineDisconnect.disconnect()
+
+        await #expect(throws: BLEEngineError.notConnected) {
+            try await disconnectTask.value
+        }
+        #expect(await engineDisconnect.currentAuthKey() == defaultKey)
     }
 
     @Test("Battery (0x0D), 18-byte firmware (0x09), fallbacks, and GATT telemetry parsing")
@@ -1023,5 +1082,9 @@ private extension BLEEngine {
 
     func setPaginationIdleTimeoutForTesting(nanoseconds: UInt64) {
         self.paginationIdleTimeoutNanos = nanoseconds
+    }
+
+    func setProvisioningTimeoutForTesting(nanoseconds: UInt64) {
+        self.provisioningTimeoutNanos = nanoseconds
     }
 }

@@ -428,6 +428,47 @@ public actor DatabaseService {
                 throw DatabaseError.migrationFailed("v4_dec024_scoring_v2: \(error.localizedDescription)")
             }
         }
+
+        // Migration v5: Nocturnal respiratory rate (0x6A) on sleep_episodes and daily_evaluations
+        if !(try hasMigration("v5_respiratory_rate", db: db, logger: logger)) {
+            try execute(sql: "BEGIN TRANSACTION;", db: db, logger: logger)
+            do {
+                if !(try tableHasColumn(SleepEpisodeRecord.databaseTableName, column: "average_respiratory_rate", db: db, logger: logger)) {
+                    try execute(
+                        sql: "ALTER TABLE \(SleepEpisodeRecord.databaseTableName) ADD COLUMN average_respiratory_rate REAL;",
+                        db: db,
+                        logger: logger
+                    )
+                }
+
+                let evalRespColumns: [(name: String, type: String)] = [
+                    ("nocturnal_respiratory_rate", "REAL"),
+                    ("respiratory_rate_baseline", "REAL")
+                ]
+                for col in evalRespColumns {
+                    if !(try tableHasColumn(DailyEvaluationRecord.databaseTableName, column: col.name, db: db, logger: logger)) {
+                        try execute(
+                            sql: "ALTER TABLE \(DailyEvaluationRecord.databaseTableName) ADD COLUMN \(col.name) \(col.type);",
+                            db: db,
+                            logger: logger
+                        )
+                    }
+                }
+
+                let now = Int64(Date().timeIntervalSince1970 * 1000)
+                try execute(
+                    sql: "INSERT INTO schema_migrations (version, applied_at) VALUES ('v5_respiratory_rate', \(now));",
+                    db: db,
+                    logger: logger
+                )
+                try execute(sql: "COMMIT;", db: db, logger: logger)
+                logger.logAsync(.database, level: .info, "Applied migration v5_respiratory_rate")
+            } catch {
+                try? execute(sql: "ROLLBACK;", db: db, logger: logger)
+                logger.logAsync(.database, level: .error, "Migration v5_respiratory_rate rolled back: \(error.localizedDescription)")
+                throw DatabaseError.migrationFailed("v5_respiratory_rate: \(error.localizedDescription)")
+            }
+        }
     }
 
     // MARK: - Transaction Management
@@ -617,8 +658,8 @@ public actor DatabaseService {
             guard let db = self.db else { throw DatabaseError.connectionFailed("Database closed") }
             let sql = """
                 INSERT OR REPLACE INTO \(SleepEpisodeRecord.databaseTableName)
-                (sessionId, startTime, endTime, durationSeconds, efficiencyRatio, deepSleepSeconds, remSleepSeconds, lightSleepSeconds, awakeSeconds, lowestHeartRate, averageHeartRate, averageRmssd, temperatureDeviation, sleepStagesEncoded)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                (sessionId, startTime, endTime, durationSeconds, efficiencyRatio, deepSleepSeconds, remSleepSeconds, lightSleepSeconds, awakeSeconds, lowestHeartRate, averageHeartRate, averageRmssd, temperatureDeviation, sleepStagesEncoded, average_respiratory_rate)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -649,6 +690,12 @@ public actor DatabaseService {
                     sqlite3_bind_text(stmt, 14, (encodedStages as NSString).utf8String, -1, SQLITE_TRANSIENT)
                 } else {
                     sqlite3_bind_null(stmt, 14)
+                }
+
+                if let avgRespRate = episode.averageRespiratoryRate {
+                    sqlite3_bind_double(stmt, 15, avgRespRate)
+                } else {
+                    sqlite3_bind_null(stmt, 15)
                 }
 
                 guard sqlite3_step(stmt) == SQLITE_DONE else {
@@ -692,8 +739,9 @@ public actor DatabaseService {
             (evaluationDate, readinessScore, sleepScore, rhrBaseline, hrvBaseline, temperatureBaseline,
              aiSynthesisMarkdown, aiModelTag, generatedAt,
              rhr_baseline_60d, hrv_baseline_60d, sleep_duration_baseline_14d, sleep_duration_baseline_60d,
-             recovery_index_hours, sleep_contributors_json, readiness_contributors_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+             recovery_index_hours, sleep_contributors_json, readiness_contributors_json,
+             nocturnal_respiratory_rate, respiratory_rate_baseline)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -769,6 +817,18 @@ public actor DatabaseService {
             sqlite3_bind_text(stmt, 16, (readinessJSON as NSString).utf8String, -1, SQLITE_TRANSIENT)
         } else {
             sqlite3_bind_null(stmt, 16)
+        }
+
+        if let nocturnalResp = evaluation.nocturnalRespiratoryRate {
+            sqlite3_bind_double(stmt, 17, nocturnalResp)
+        } else {
+            sqlite3_bind_null(stmt, 17)
+        }
+
+        if let respBaseline = evaluation.respiratoryRateBaseline {
+            sqlite3_bind_double(stmt, 18, respBaseline)
+        } else {
+            sqlite3_bind_null(stmt, 18)
         }
 
         guard sqlite3_step(stmt) == SQLITE_DONE else {
@@ -863,14 +923,18 @@ public actor DatabaseService {
         return results
     }
 
+    private static let sleepEpisodeSelectColumns = """
+        sessionId, startTime, endTime, durationSeconds, efficiencyRatio,
+        deepSleepSeconds, remSleepSeconds, lightSleepSeconds, awakeSeconds,
+        lowestHeartRate, averageHeartRate, averageRmssd, temperatureDeviation,
+        sleepStagesEncoded, average_respiratory_rate
+    """
+
     /// Queries sleep episode records within a start time range.
     public func fetchSleepEpisodes(from startMs: Int64, to endMs: Int64) throws -> [SleepEpisodeRecord] {
         guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
         let sql = """
-            SELECT sessionId, startTime, endTime, durationSeconds, efficiencyRatio,
-                   deepSleepSeconds, remSleepSeconds, lightSleepSeconds, awakeSeconds,
-                   lowestHeartRate, averageHeartRate, averageRmssd, temperatureDeviation,
-                   sleepStagesEncoded
+            SELECT \(Self.sleepEpisodeSelectColumns)
             FROM \(SleepEpisodeRecord.databaseTableName)
             WHERE startTime >= ? AND startTime <= ?
             ORDER BY startTime DESC;
@@ -910,10 +974,7 @@ public actor DatabaseService {
         }
 
         let sql = """
-            SELECT sessionId, startTime, endTime, durationSeconds, efficiencyRatio,
-                   deepSleepSeconds, remSleepSeconds, lightSleepSeconds, awakeSeconds,
-                   lowestHeartRate, averageHeartRate, averageRmssd, temperatureDeviation,
-                   sleepStagesEncoded
+            SELECT \(Self.sleepEpisodeSelectColumns)
             FROM \(SleepEpisodeRecord.databaseTableName)
             WHERE endTime >= ? AND endTime < ?
             ORDER BY durationSeconds DESC, endTime DESC
@@ -945,7 +1006,8 @@ public actor DatabaseService {
         temperatureBaseline, aiSynthesisMarkdown, aiModelTag, generatedAt,
         rhr_baseline_60d, hrv_baseline_60d, sleep_duration_baseline_14d,
         sleep_duration_baseline_60d, recovery_index_hours,
-        sleep_contributors_json, readiness_contributors_json
+        sleep_contributors_json, readiness_contributors_json,
+        nocturnal_respiratory_rate, respiratory_rate_baseline
     """
 
     /// Queries the latest computed daily evaluation records.
@@ -1009,6 +1071,12 @@ public actor DatabaseService {
         return Self.decodeDailyEvaluation(from: stmt)
     }
 
+    /// Queries the immediately preceding daily evaluation record strictly before `date` (`'YYYY-MM-DD'`),
+    /// providing the uncontaminated pre-night rolling EMA baselines for prompt/UI delta comparison.
+    public func fetchPreviousDailyEvaluation(before date: String) throws -> DailyEvaluationRecord? {
+        try fetchLatestDailyEvaluation(before: date)
+    }
+
     /// Queries the most recent daily evaluation record strictly before a given date (or latest overall if date is nil).
     public func fetchLatestDailyEvaluation(before date: String? = nil) throws -> DailyEvaluationRecord? {
         guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
@@ -1055,10 +1123,7 @@ public actor DatabaseService {
     public func fetchSleepEpisode(sessionId: String) throws -> SleepEpisodeRecord? {
         guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
         let sql = """
-            SELECT sessionId, startTime, endTime, durationSeconds, efficiencyRatio,
-                   deepSleepSeconds, remSleepSeconds, lightSleepSeconds, awakeSeconds,
-                   lowestHeartRate, averageHeartRate, averageRmssd, temperatureDeviation,
-                   sleepStagesEncoded
+            SELECT \(Self.sleepEpisodeSelectColumns)
             FROM \(SleepEpisodeRecord.databaseTableName)
             WHERE sessionId = ?;
         """
@@ -1086,10 +1151,7 @@ public actor DatabaseService {
     public func fetchLatestSleepEpisode() throws -> SleepEpisodeRecord? {
         guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
         let sql = """
-            SELECT sessionId, startTime, endTime, durationSeconds, efficiencyRatio,
-                   deepSleepSeconds, remSleepSeconds, lightSleepSeconds, awakeSeconds,
-                   lowestHeartRate, averageHeartRate, averageRmssd, temperatureDeviation,
-                   sleepStagesEncoded
+            SELECT \(Self.sleepEpisodeSelectColumns)
             FROM \(SleepEpisodeRecord.databaseTableName)
             ORDER BY endTime DESC
             LIMIT 1;
@@ -1294,10 +1356,7 @@ public actor DatabaseService {
     public func fetchLatestSleepEpisodeEnding(before endMs: Int64) throws -> SleepEpisodeRecord? {
         guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
         let sql = """
-            SELECT sessionId, startTime, endTime, durationSeconds, efficiencyRatio,
-                   deepSleepSeconds, remSleepSeconds, lightSleepSeconds, awakeSeconds,
-                   lowestHeartRate, averageHeartRate, averageRmssd, temperatureDeviation,
-                   sleepStagesEncoded
+            SELECT \(Self.sleepEpisodeSelectColumns)
             FROM \(SleepEpisodeRecord.databaseTableName)
             WHERE endTime <= ?
             ORDER BY endTime DESC
@@ -1642,10 +1701,7 @@ public actor DatabaseService {
     public func fetchAllSleepEpisodes() throws -> [SleepEpisodeRecord] {
         guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
         let sql = """
-            SELECT sessionId, startTime, endTime, durationSeconds, efficiencyRatio,
-                   deepSleepSeconds, remSleepSeconds, lightSleepSeconds, awakeSeconds,
-                   lowestHeartRate, averageHeartRate, averageRmssd, temperatureDeviation,
-                   sleepStagesEncoded
+            SELECT \(Self.sleepEpisodeSelectColumns)
             FROM \(SleepEpisodeRecord.databaseTableName)
             ORDER BY endTime DESC;
         """
@@ -1675,10 +1731,7 @@ public actor DatabaseService {
     public func fetchSleepEpisodesOverlapping(from startMs: Int64, to endMs: Int64) throws -> [SleepEpisodeRecord] {
         guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
         let sql = """
-            SELECT sessionId, startTime, endTime, durationSeconds, efficiencyRatio,
-                   deepSleepSeconds, remSleepSeconds, lightSleepSeconds, awakeSeconds,
-                   lowestHeartRate, averageHeartRate, averageRmssd, temperatureDeviation,
-                   sleepStagesEncoded
+            SELECT \(Self.sleepEpisodeSelectColumns)
             FROM \(SleepEpisodeRecord.databaseTableName)
             WHERE endTime >= ? AND startTime <= ?
             ORDER BY startTime ASC;
@@ -1821,6 +1874,7 @@ public actor DatabaseService {
         let avgRmssd = sqlite3_column_double(stmt, 11)
         let tempDev = sqlite3_column_double(stmt, 12)
         let stagesEncoded: String? = sqlite3_column_text(stmt, 13).map { String(cString: $0) }
+        let avgRespRate: Double? = (sqlite3_column_type(stmt, 14) == SQLITE_NULL) ? nil : sqlite3_column_double(stmt, 14)
 
         return SleepEpisodeRecord(
             sessionId: sessionId,
@@ -1836,7 +1890,8 @@ public actor DatabaseService {
             averageHeartRate: avgHr,
             averageRmssd: avgRmssd,
             temperatureDeviation: tempDev,
-            sleepStages: decodeSleepStages(stagesEncoded)
+            sleepStages: decodeSleepStages(stagesEncoded),
+            averageRespiratoryRate: avgRespRate
         )
     }
 
@@ -1857,6 +1912,8 @@ public actor DatabaseService {
         let recoveryHours: Double? = (sqlite3_column_type(stmt, 13) == SQLITE_NULL) ? nil : sqlite3_column_double(stmt, 13)
         let sleepContribJSON: String? = sqlite3_column_text(stmt, 14).map { String(cString: $0) }
         let readinessContribJSON: String? = sqlite3_column_text(stmt, 15).map { String(cString: $0) }
+        let nocturnalResp: Double? = (sqlite3_column_type(stmt, 16) == SQLITE_NULL) ? nil : sqlite3_column_double(stmt, 16)
+        let respBaseline: Double? = (sqlite3_column_type(stmt, 17) == SQLITE_NULL) ? nil : sqlite3_column_double(stmt, 17)
 
         return DailyEvaluationRecord(
             evaluationDate: evalDate,
@@ -1872,6 +1929,8 @@ public actor DatabaseService {
             recoveryIndexHours: recoveryHours,
             sleepContributors: decodeJSONString(SleepContributors.self, from: sleepContribJSON),
             readinessContributors: decodeJSONString(ReadinessContributors.self, from: readinessContribJSON),
+            nocturnalRespiratoryRate: nocturnalResp,
+            respiratoryRateBaseline: respBaseline,
             aiSynthesisMarkdown: markdown,
             aiModelTag: modelTag,
             generatedAt: generatedAt

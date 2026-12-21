@@ -77,7 +77,90 @@ public struct EdgeAIManagerView: View {
                 .padding(.vertical, 4)
             }
 
-            // Section 2: Curated Apache 2.0 Qwen3 Models
+            // Section 2: Live Performance & Memory Indicator (v0.5)
+            Section("Performance & Memory") {
+                HStack {
+                    Label("App Memory Footprint", systemImage: "gauge.with.needle")
+                    Spacer()
+                    Text("Now: \(viewModel.currentMemoryFootprintFormatted)")
+                        .font(.system(.subheadline, design: .monospaced))
+                        .foregroundColor(.secondary)
+                    Button {
+                        viewModel.refreshMemoryFootprint()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundColor(Theme.nominal)
+                    .accessibilityLabel("Refresh memory footprint")
+                }
+
+                if let metrics = viewModel.lastPerformanceMetrics {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(metrics.meetsLatencyTarget ? Theme.optimal : Theme.strain)
+                            .frame(width: 8, height: 8)
+                        Text(metrics.meetsLatencyTarget ? "< 5 s Target Met" : "> 5 s Latency")
+                            .font(.caption)
+                            .fontWeight(.semibold)
+                            .foregroundColor(metrics.meetsLatencyTarget ? Theme.optimal : Theme.strain)
+                        Spacer()
+                        Text(metrics.modelTag)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    HStack {
+                        Text("Total Latency")
+                        Spacer()
+                        Text(String(format: "%.2f s", metrics.totalDurationSeconds))
+                            .font(.system(.subheadline, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
+
+                    HStack {
+                        Text("Time to First Token")
+                        Spacer()
+                        Text(String(format: "%.0f ms", metrics.timeToFirstTokenMs))
+                            .font(.system(.subheadline, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
+
+                    HStack {
+                        Text("Throughput")
+                        Spacer()
+                        Text(String(format: "%.1f tok/s (%d tok)", metrics.tokensPerSecond, metrics.tokensGenerated))
+                            .font(.system(.subheadline, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
+
+                    HStack {
+                        Text("Memory (Baseline → Peak)")
+                        Spacer()
+                        Text("\(metrics.baselineMemoryFormatted) → \(metrics.peakMemoryFormatted)")
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
+
+                    if let postUnload = metrics.postUnloadMemoryFormatted {
+                        HStack {
+                            Text("Post-Unload Memory")
+                            Spacer()
+                            Text(postUnload)
+                                .font(.system(.subheadline, design: .monospaced))
+                                .foregroundColor(Theme.optimal)
+                        }
+                    }
+                } else {
+                    Text("Generate a Recovery Coach briefing to capture live TTFT, throughput (tok/s), and peak Metal memory telemetry.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+            }
+
+            // Section 3: Curated Apache 2.0 Qwen3 Models
             Section("On-Device Models (Qwen3 · Apache 2.0)") {
                 ForEach(downloadManager.catalog) { descriptor in
                     modelCardRow(for: descriptor)
@@ -128,6 +211,7 @@ public struct EdgeAIManagerView: View {
         .task {
             downloadManager.refreshLocalStates()
             viewModel.startObservingAIStatus()
+            viewModel.refreshMemoryFootprint()
             await viewModel.loadAIStatus()
         }
     }

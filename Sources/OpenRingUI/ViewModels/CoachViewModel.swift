@@ -17,6 +17,8 @@ public final class CoachViewModel: ObservableObject {
     @Published public private(set) var isModelLoaded: Bool = false
     @Published public private(set) var activeModelDescriptor: EdgeModelDescriptor? = nil
     @Published public private(set) var isRuntimeCompiledWithLlamaCpp: Bool = LlamaCppBackend.isRuntimeCompiledWithLlamaCpp
+    @Published public private(set) var lastPerformanceMetrics: InferencePerformanceMetrics? = nil
+    @Published public private(set) var currentMemoryFootprintFormatted: String = ProcessMemorySampler.formattedBytes(ProcessMemorySampler.currentPhysicalFootprintBytes())
     @Published public private(set) var errorMessage: String?
     @Published public private(set) var hasEvaluation: Bool = false
     @Published public private(set) var evaluationDate: String = ""
@@ -117,10 +119,17 @@ public final class CoachViewModel: ObservableObject {
         await loadTodaySynthesis(date: date)
     }
 
-    /// Queries `LLMInferenceService.activeRuntimeSnapshot()` to update backend labels, model descriptor, and simulation state.
+    /// Queries `LLMInferenceService.activeRuntimeSnapshot()` to update backend labels, model descriptor, simulation state, and live telemetry.
     public func refreshBackendStatus() async {
         let snapshot = await inferenceService.activeRuntimeSnapshot()
         applyRuntimeSnapshot(snapshot)
+    }
+
+    /// Samples current process physical memory footprint (`phys_footprint`) for live UI telemetry.
+    public func refreshMemoryFootprint() {
+        self.currentMemoryFootprintFormatted = ProcessMemorySampler.formattedBytes(
+            ProcessMemorySampler.currentPhysicalFootprintBytes()
+        )
     }
 
     private func applyRuntimeSnapshot(_ snapshot: EdgeAIRuntimeSnapshot) {
@@ -130,6 +139,8 @@ public final class CoachViewModel: ObservableObject {
         self.isModelLoaded = snapshot.isLoaded
         self.activeModelDescriptor = snapshot.activeModelDescriptor
         self.isRuntimeCompiledWithLlamaCpp = snapshot.isRuntimeCompiledWithLlamaCpp
+        self.lastPerformanceMetrics = snapshot.lastPerformanceMetrics
+        refreshMemoryFootprint()
     }
 
     public func loadTodaySynthesis(date: String? = nil) async {
@@ -202,6 +213,7 @@ public final class CoachViewModel: ObservableObject {
             self.isGenerating = false
         } catch {
             self.isGenerating = false
+            refreshMemoryFootprint()
             self.errorMessage = error.localizedDescription
         }
     }

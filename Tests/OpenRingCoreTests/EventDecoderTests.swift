@@ -346,5 +346,118 @@ struct EventDecoderTests {
         #expect(nShort == "sleep_summary_4")
         #expect(pShort == .raw(bytes: shortBody))
     }
+
+    @Test("Decode Sleep Summary 1 (Tag 0x49) from real Gen 3 fw 2.10.4 capture")
+    func testDecodeSleepSummary1_0x49() {
+        // Real captured 0x49: d7 02 ef 00 -> 727 asleep, 239 awake, 966 * 30s = 28,980s (8h 03m)
+        let prefixed = Data([0xAA, 0xBB, 0xD7, 0x02, 0xEF, 0x00])
+        let slice = prefixed[2...]
+        #expect(slice.startIndex == 2)
+
+        let (name, payload) = RingEvent.decodeEventBody(tag: 0x49, body: slice)
+        #expect(name == "sleep_summary_1")
+        let expected = SleepSummary1(asleepEpochs30s: 727, awakeEpochs30s: 239)
+        #expect(payload == .sleepSummary1(expected))
+        #expect(expected.totalSeconds == 28_980)
+        #expect(abs(expected.efficiencyRatio - (727.0 / 966.0)) < 1e-6)
+
+        let shortBody = Data([0xD7, 0x02])
+        let (nShort, pShort) = RingEvent.decodeEventBody(tag: 0x49, body: shortBody)
+        #expect(nShort == "sleep_summary_1")
+        #expect(pShort == .raw(bytes: shortBody))
+    }
+
+    @Test("Decode Sleep Summary 2 (Tag 0x4C) from real Gen 3 fw 2.10.4 capture")
+    func testDecodeSleepSummary2_0x4C() {
+        // Real captured 0x4C: 70 00 13 01 4a 01 c5 00 c7 01 3c 4f 09 27
+        let prefixed = Data([0x11, 0x22, 0x70, 0x00, 0x13, 0x01, 0x4A, 0x01, 0xC5, 0x00, 0xC7, 0x01, 0x3C, 0x4F, 0x09, 0x27])
+        let slice = prefixed[2...]
+        #expect(slice.startIndex == 2)
+
+        let (name, payload) = RingEvent.decodeEventBody(tag: 0x4C, body: slice)
+        #expect(name == "sleep_summary_2")
+        #expect(payload == .sleepSummary2(SleepSummary2(
+            stageEpochs30s: [112, 275, 330, 197],
+            totalBedMinutes: 455,
+            lowestHeartRateBpm: 60,
+            efficiencyScore: 79,
+            flags: 9,
+            averageRmssdMs: 39
+        )))
+
+        let shortBody = Data([0x70, 0x00, 0x13, 0x01])
+        let (nShort, pShort) = RingEvent.decodeEventBody(tag: 0x4C, body: shortBody)
+        #expect(nShort == "sleep_summary_2")
+        #expect(pShort == .raw(bytes: shortBody))
+    }
+
+    @Test("Decode Sleep Summary 3 (Tag 0x4F) from real Gen 3 fw 2.10.4 capture")
+    func testDecodeSleepSummary3_0x4F() {
+        // Real captured 0x4F: 78 19 14 02 04 02 00 00 95 00 00
+        let raw11 = Data([0x78, 0x19, 0x14, 0x02, 0x04, 0x02, 0x00, 0x00, 0x95, 0x00, 0x00])
+        let prefixed = Data([0xEE, 0xFF]) + raw11
+        let slice = prefixed[2...]
+        #expect(slice.startIndex == 2)
+
+        let (name, payload) = RingEvent.decodeEventBody(tag: 0x4F, body: slice)
+        #expect(name == "sleep_summary_3")
+        let expected = SleepSummary3(rawFields: raw11)
+        #expect(payload == .sleepSummary3(expected))
+        #expect(expected.byteValues == [0x78, 0x19, 0x14, 0x02, 0x04, 0x02, 0x00, 0x00, 0x95, 0x00, 0x00])
+
+        let shortBody = Data([0x78, 0x19, 0x14])
+        let (nShort, pShort) = RingEvent.decodeEventBody(tag: 0x4F, body: shortBody)
+        #expect(nShort == "sleep_summary_3")
+        #expect(pShort == .raw(bytes: shortBody))
+    }
+
+    @Test("Decode Legacy IBI Event (Tag 0x44) filters physiological 300...2000 ms pairs safely")
+    func testDecodeRawIBIEvent_0x44() {
+        // 4 UInt16 LE pairs: 250 (too low), 850 (valid), 920 (valid), 2400 (too high) + trailing odd byte
+        var body = Data([0xFE, 0xED])
+        for val: UInt16 in [250, 850, 920, 2400] {
+            var le = val.littleEndian
+            withUnsafeBytes(of: &le) { body.append(contentsOf: $0) }
+        }
+        body.append(0xAA) // trailing odd byte ignored cleanly
+        let slice = body[2...]
+        #expect(slice.startIndex == 2)
+
+        let (name, payload) = RingEvent.decodeEventBody(tag: 0x44, body: slice)
+        #expect(name == "ibi_event")
+        #expect(payload == .rawIBI(RawIBIEvent(ibiValuesMs: [850, 920], rawSampleCount: 4)))
+
+        let shortBody = Data([0x52])
+        let (nShort, pShort) = RingEvent.decodeEventBody(tag: 0x44, body: shortBody)
+        #expect(nShort == "ibi_event")
+        #expect(pShort == .raw(bytes: shortBody))
+    }
+
+    @Test("Decode SpO2 Events (Tags 0x6F & 0x70) validate 70...100% range and fall back cleanly")
+    func testDecodeSpO2Events_0x6FAnd0x70() {
+        let prefixed = Data([0xCC, 0xDD, 98, 0x01, 0x04])
+        let slice = prefixed[2...]
+        #expect(slice.startIndex == 2)
+
+        let (n6F, p6F) = RingEvent.decodeEventBody(tag: 0x6F, body: slice)
+        #expect(n6F == "spo2_event")
+        let expected6F = SpO2Event(spo2Percent: 98, qualityOrFlags: 0x01, rawBody: Data([98, 0x01, 0x04]))
+        #expect(p6F == .spo2(expected6F))
+        #expect(expected6F.isValid == true)
+
+        let (n70, p70) = RingEvent.decodeEventBody(tag: 0x70, body: Data([96, 0x02]))
+        #expect(n70 == "spo2_event_alt")
+        #expect(p70 == .spo2(SpO2Event(spo2Percent: 96, qualityOrFlags: 0x02, rawBody: Data([96, 0x02]))))
+
+        // Out-of-range SpO2 (< 70 or > 100) falls back to .raw
+        let lowBody = Data([65, 0x01])
+        #expect(RingEvent.decodeEventBody(tag: 0x6F, body: lowBody).1 == .raw(bytes: lowBody))
+        let highBody = Data([105, 0x01])
+        #expect(RingEvent.decodeEventBody(tag: 0x70, body: highBody).1 == .raw(bytes: highBody))
+
+        // Short (< 2B) falls back to .raw
+        let shortBody = Data([98])
+        #expect(RingEvent.decodeEventBody(tag: 0x6F, body: shortBody).1 == .raw(bytes: shortBody))
+    }
 }
 

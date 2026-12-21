@@ -45,12 +45,19 @@ public enum PromptBuilder {
     
     /// Constructs the full instruct prompt template with special tokens and biometric markdown status table.
     /// Defaults to `.qwen3NoThink` (Qwen3 ChatML with `/no_think` and pre-closed `<think>\n\n</think>`).
+    /// When `priorEvaluation` is provided, nightly RHR and HRV deltas are evaluated against the uncontaminated
+    /// pre-night 14-day EMA baselines from `priorEvaluation` rather than the post-night updated `evaluation`.
     public static func buildPrompt(
         evaluation: DailyEvaluationRecord,
         episode: SleepEpisodeRecord?,
+        priorEvaluation: DailyEvaluationRecord? = nil,
         format: PromptFormat = .qwen3NoThink
     ) -> String {
-        let table = buildBiometricStatusTable(evaluation: evaluation, episode: episode)
+        let table = buildBiometricStatusTable(
+            evaluation: evaluation,
+            episode: episode,
+            priorEvaluation: priorEvaluation
+        )
         
         switch format {
         case .qwen3NoThink:
@@ -84,14 +91,18 @@ public enum PromptBuilder {
     }
     
     /// Builds the structured biometric status markdown table comparing nightly vitals against 14-day baselines.
+    /// When `priorEvaluation` is non-nil, uses `priorEvaluation.rhrBaseline` and `priorEvaluation.hrvBaseline`
+    /// (the uncontaminated pre-night rolling EMA baselines) to align with `DailyEvaluationEngine` scoring.
     public static func buildBiometricStatusTable(
         evaluation: DailyEvaluationRecord,
-        episode: SleepEpisodeRecord?
+        episode: SleepEpisodeRecord?,
+        priorEvaluation: DailyEvaluationRecord? = nil
     ) -> String {
         let missingEpisodeValue = "N/A (No sleep episode synced)"
         let unavailableDelta = "Unavailable"
-        
-        let rhrBase = Int(round(evaluation.rhrBaseline))
+        let baselineSource = priorEvaluation ?? evaluation
+
+        let rhrBase = Int(round(baselineSource.rhrBaseline))
         let rhrLastNightStr: String
         let rhrDeltaStr: String
         if let episode, episode.lowestHeartRate > 0 {
@@ -103,8 +114,8 @@ public enum PromptBuilder {
             rhrLastNightStr = missingEpisodeValue
             rhrDeltaStr = unavailableDelta
         }
-        
-        let hrvBase = max(1.0, evaluation.hrvBaseline)
+
+        let hrvBase = max(1.0, baselineSource.hrvBaseline)
         let hrvLastNightStr: String
         let hrvDeltaStr: String
         if let episode, episode.averageRmssd > 0 {
@@ -215,6 +226,20 @@ public enum PromptBuilder {
             let restfulnessStatus = sleepContrib.restfulness >= 85 ? "Calm" : (sleepContrib.restfulness >= 70 ? "Moderate Movement" : "Restless")
             table += "\n| Sleep Latency Score | \(sleepContrib.latency) / 100 | 85 / 100 | \(latencyStatus) |"
             table += "\n| Sleep Restfulness Score | \(sleepContrib.restfulness) / 100 | 85 / 100 | \(restfulnessStatus) |"
+        }
+
+        if let nightlyResp = evaluation.nocturnalRespiratoryRate {
+            let respBase = priorEvaluation?.respiratoryRateBaseline ?? evaluation.respiratoryRateBaseline ?? nightlyResp
+            let respDelta = nightlyResp - respBase
+            let respStatus: String
+            if abs(respDelta) <= 1.0 {
+                respStatus = "Nominal"
+            } else if respDelta > 1.0 {
+                respStatus = String(format: "Elevated (+%.1f brpm)", respDelta)
+            } else {
+                respStatus = String(format: "Lower (%.1f brpm)", respDelta)
+            }
+            table += "\n| Respiratory Rate | \(String(format: "%.1f", nightlyResp)) brpm | \(String(format: "%.1f", respBase)) brpm | \(respStatus) |"
         }
 
         return table

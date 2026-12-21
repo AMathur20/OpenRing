@@ -1,0 +1,248 @@
+import SwiftUI
+import OpenRingCore
+
+/// Dedicated About OpenRing sub-page navigated from Settings (`v0.5`).
+/// Houses zero-telemetry architecture posture, app version, GitHub release link,
+/// open-source license, credits (`AMathur20`), and the Product Roadmap (`v1.0 – v3.0`).
+public struct AboutOpenRingView: View {
+    @ObservedObject public var viewModel: SettingsViewModel
+
+    public init(viewModel: SettingsViewModel) {
+        self.viewModel = viewModel
+    }
+
+    public var body: some View {
+        List {
+            // Section 1: Version & Release Metadata
+            Section("Version & License") {
+                HStack {
+                    Text("App Version")
+                    Spacer()
+                    Text(appVersionString)
+                        .font(.system(.subheadline, design: .monospaced))
+                        .foregroundColor(.secondary)
+                }
+
+                HStack {
+                    Text("Release Tag")
+                    Spacer()
+                    Link(destination: OpenRingVersion.githubReleaseURL) {
+                        HStack(spacing: 4) {
+                            Text(OpenRingVersion.releaseTag)
+                                .font(.system(.subheadline, design: .monospaced))
+                                .fontWeight(.medium)
+                            Image(systemName: "arrow.up.right.square")
+                                .font(.caption)
+                        }
+                        .foregroundColor(Theme.nominal)
+                    }
+                }
+
+                HStack {
+                    Text("License")
+                    Spacer()
+                    Text("GNU GPLv3 + App Store Exception")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                }
+            }
+
+            // Section 3: Credits & Roadmap
+            Section("Project & Roadmap") {
+                NavigationLink("Licenses & Credits") {
+                    creditsView
+                }
+
+                NavigationLink {
+                    roadmapView
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Product Roadmap (v1.0 – v3.0)")
+                            .foregroundColor(.primary)
+                        Text("Milestones to v1.0, v2.0 & v3.0")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+        .navigationTitle("About OpenRing")
+    }
+
+    // MARK: - Credits View
+
+    private var creditsView: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("OpenRing Sovereignty Project")
+                        .font(.title3)
+                        .fontWeight(.bold)
+                    Text("OpenRing \(OpenRingVersion.releaseTag) (\(appVersionString)) • Author & Maintainer: AMathur20")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                }
+
+                Link(destination: OpenRingVersion.githubRepoURL) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "chevron.left.forwardslash.chevron.right")
+                            .foregroundColor(Theme.nominal)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Source Code on GitHub")
+                                .font(.subheadline)
+                                .fontWeight(.semibold)
+                                .foregroundColor(.primary)
+                            Text("github.com/AMathur20/OpenRing")
+                                .font(.caption)
+                                .foregroundColor(Theme.nominal)
+                        }
+                        Spacer()
+                        Image(systemName: "arrow.up.right.square")
+                            .foregroundColor(Theme.nominal)
+                    }
+                    .padding(12)
+                    .background(Theme.secondaryBackground)
+                    .cornerRadius(10)
+                }
+
+                Text("OpenRing is built under the GNU General Public License Version 3 (GPLv3) with an explicit Section 7 Mobile Distribution Exception granting rights to distribute through the Apple App Store and Google Play Store while legally requiring all source code modifications to remain 100% free and open source.")
+                    .font(.body)
+                    .foregroundColor(.secondary)
+
+                Divider()
+
+                Text("Third-Party Acknowledgments")
+                    .font(.headline)
+
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("• **Th0rgal/open_oura**: Essential Oura Ring BLE protocol reverse engineering and hardware research.")
+                    Text("• **llama.cpp** (by Georgi Gerganov & contributors): On-device Apple Metal GPU inference runtime (`b13556`).")
+                    Text("• **Qwen3** (Apache 2.0): Curated quantized on-device coaching models.")
+                    Text("• **Apple Accelerate**: Vectorized DSP (vDSP) signal processing.")
+                    Text("• **Apple SQLite3**: Native Write-Ahead Logging embedded storage.")
+                }
+                .font(.footnote)
+                .foregroundColor(.secondary)
+            }
+            .padding(16)
+        }
+        .navigationTitle("Licenses & Credits")
+    }
+
+    // MARK: - Product Roadmap View
+
+    private var roadmapView: some View {
+        List {
+            Section {
+                roadmapMilestoneRow(
+                    icon: "checkmark.seal.fill",
+                    color: Theme.optimal,
+                    title: "v0.5 — Current Release",
+                    badge: "Shipped",
+                    items: [
+                        "Live Edge AI RSS & latency performance indicator (< 5 s target profiling via Darwin phys_footprint), pre-night priorEvaluation EMA prompt alignment, 0x6A nocturnal respiratory rate wired into Readiness Body Balance, structural decoders (0x49 / 0x4C / 0x4F / 0x44 / 0x6F / 0x70), persistent 0x42 ring-clock anchor, PacketReassemblyEngine buffer-cap & desync recovery, 0x25-gated key provisioning, and dedicated About OpenRing sub-page.",
+                        "Phase 6B On-Device Edge AI (v0.4): real llama.cpp b13556 + Apple Metal GPU inference, explicit user-triggered SHA-256 in-app downloader for Qwen3-1.7B (~1.11 GB) & Qwen3-4B (~2.50 GB) in Apache 2.0 /no_think mode, automatic MockInferenceBackend fallback, structured coaching section rendering, and 4-tab swipe navigation.",
+                        "UI polish & DEC-024 scoring calibration (v0.3.2–v0.3.3): 7-contributor Sleep Score, Recovery Index 6-hour rule, ±2.5 bpm RHR deadband, two-sided ±0.5 °C temperature deviation, 14d/60d dual-window HRV & Sleep Balance, 85/70/60 qualitative tiers, 0x58 contributor decoder, interactive 7d/14d/30d trend window scaling, all-4-stage sleep percentages, and Raw Sensors vs. Ring Burst pill.",
+                        "Gen 3 overnight decoders (v0.3.1–v0.3.1.1): 0x5A MSB-first 30-second hardware hypnogram + 0x76 bedtime anchoring, 0x6A / 0x72 / 0x60 decoders, 0x75 30-second spacing fix, 0x80 adjacent-beat HRV filter, heuristic 4-stage sleep synthesis, lossless raw-packet reprocessing, and dedicated Ring Connection sub-page.",
+                        "Core foundation (v0.1–v0.3): CoreBluetooth GATT 98ED + AES-128-ECB PKCS#7 + Keychain, Gen 3 odd response tags, strict FIFO BLE framing & GATT error recovery, zero-dependency SQLite WAL + v3 raw dedupe/pruning, 64-event cursor sync + percentage progress + auto-reconnect, live daytime HR/Temp, °F/°C toggle, Advanced Options, Onboarding Wizard, file-based CSV/JSON exports, and dual Swift 6.1/6.4 parity."
+                    ]
+                )
+            } header: {
+                Text("Current Release")
+            }
+
+            Section {
+                roadmapMilestoneRow(
+                    icon: "lock.shield.fill",
+                    color: Theme.strain,
+                    title: "v1.0 — Production Sideload Release",
+                    badge: "Up Next",
+                    items: [
+                        "Background willRestoreState BLE sync (< 30 s execution, 30–60 MB RAM).",
+                        "Native Apple SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN encryption at rest.",
+                        "Dedicated App Icon & Launch Screen, zero-telemetry biometric air-gap audit, and wellness copy review."
+                    ]
+                )
+            } header: {
+                Text("Road to v1.0")
+            }
+
+            Section {
+                roadmapMilestoneRow(
+                    icon: "figure.run.circle.fill",
+                    color: Theme.remSleep,
+                    title: "v2.0 — Future",
+                    badge: "v2.0",
+                    items: [
+                        "Daily Steps Counter derived from on-ring motion & activity packets.",
+                        "Opt-in in-app model updater for similar-size model upgrades.",
+                        "Custom .gguf model swapping via the iOS Files app.",
+                        "5th Workout Tracking tab, iPad / macOS adaptive layouts, and native Android client."
+                    ]
+                )
+
+                roadmapMilestoneRow(
+                    icon: "heart.text.square.fill",
+                    color: Theme.critical,
+                    title: "v3.0 — Ecosystem Integrations",
+                    badge: "v3.0",
+                    items: [
+                        "Write to Apple Health (HealthKit): opt-in on-device sync of sleep stages, resting heart rate, HRV, skin temperature, and daily steps while preserving zero cloud egress."
+                    ]
+                )
+            } header: {
+                Text("Beyond v1.0")
+            }
+        }
+        .navigationTitle("Product Roadmap")
+    }
+
+    private func roadmapMilestoneRow(
+        icon: String,
+        color: Color,
+        title: String,
+        badge: String,
+        items: [String]
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .font(.title3)
+                    .foregroundColor(color)
+
+                Text(title)
+                    .font(.headline)
+
+                Spacer()
+
+                Text(badge)
+                    .font(.caption2)
+                    .fontWeight(.semibold)
+                    .foregroundColor(color)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(color.opacity(0.14))
+                    .clipShape(Capsule())
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(items, id: \.self) { item in
+                    HStack(alignment: .top, spacing: 6) {
+                        Text("•")
+                            .foregroundColor(.secondary)
+                        Text(item)
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private var appVersionString: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? OpenRingVersion.appVersion
+    }
+}

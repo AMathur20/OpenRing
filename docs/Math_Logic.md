@@ -1,12 +1,12 @@
 # Math Logic
 
-This document details OpenRing's **currently shipped `v0.3.2` (`DEC-024`)** deterministic scoring algorithms and preserves the legacy `v0.3.1.1` (`DEC-016`) formulas for historical comparison.
+This document details OpenRing's **currently shipped `v0.3.2`–`v0.5` (`DEC-024` / `DEC-026`)** deterministic scoring algorithms and preserves the legacy `v0.3.1.1` (`DEC-016`) formulas for historical comparison.
 
 > **Transparency Note:** Oura's Pulse Blog publishes contributor definitions, optimal physiological ranges, and qualitative score tiers, **not** proprietary internal regression weights. OpenRing therefore implements explicit, auditable, open-source contributor weights and piecewise curves in [`SignalProcessor.swift`](../Sources/OpenRingCore/DSP/SignalProcessor.swift), calibrated against real multi-night Gen 3 (`fw 2.10.4`) hardware telemetry.
 
 ---
 
-## 1. Currently Shipped (`v0.3.2` / `DEC-024`)
+## 1. Currently Shipped (`v0.3.2` – `v0.5` / `DEC-024` & `DEC-026`)
 
 ### 1.1 Standard, Clinically Grounded Signal Primitives
 1. **HRV (rMSSD):** Standard time-domain parasympathetic HRV metric (Task Force 1996 / Shaffer & Ginsberg 2017) — root mean square of successive **originally adjacent** normal-to-normal IBI differences (`350...1800 ms` in `SignalProcessor.computeRmssd`, `300...2000 ms` in `0x80` ingestion, with adjacent-beat jump rejection `|diff| <= 300 ms`).
@@ -68,7 +68,9 @@ $$\text{BodyBalance} = \begin{cases} 0.65 \cdot c_{\text{Temp}} + 0.35 \cdot c_{
 * **Two-Sided Skin Temperature Deviation (`temperatureScore`):**
   * $\lvert \Delta T \rvert \le 0.50\,^\circ\text{C}$ ($\pm 0.9\,^\circ\text{F}$) $\implies c_{\text{Temp}} = 100$.
   * Penalizes **both upward AND downward** deviations beyond `±0.50 °C` at `-10 pts` per `0.10 °C` excess, clamped `[0, 100]`.
-* **Optional Respiratory Rate (`respiratoryRateScore`):** $\lvert \Delta \rvert \le 1.0\text{ brpm} \implies 100$; `-15 pts/brpm` beyond `±1.0 brpm` when nocturnal respiratory rate is available.
+* **Nocturnal Respiratory Rate (`respiratoryRateScore`, live in `v0.5` via `0x6A` `sleep_period_info`):**
+  * `SyncCoordinator` aggregates valid `0x6A` `breathRatePerMin` (`b[4] / 8.0`, filtered to physiological `8.0...28.0 brpm`) medians across each sleep episode's `[startTime, endTime]` window (both live sync and `reprocessStoredRawPackets()`), persisting `sleep_episodes.average_respiratory_rate`.
+  * `DailyEvaluationEngine` maintains a 14-day rolling EMA (`daily_evaluations.respiratory_rate_baseline`) and passes both into `SignalProcessor.computeReadinessContributors(nightlyRespiratoryRate:respiratoryRateBaseline:)`: $\lvert \Delta \rvert \le 1.0\text{ brpm} \implies 100$; `-15 pts/brpm` beyond `±1.0 brpm` (gracefully falls back to `BodyBalance = c_Temp` when `0x6A` respiratory rate is absent).
 * **No Direct Step Penalty:** Readiness does not penalize previous-day step counts (Daily Steps Counter is tracked independently for `v2.0` per `DEC-022`).
 
 #### D. Composite Score & Qualitative Tiers (`ScoreTier`)
@@ -81,8 +83,9 @@ $$S_{\text{readiness,v2}} = \text{clamp}_{[0,100]}\!\left(\text{round}\!\left(0.
 | **`60 – 69`** | `.fair` | **Fair** |
 | **`0 – 59`** | `.payAttention` | **Pay Attention** |
 
-#### E. Persistence & Storage Touchpoints (`v4_dec024_scoring_v2`)
-* [`DatabaseService.swift`](../Sources/OpenRingStorage/DatabaseService.swift) (`v4_dec024_scoring_v2` idempotent migration) & [`Models.swift`](../Sources/OpenRingStorage/Models.swift) persist `rhr_baseline_60d`, `hrv_baseline_60d`, `sleep_duration_baseline_14d`, `sleep_duration_baseline_60d`, `recovery_index_hours`, `sleep_contributors_json`, and `readiness_contributors_json` on `daily_evaluations`, preserved across AI synthesis writes (`LLMInferenceService`) and automatically backfilled on launch (`org.openring.rawReprocessVersion = 3`).
+#### E. Persistence, Pre-Night Prompt Alignment & Storage Touchpoints (`v4` & `v5`)
+* [`DatabaseService.swift`](../Sources/OpenRingStorage/DatabaseService.swift) (`v4_dec024_scoring_v2` & `v5_respiratory_rate` idempotent migrations) & [`Models.swift`](../Sources/OpenRingStorage/Models.swift) persist `rhr_baseline_60d`, `hrv_baseline_60d`, `sleep_duration_baseline_14d`, `sleep_duration_baseline_60d`, `recovery_index_hours`, `sleep_contributors_json`, `readiness_contributors_json`, `nocturnal_respiratory_rate`, and `respiratory_rate_baseline` on `daily_evaluations` (plus `average_respiratory_rate` on `sleep_episodes`), preserved across AI synthesis writes (`LLMInferenceService`) and automatically backfilled on launch (`org.openring.rawReprocessVersion = 4`).
+* **Pre-Night EMA Prompt Alignment (`v0.5` / `DEC-026`):** `LLMInferenceService.synthesizeDailyRecovery` fetches `DatabaseService.fetchPreviousDailyEvaluation(before:)` and passes `priorEvaluation` into [`PromptBuilder.swift`](../Sources/OpenRingAI/Prompt/PromptBuilder.swift) so LLM RHR, HRV, and respiratory-rate deltas reflect uncontaminated pre-night 14-day EMAs rather than post-night updated baselines.
 
 ---
 

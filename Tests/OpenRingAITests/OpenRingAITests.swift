@@ -971,4 +971,147 @@ struct OpenRingAITests {
         #expect(receivedTokens < 10) // Cancelled well before full ~48-token simulated stream
         #expect(await service.isBusy == false)
     }
+
+    // MARK: - v0.5 Performance Profiling & Pre-Night priorEvaluation Alignment Tests
+
+    @Test("ProcessMemorySampler and LLMInferenceService capture live InferencePerformanceMetrics and publish them on runtimeSnapshots")
+    func testProcessMemorySamplerAndInferencePerformanceMetricsEmission() async throws {
+        let footprint = ProcessMemorySampler.currentPhysicalFootprintBytes()
+        #expect(footprint > 0)
+        #expect(ProcessMemorySampler.formattedBytes(104_857_600) == "100.0 MB")
+        #expect(ProcessMemorySampler.formattedBytes(2_147_483_648) == "2.00 GB")
+
+        let db = try DatabaseService(inMemory: true)
+        let evalDate = "2026-12-20"
+        try await db.saveDailyEvaluation(
+            DailyEvaluationRecord(
+                evaluationDate: evalDate,
+                readinessScore: 87,
+                sleepScore: 89,
+                rhrBaseline: 51.0,
+                hrvBaseline: 64.0,
+                generatedAt: 1_000
+            )
+        )
+
+        let backend = MockInferenceBackend(isLoadedInitially: true)
+        let logger = DiagnosticLogger(capacity: 50)
+        let service = LLMInferenceService(backend: backend, database: db, isForeground: true, logger: logger)
+
+        #expect(await service.activeRuntimeSnapshot().lastPerformanceMetrics == nil)
+
+        let snapStream = await service.subscribeRuntimeSnapshots()
+        let collectorTask = Task<[EdgeAIRuntimeSnapshot], Never> {
+            var collected: [EdgeAIRuntimeSnapshot] = []
+            for await snap in snapStream {
+                collected.append(snap)
+                if snap.lastPerformanceMetrics != nil {
+                    break
+                }
+            }
+            return collected
+        }
+
+        let stream = try await service.synthesizeDailyRecovery(for: evalDate)
+        var streamed = ""
+        for await token in stream {
+            streamed.append(token)
+        }
+        #expect(!streamed.isEmpty)
+
+        let snapshots = await collectorTask.value
+        let perfSnap = try #require(snapshots.last?.lastPerformanceMetrics)
+        #expect(perfSnap.modelTag == "simulated-mock-v0.1")
+        #expect(perfSnap.isSimulated == true)
+        #expect(perfSnap.baselineMemoryBytes > 0)
+        #expect(perfSnap.peakMemoryBytes >= perfSnap.baselineMemoryBytes)
+        #expect(perfSnap.tokensGenerated > 5)
+        #expect(perfSnap.tokensPerSecond > 0)
+        #expect(perfSnap.totalDurationSeconds > 0)
+        #expect(perfSnap.meetsLatencyTarget == true)
+        #expect(perfSnap.summaryText.contains("tok/s"))
+        #expect(!perfSnap.peakMemoryFormatted.isEmpty)
+        #expect(!perfSnap.baselineMemoryFormatted.isEmpty)
+
+        let aiLogs = await logger.entries(subsystem: .ai)
+        #expect(aiLogs.contains { $0.message.contains("[EdgeAI Perf]") })
+
+        // Unloading populates postUnloadMemoryBytes on the active performance metrics snapshot
+        await service.unloadModel()
+        let postUnloadSnap = await service.activeRuntimeSnapshot()
+        #expect((postUnloadSnap.lastPerformanceMetrics?.postUnloadMemoryBytes ?? 0) > 0)
+    }
+
+    @Test("PromptBuilder uses uncontaminated pre-night priorEvaluation EMA baselines and LLMInferenceService preserves v5 respiratory fields")
+    func testPromptBuilderPriorEvaluationAlignmentAndV5Persistence() async throws {
+        let db = try DatabaseService(inMemory: true)
+        let backend = CapturingBackend()
+        let service = LLMInferenceService(backend: backend, database: db, isForeground: true)
+
+        // Day 1 (pre-night uncontaminated baselines: RHR 50 bpm, HRV 70 ms, Resp 15.0 brpm)
+        let day1Eval = DailyEvaluationRecord(
+            evaluationDate: "2026-12-19",
+            readinessScore: 90,
+            sleepScore: 92,
+            rhrBaseline: 50.0,
+            hrvBaseline: 70.0,
+            nocturnalRespiratoryRate: 15.0,
+            respiratoryRateBaseline: 15.0,
+            generatedAt: 1_000
+        )
+        try await db.saveDailyEvaluation(day1Eval)
+
+        // Day 2 (strained night: lowestHR 60 bpm, HRV 42 ms, Resp 17.5 brpm; post-night updated EMAs shifted to 53 / 62 / 15.33)
+        let day2Episode = SleepEpisodeRecord(
+            sessionId: "sleep_2026_12_20",
+            startTime: localEpochMs(year: 2026, month: 12, day: 19, hour: 23, minute: 0),
+            endTime: localEpochMs(year: 2026, month: 12, day: 20, hour: 6, minute: 30),
+            durationSeconds: 27_000,
+            efficiencyRatio: 0.89,
+            deepSleepSeconds: 4800,
+            remSleepSeconds: 4800,
+            lightSleepSeconds: 15_000,
+            awakeSeconds: 2400,
+            lowestHeartRate: 60,
+            averageHeartRate: 63.0,
+            averageRmssd: 42.0,
+            temperatureDeviation: 0.30,
+            averageRespiratoryRate: 17.5
+        )
+        try await db.saveSleepEpisode(day2Episode)
+
+        let day2Eval = DailyEvaluationRecord(
+            evaluationDate: "2026-12-20",
+            readinessScore: 68,
+            sleepScore: 81,
+            rhrBaseline: 53.0,
+            hrvBaseline: 62.0,
+            nocturnalRespiratoryRate: 17.5,
+            respiratoryRateBaseline: 15.33,
+            generatedAt: 2_000
+        )
+        try await db.saveDailyEvaluation(day2Eval)
+
+        // Direct PromptBuilder check with priorEvaluation
+        let directPrompt = PromptBuilder.buildPrompt(evaluation: day2Eval, episode: day2Episode, priorEvaluation: day1Eval)
+        #expect(directPrompt.contains("| Resting Heart Rate (RHR) | 60 bpm | 50 bpm | Elevated (+10 bpm) |"))
+        #expect(directPrompt.contains("| HRV (rMSSD) | 42 ms | 70 ms | Suppressed (-40.0%) |"))
+        #expect(directPrompt.contains("| Respiratory Rate | 17.5 brpm | 15.0 brpm | Elevated (+2.5 brpm) |"))
+        #expect(!directPrompt.contains("| 53 bpm |"))
+        #expect(!directPrompt.contains("| 62 ms |"))
+
+        // End-to-end LLMInferenceService automatically fetches priorEvaluation and preserves v5 columns on save
+        let stream = try await service.synthesizeDailyRecovery(for: "2026-12-20")
+        for await _ in stream {}
+
+        let captured = await backend.capturedPrompts
+        #expect(captured.count == 1)
+        #expect(captured[0].contains("| Resting Heart Rate (RHR) | 60 bpm | 50 bpm | Elevated (+10 bpm) |"))
+        #expect(captured[0].contains("| HRV (rMSSD) | 42 ms | 70 ms | Suppressed (-40.0%) |"))
+
+        let persisted = try #require(try await db.fetchDailyEvaluation(for: "2026-12-20"))
+        #expect(persisted.aiSynthesisMarkdown == "Captured synthesis.")
+        #expect(persisted.nocturnalRespiratoryRate == 17.5)
+        #expect(persisted.respiratoryRateBaseline == 15.33)
+    }
 }

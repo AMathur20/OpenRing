@@ -286,12 +286,13 @@ struct DatabaseServiceTests {
             RawIngestionRecord(receivedTimestamp: 2_000, packetType: 0x5D, sequenceId: 1, framePayload: Data([52, 65])),
             RawIngestionRecord(receivedTimestamp: 3_000, packetType: 0x5D, sequenceId: 2, framePayload: Data([54, 62])),
             RawIngestionRecord(receivedTimestamp: 4_000, packetType: 0x44, sequenceId: 3, framePayload: Data([0xAA, 0xBB, 0xCC])),
-            RawIngestionRecord(receivedTimestamp: 5_000, packetType: 0x6F, sequenceId: 4, framePayload: longPayload)
+            RawIngestionRecord(receivedTimestamp: 5_000, packetType: 0x6F, sequenceId: 4, framePayload: longPayload),
+            RawIngestionRecord(receivedTimestamp: 6_000, packetType: 0x43, sequenceId: 5, framePayload: Data([0xDE, 0xAD]))
         ]
         try await dbService.saveRawPackets(records)
 
         let summaries = try await dbService.fetchRawTagSummaries()
-        #expect(summaries.count == 4)
+        #expect(summaries.count == 5)
 
         let hrvSummary = summaries.first { $0.tag == 0x5D }
         #expect(hrvSummary?.count == 2)
@@ -305,19 +306,25 @@ struct DatabaseServiceTests {
         #expect(timeSyncSummary?.tagName == "time_sync")
 
         let ibiSummary = summaries.first { $0.tag == 0x44 }
-        #expect(ibiSummary?.isRecognized == false)
+        #expect(ibiSummary?.isRecognized == true)
+        #expect(ibiSummary?.tagName == "ibi_event")
         #expect(ibiSummary?.latestHexPreview == "aa bb cc")
 
         let spo2Summary = summaries.first { $0.tag == 0x6F }
-        #expect(spo2Summary?.isRecognized == false)
+        #expect(spo2Summary?.isRecognized == true)
+        #expect(spo2Summary?.tagName == "spo2_event")
         #expect(spo2Summary?.latestHexPreview.contains("… (40B)") == true)
+
+        let debugSummary = summaries.first { $0.tag == 0x43 }
+        #expect(debugSummary?.isRecognized == false)
+        #expect(debugSummary?.tagName == "debug_log (raw)")
 
         let recent = try await dbService.fetchRecentRawEvents(limit: 3)
         #expect(recent.count == 3)
-        #expect(recent[0].packetType == 0x6F)
-        #expect(recent[0].receivedTimestampMs == 5_000)
-        #expect(recent[1].packetType == 0x44)
-        #expect(recent[2].packetType == 0x5D)
+        #expect(recent[0].packetType == 0x43)
+        #expect(recent[0].receivedTimestampMs == 6_000)
+        #expect(recent[1].packetType == 0x6F)
+        #expect(recent[2].packetType == 0x44)
     }
 
     // MARK: - SyncCoordinator Anchoring & 4-Stage-Per-Byte Consolidation
@@ -2281,5 +2288,264 @@ struct DatabaseServiceTests {
         #expect(day3.rhrBaseline60d == day2.rhrBaseline60d)
         #expect(day3.hrvBaseline == day2.hrvBaseline)
         #expect(day3.hrvBaseline60d == day2.hrvBaseline60d)
+    }
+
+    // MARK: - v0.5 Respiratory Rate (v5 Migration), Persistent Clock Anchor & Recognized Tags
+
+    @Test("v4 to v5 SQLite migration adds respiratory rate columns idempotently and supports fetchPreviousDailyEvaluation")
+    func testV4ToV5RespiratoryRateMigrationAndPersistence() async throws {
+        let tempPath = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openring-v4-to-v5-\(UUID().uuidString).sqlite").path
+        defer {
+            try? FileManager.default.removeItem(atPath: tempPath)
+            try? FileManager.default.removeItem(atPath: "\(tempPath)-wal")
+            try? FileManager.default.removeItem(atPath: "\(tempPath)-shm")
+        }
+
+        // 1. Seed a legacy v4 SQLite schema (without v5 respiratory columns) directly via sqlite3
+        var rawDb: OpaquePointer?
+        #expect(sqlite3_open(tempPath, &rawDb) == SQLITE_OK)
+        let setupSQL = """
+            CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, applied_at INTEGER NOT NULL);
+            INSERT INTO schema_migrations VALUES ('v1_initial_schema', 1000);
+            INSERT INTO schema_migrations VALUES ('v2_testable_columns', 2000);
+            INSERT INTO schema_migrations VALUES ('v3_storage_hardening', 3000);
+            INSERT INTO schema_migrations VALUES ('v4_dec024_scoring_v2', 4000);
+            CREATE TABLE raw_ingestion_log (id INTEGER PRIMARY KEY AUTOINCREMENT, receivedTimestamp INTEGER NOT NULL, packetType INTEGER NOT NULL, sequenceId INTEGER NOT NULL, framePayload BLOB NOT NULL, ringTimestampDecisec INTEGER);
+            CREATE TABLE biometric_samples (timestamp INTEGER PRIMARY KEY, heartRateBpm REAL NOT NULL, rmssdMs REAL NOT NULL, motionIntensity REAL NOT NULL, ppgSignalQuality REAL NOT NULL);
+            CREATE TABLE temperature_telemetry (timestamp INTEGER PRIMARY KEY, rawCelsius REAL NOT NULL, baselineOffsetCelsius REAL NOT NULL);
+            CREATE TABLE sleep_episodes (sessionId TEXT PRIMARY KEY, startTime INTEGER NOT NULL, endTime INTEGER NOT NULL, durationSeconds INTEGER NOT NULL, efficiencyRatio REAL NOT NULL, deepSleepSeconds INTEGER NOT NULL, remSleepSeconds INTEGER NOT NULL, lightSleepSeconds INTEGER NOT NULL, awakeSeconds INTEGER NOT NULL, lowestHeartRate INTEGER NOT NULL, averageHeartRate REAL NOT NULL, averageRmssd REAL NOT NULL, temperatureDeviation REAL NOT NULL, sleepStagesEncoded TEXT);
+            CREATE TABLE daily_evaluations (evaluationDate TEXT PRIMARY KEY, readinessScore INTEGER NOT NULL, sleepScore INTEGER NOT NULL, rhrBaseline REAL NOT NULL, hrvBaseline REAL NOT NULL, temperatureBaseline REAL, aiSynthesisMarkdown TEXT, aiModelTag TEXT, generatedAt INTEGER NOT NULL, rhr_baseline_60d REAL, hrv_baseline_60d REAL, sleep_duration_baseline_14d REAL, sleep_duration_baseline_60d REAL, recovery_index_hours REAL, sleep_contributors_json TEXT, readiness_contributors_json TEXT);
+            INSERT INTO sleep_episodes VALUES ('legacy_ep', 1000, 29000, 28000, 0.90, 5400, 5400, 14400, 2800, 50, 54.0, 62.0, 0.0, NULL);
+            INSERT INTO daily_evaluations VALUES ('2026-12-18', 85, 88, 50.0, 62.0, 33.4, 'Legacy AI', 'mock', 5000, 50.0, 62.0, 450.0, 450.0, 6.0, NULL, NULL);
+        """
+        #expect(sqlite3_exec(rawDb, setupSQL, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(rawDb)
+
+        // 2. Open with DatabaseService -> must apply v5_respiratory_rate preserving legacy rows
+        let db1 = try DatabaseService(inMemory: false, customPath: tempPath)
+        let legacyEp = try #require(try await db1.fetchSleepEpisode(sessionId: "legacy_ep"))
+        #expect(legacyEp.averageRespiratoryRate == nil)
+        let legacyEval = try #require(try await db1.fetchDailyEvaluation(for: "2026-12-18"))
+        #expect(legacyEval.nocturnalRespiratoryRate == nil)
+        #expect(legacyEval.respiratoryRateBaseline == nil)
+        #expect(legacyEval.aiSynthesisMarkdown == "Legacy AI")
+
+        // 3. Persist v5 respiratory columns and verify round-trip + fetchPreviousDailyEvaluation
+        let v5Episode = SleepEpisodeRecord(
+            sessionId: "v5_ep",
+            startTime: 100_000,
+            endTime: 128_000,
+            durationSeconds: 28_000,
+            efficiencyRatio: 0.92,
+            deepSleepSeconds: 5400,
+            remSleepSeconds: 5400,
+            lightSleepSeconds: 15_000,
+            awakeSeconds: 2200,
+            lowestHeartRate: 51,
+            averageHeartRate: 54.0,
+            averageRmssd: 64.0,
+            temperatureDeviation: 0.05,
+            sleepStages: [.light, .deep, .rem],
+            averageRespiratoryRate: 15.25
+        )
+        try await db1.saveSleepEpisode(v5Episode)
+        let loadedV5Ep = try #require(try await db1.fetchSleepEpisode(sessionId: "v5_ep"))
+        #expect(loadedV5Ep.averageRespiratoryRate == 15.25)
+
+        let v5Eval = DailyEvaluationRecord(
+            evaluationDate: "2026-12-19",
+            readinessScore: 89,
+            sleepScore: 91,
+            rhrBaseline: 50.5,
+            hrvBaseline: 63.0,
+            nocturnalRespiratoryRate: 15.25,
+            respiratoryRateBaseline: 15.10,
+            generatedAt: 9000
+        )
+        try await db1.saveDailyEvaluation(v5Eval)
+        let loadedV5Eval = try #require(try await db1.fetchDailyEvaluation(for: "2026-12-19"))
+        #expect(loadedV5Eval.nocturnalRespiratoryRate == 15.25)
+        #expect(loadedV5Eval.respiratoryRateBaseline == 15.10)
+
+        let prevEval = try #require(try await db1.fetchPreviousDailyEvaluation(before: "2026-12-19"))
+        #expect(prevEval.evaluationDate == "2026-12-18")
+
+        // 4. Re-open a second time to verify v5 migration is strictly idempotent
+        let db2 = try DatabaseService(inMemory: false, customPath: tempPath)
+        #expect((try await db2.fetchDailyEvaluation(for: "2026-12-19"))?.nocturnalRespiratoryRate == 15.25)
+    }
+
+    @Test("0x6A nocturnal respiratory rate flows into SleepEpisodeRecord, ReadinessContributors.respiratoryRateScore, and raw reprocessing")
+    func testRespiratoryRate0x6AFlowsIntoReadinessAndReprocess() async throws {
+        let dbService = try DatabaseService(inMemory: true)
+        let coordinator = SyncCoordinator(database: dbService)
+
+        func makeSleepPeriod0x6A(ringDs: UInt32, hrBpm: Double, breathByte: UInt8) -> RingEvent {
+            let body = Data([
+                UInt8(clamping: Int(round(hrBpm * 2.0))),
+                0, 0, 0,
+                breathByte, // breathRatePerMin = Double(breathByte) / 8.0
+                8, 1, 1, 0, 0
+            ])
+            let (name, payload) = RingEvent.decodeEventBody(tag: 0x6A, body: body)
+            return RingEvent(tag: 0x6A, name: name, timestampDeciseconds: ringDs, rawBody: body, payload: payload)
+        }
+
+        func makeNightEvents(startMs: Int64, baseRingDs: UInt32, breathByte: UInt8) -> [RingEvent] {
+            let startUnix = UInt32(startMs / 1000)
+            var unixLE = startUnix.littleEndian
+            let tsBody = Data(bytes: &unixLE, count: 4)
+            var events: [RingEvent] = [
+                RingEvent(tag: 0x42, name: "time_sync", timestampDeciseconds: baseRingDs, rawBody: tsBody, payload: .timeSync(unixSeconds: startUnix))
+            ]
+
+            // 84 x 5-min sleep stages = 7 hours of hardware 0x4B sleep (21 packets of 4 stages)
+            let stageByte: UInt8 = 0x55 // 4x light (01 01 01 01)
+            for idx in 0..<21 {
+                let ringDs = baseRingDs + UInt32(idx * 4 * 300 * 10)
+                let body = Data([stageByte])
+                let (name, payload) = RingEvent.decodeEventBody(tag: 0x4B, body: body)
+                events.append(RingEvent(tag: 0x4B, name: name, timestampDeciseconds: ringDs, rawBody: body, payload: payload))
+            }
+
+            // Nocturnal 0x5D HRV samples
+            for idx in 0..<12 {
+                let ringDs = baseRingDs + UInt32(idx * 1800 * 10)
+                let body = Data([52, 65])
+                events.append(RingEvent(tag: 0x5D, name: "hrv_event", timestampDeciseconds: ringDs, rawBody: body, payload: .hrv(samples: [HRVSample(averageHeartRateBpm: 52, averageRmssdMs: 65)])))
+            }
+
+            // Nocturnal 0x6A respiratory rate packets inside the sleep window + 1 invalid 0-brpm outlier (must be ignored)
+            for idx in 0..<10 {
+                let ringDs = baseRingDs + UInt32((idx + 1) * 1800 * 10)
+                events.append(makeSleepPeriod0x6A(ringDs: ringDs, hrBpm: 52.0, breathByte: breathByte))
+            }
+            events.append(makeSleepPeriod0x6A(ringDs: baseRingDs + 3000, hrBpm: 52.0, breathByte: 0)) // 0 brpm outlier
+            return events
+        }
+
+        // Night 1: 15.0 brpm (breathByte = 120 -> 120 / 8.0 = 15.0)
+        let night1Start = Self.utcTimestampMs(year: 2026, month: 12, day: 18, hour: 1)
+        try await coordinator.processEvents(makeNightEvents(startMs: night1Start, baseRingDs: 100_000, breathByte: 120))
+
+        // Night 2: 18.0 brpm (breathByte = 144 -> 144 / 8.0 = 18.0, +3.0 brpm above 15.0 baseline -> excess 2.0 -> score 70)
+        let night2Start = Self.utcTimestampMs(year: 2026, month: 12, day: 19, hour: 1)
+        try await coordinator.processEvents(makeNightEvents(startMs: night2Start, baseRingDs: 964_000, breathByte: 144))
+
+        let evals = try await dbService.fetchAllDailyEvaluations().sorted { $0.evaluationDate < $1.evaluationDate }
+        #expect(evals.count == 2)
+        #expect(evals[0].nocturnalRespiratoryRate == 15.0)
+        #expect(evals[0].respiratoryRateBaseline == 15.0)
+        #expect(evals[0].readinessContributors?.respiratoryRateScore == 100)
+
+        #expect(evals[1].nocturnalRespiratoryRate == 18.0)
+        let expectedBaseline2 = SignalProcessor.updateExponentialMovingAverage(currentBaseline: 15.0, newDailyValue: 18.0, windowDays: 14.0)
+        #expect(abs((evals[1].respiratoryRateBaseline ?? 0) - expectedBaseline2) < 0.001)
+        #expect(evals[1].readinessContributors?.respiratoryRateScore == 70)
+
+        let episodes = try await dbService.fetchAllSleepEpisodes().sorted { $0.startTime < $1.startTime }
+        #expect(episodes.count == 2)
+        #expect(episodes[0].averageRespiratoryRate == 15.0)
+        #expect(episodes[1].averageRespiratoryRate == 18.0)
+
+        // Verify reprocessStoredRawPackets reconstructs respiratory rates & scores identically from raw_ingestion_log
+        let reprocessSummary = try await coordinator.reprocessStoredRawPackets(recomputeEvaluations: true)
+        #expect(reprocessSummary.sleepEpisodesSynthesized == 2)
+        let reprocessedEvals = try await dbService.fetchAllDailyEvaluations().sorted { $0.evaluationDate < $1.evaluationDate }
+        #expect(reprocessedEvals[0].nocturnalRespiratoryRate == 15.0)
+        #expect(reprocessedEvals[1].nocturnalRespiratoryRate == 18.0)
+        #expect(reprocessedEvals[1].readinessContributors?.respiratoryRateScore == 70)
+    }
+
+    @Test("SyncCoordinator persists last 0x42 ring-clock anchor across restarts and clears on clearPersistedClockAnchor")
+    func testPersistentClockAnchorAcrossRestartsAndClear() async throws {
+        let suiteName = "org.openring.test.clockAnchor.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+
+        let anchorRingDs: UInt32 = 500_000
+        let anchorUnixSec: UInt32 = UInt32(Self.utcTimestampMs(year: 2026, month: 12, day: 20, hour: 6) / 1000)
+
+        // Session 1: Receive 0x42 anchor -> persists to UserDefaults
+        let db1 = try DatabaseService(inMemory: true)
+        let coord1 = SyncCoordinator(database: db1, userDefaults: UserDefaults(suiteName: suiteName)!)
+        var unixLE = anchorUnixSec.littleEndian
+        let timeSyncEvent = RingEvent(
+            tag: 0x42,
+            name: "time_sync",
+            timestampDeciseconds: anchorRingDs,
+            rawBody: Data(bytes: &unixLE, count: 4),
+            payload: .timeSync(unixSeconds: anchorUnixSec)
+        )
+        try await coord1.processEvent(timeSyncEvent)
+        #expect(await coord1.anchorRingDeciseconds == anchorRingDs)
+        #expect(await coord1.anchorUnixSeconds == anchorUnixSec)
+
+        // Session 2: Fresh SyncCoordinator sharing the same UserDefaults suite loads anchor automatically without new 0x42
+        let db2 = try DatabaseService(inMemory: true)
+        let coord2 = SyncCoordinator(database: db2, userDefaults: UserDefaults(suiteName: suiteName)!)
+        #expect(await coord2.anchorRingDeciseconds == anchorRingDs)
+        #expect(await coord2.anchorUnixSeconds == anchorUnixSec)
+
+        // Ingest an HRV sample +600s (+6000 ds) after anchor with NO 0x42 in this session
+        let hrvEvent = RingEvent(
+            tag: 0x5D,
+            name: "hrv_event",
+            timestampDeciseconds: anchorRingDs + 6_000,
+            rawBody: Data([54, 68]),
+            payload: .hrv(samples: [HRVSample(averageHeartRateBpm: 54, averageRmssdMs: 68)])
+        )
+        try await coord2.processEvent(hrvEvent)
+        let expectedMs = Int64(anchorUnixSec) * 1000 + 600_000
+        let samples = try await db2.fetchBiometrics(from: expectedMs - 1000, to: expectedMs + 1000)
+        #expect(samples.count == 1)
+        #expect(samples[0].timestamp == expectedMs)
+
+        // Clear anchor (simulating 0x13 ring reboot / Full Re-Sync) -> Session 3 must start unanchored
+        await coord2.clearPersistedClockAnchor()
+        #expect(await coord2.anchorRingDeciseconds == nil)
+        #expect(await coord2.anchorUnixSeconds == nil)
+
+        let db3 = try DatabaseService(inMemory: true)
+        let coord3 = SyncCoordinator(database: db3, userDefaults: UserDefaults(suiteName: suiteName)!)
+        #expect(await coord3.anchorRingDeciseconds == nil)
+        #expect(await coord3.anchorUnixSeconds == nil)
+    }
+
+    @Test("v0.5 structural tags 0x44, 0x49, 0x4C, 0x4F, 0x6F, 0x70 are recognized in RawTagSummary and ingested cleanly")
+    func testV05RecognizedRawTagMetadataAndIngestion() async throws {
+        let expected: [(UInt8, String)] = [
+            (0x44, "ibi_event"),
+            (0x49, "sleep_summary_1"),
+            (0x4C, "sleep_summary_2"),
+            (0x4F, "sleep_summary_3"),
+            (0x6F, "spo2_event"),
+            (0x70, "spo2_event_alt")
+        ]
+        for (tag, name) in expected {
+            let meta = RawTagSummary.tagMetadata(for: tag)
+            #expect(meta.name == name)
+            #expect(meta.isRecognized == true)
+        }
+
+        let db = try DatabaseService(inMemory: true)
+        let coordinator = SyncCoordinator(database: db)
+        let rawBodies: [(UInt8, Data)] = [
+            (0x44, Data([0xE8, 0x03, 0x20, 0x03])),
+            (0x49, Data([0xD7, 0x02, 0xEF, 0x00])),
+            (0x4C, Data([0x70, 0x00, 0x13, 0x01, 0x4A, 0x01, 0xC5, 0x00, 0xC7, 0x01, 0x3C, 0x4F, 0x09, 0x27])),
+            (0x4F, Data([0x78, 0x19, 0x14, 0x02, 0x04, 0x02, 0x00, 0x00, 0x95, 0x00, 0x00])),
+            (0x6F, Data([98, 0x01])),
+            (0x70, Data([97, 0x02]))
+        ]
+        let events = rawBodies.enumerated().map { idx, item -> RingEvent in
+            let (name, payload) = RingEvent.decodeEventBody(tag: item.0, body: item.1)
+            return RingEvent(tag: item.0, name: name, timestampDeciseconds: UInt32(10_000 + idx * 10), rawBody: item.1, payload: payload)
+        }
+        try await coordinator.processEvents(events)
+
+        let summaries = try await db.fetchRawTagSummaries()
+        #expect(summaries.count == 6)
+        #expect(summaries.allSatisfy { $0.isRecognized == true })
     }
 }

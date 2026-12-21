@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import OpenRingAI
 
 /// Structured section extracted from on-device or simulated recovery coaching output.
 public struct CoachingSection: Equatable, Sendable {
@@ -18,17 +19,23 @@ public struct TypewriterTextCard: View {
     public let isStreaming: Bool
     public let modelTag: String
     public let isSimulated: Bool
+    public let performanceMetrics: InferencePerformanceMetrics?
+    public let liveMemoryFootprint: String?
 
     public init(
         text: String,
         isStreaming: Bool = false,
         modelTag: String = "Offline AI",
-        isSimulated: Bool = false
+        isSimulated: Bool = false,
+        performanceMetrics: InferencePerformanceMetrics? = nil,
+        liveMemoryFootprint: String? = nil
     ) {
         self.text = text
         self.isStreaming = isStreaming
         self.modelTag = modelTag
         self.isSimulated = isSimulated
+        self.performanceMetrics = performanceMetrics
+        self.liveMemoryFootprint = liveMemoryFootprint
     }
 
     public var body: some View {
@@ -110,6 +117,11 @@ public struct TypewriterTextCard: View {
                 }
             }
 
+            // Compact Live Edge AI Performance & Memory Indicator
+            if performanceMetrics != nil || (liveMemoryFootprint?.isEmpty == false) {
+                performanceIndicatorStrip
+            }
+
             Divider()
                 .background(Theme.cardBorder)
 
@@ -133,6 +145,84 @@ public struct TypewriterTextCard: View {
             RoundedRectangle(cornerRadius: 16)
                 .stroke(Theme.cardBorder, lineWidth: 1)
         )
+    }
+
+    // MARK: - Live Performance Indicator
+
+    @ViewBuilder
+    private var performanceIndicatorStrip: some View {
+        if let metrics = performanceMetrics {
+            let statusColor = metrics.meetsLatencyTarget ? Theme.optimal : Theme.strain
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(statusColor)
+                        .frame(width: 7, height: 7)
+
+                    Text(metrics.meetsLatencyTarget ? "Latency < 5s" : "Latency > 5s")
+                        .font(.caption2)
+                        .fontWeight(.semibold)
+                        .foregroundColor(statusColor)
+
+                    Spacer(minLength: 4)
+
+                    if let liveMemoryFootprint, !liveMemoryFootprint.isEmpty {
+                        HStack(spacing: 4) {
+                            Image(systemName: "memorychip")
+                                .font(.caption2)
+                            Text("Now \(liveMemoryFootprint)")
+                                .font(.caption2)
+                                .monospacedDigit()
+                        }
+                        .foregroundColor(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Theme.background.opacity(0.85))
+                        .clipShape(Capsule())
+                    }
+                }
+
+                let telemetrySummary: String = {
+                    if let postUnload = metrics.postUnloadMemoryFormatted {
+                        return "\(metrics.summaryText) · Unloaded \(postUnload)"
+                    }
+                    return metrics.summaryText
+                }()
+
+                Text(telemetrySummary)
+                    .font(.caption2)
+                    .monospacedDigit()
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(statusColor.opacity(0.08))
+            .cornerRadius(10)
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(statusColor.opacity(0.22), lineWidth: 1)
+            )
+        } else if let liveMemoryFootprint, !liveMemoryFootprint.isEmpty {
+            HStack(spacing: 6) {
+                HStack(spacing: 5) {
+                    Image(systemName: "memorychip")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                    Text("Memory: \(liveMemoryFootprint)")
+                        .font(.caption2)
+                        .monospacedDigit()
+                        .foregroundColor(.secondary)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Theme.background.opacity(0.7))
+                .clipShape(Capsule())
+
+                Spacer(minLength: 0)
+            }
+        }
     }
 
     // MARK: - Section Rendering

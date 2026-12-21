@@ -30,12 +30,14 @@ public struct RecoveryCoachView: View {
                         simulatedFallbackCard
                     }
 
-                    // Main Recovery Synthesis Card with Structured Sections & Live Typewriter Rendering
+                    // Main Recovery Synthesis Card with Structured Sections, Live Telemetry & Typewriter Rendering
                     TypewriterTextCard(
                         text: viewModel.synthesisText,
                         isStreaming: viewModel.isGenerating,
                         modelTag: viewModel.modelTag,
-                        isSimulated: viewModel.isSimulatedBackend
+                        isSimulated: viewModel.isSimulatedBackend,
+                        performanceMetrics: viewModel.lastPerformanceMetrics,
+                        liveMemoryFootprint: viewModel.currentMemoryFootprintFormatted
                     )
 
                     // Error message display

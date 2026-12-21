@@ -2,8 +2,8 @@ import SwiftUI
 import OpenRingCore
 import OpenRingStorage
 
-/// Tab 4: Decluttered Settings view (DEC-021) with calm top-level sections:
-/// My Oura Ring (Ring Connection sub-page), Edge AI Engine, Preferences, About OpenRing, and Advanced Options.
+/// Tab 4: Decluttered Settings view (DEC-021, v0.5) with 5 compact top-level sections:
+/// My Oura Ring, Edge AI Engine, Preferences, About OpenRing, and Advanced Options.
 public struct SettingsView: View {
     @ObservedObject public var viewModel: SettingsViewModel
     @AppStorage(TemperatureUnit.defaultsKey) private var temperatureUnitRaw: String = TemperatureUnit.fahrenheit.rawValue
@@ -95,69 +95,28 @@ public struct SettingsView: View {
                     }
                 }
 
-                // Section 4: About OpenRing
-                Section("About OpenRing") {
-                    HStack(alignment: .top, spacing: 12) {
-                        Image(systemName: "shield.lefthalf.filled")
-                            .font(.title2)
-                            .foregroundColor(Theme.nominal)
-
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(viewModel.networkPostureHeadline)
-                                .font(.subheadline)
-                                .fontWeight(.semibold)
-                                .foregroundColor(.primary)
-                            Text(viewModel.networkPostureDetail)
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    .padding(.vertical, 4)
-
-                    HStack {
-                        Text("App Version")
-                        Spacer()
-                        Text(appVersionString)
-                            .font(.system(.subheadline, design: .monospaced))
-                            .foregroundColor(.secondary)
-                    }
-
-                    HStack {
-                        Text("Release Tag")
-                        Spacer()
-                        Link(destination: OpenRingVersion.githubReleaseURL) {
-                            HStack(spacing: 4) {
-                                Text(OpenRingVersion.releaseTag)
-                                    .font(.system(.subheadline, design: .monospaced))
-                                    .fontWeight(.medium)
-                                Image(systemName: "arrow.up.right.square")
-                                    .font(.caption)
-                            }
-                            .foregroundColor(Theme.nominal)
-                        }
-                    }
-
-                    HStack {
-                        Text("License")
-                        Spacer()
-                        Text("GNU GPLv3 + App Store Exception")
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                    }
-
-                    NavigationLink("Licenses & Credits") {
-                        creditsView
-                    }
-
+                // Section 4: About OpenRing (Single NavigationLink above Advanced Options)
+                Section("About") {
                     NavigationLink {
-                        roadmapView
+                        AboutOpenRingView(viewModel: viewModel)
                     } label: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Product Roadmap (v1.0 – v3.0)")
-                                .foregroundColor(.primary)
-                            Text("Milestones to v1.0, v2.0 & v3.0")
-                                .font(.caption2)
+                        HStack(spacing: 12) {
+                            Image(systemName: "info.circle.fill")
+                                .foregroundColor(Theme.nominal)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("About OpenRing")
+                                    .foregroundColor(.primary)
+                                Text(viewModel.networkPostureHeadline)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                            }
+
+                            Spacer()
+
+                            Text(OpenRingVersion.releaseTag)
+                                .font(.system(.subheadline, design: .monospaced))
                                 .foregroundColor(.secondary)
                         }
                         .padding(.vertical, 2)
@@ -200,180 +159,7 @@ public struct SettingsView: View {
         }
     }
 
-    // MARK: - Subviews
-
-    private var creditsView: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("OpenRing Sovereignty Project")
-                        .font(.title3)
-                        .fontWeight(.bold)
-                    Text("OpenRing \(OpenRingVersion.releaseTag) (\(appVersionString)) • Author & Maintainer: AMathur20")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                }
-
-                Link(destination: OpenRingVersion.githubRepoURL) {
-                    HStack(spacing: 10) {
-                        Image(systemName: "chevron.left.forwardslash.chevron.right")
-                            .foregroundColor(Theme.nominal)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Source Code on GitHub")
-                                .font(.subheadline)
-                                .fontWeight(.semibold)
-                                .foregroundColor(.primary)
-                            Text("github.com/AMathur20/OpenRing")
-                                .font(.caption)
-                                .foregroundColor(Theme.nominal)
-                        }
-                        Spacer()
-                        Image(systemName: "arrow.up.right.square")
-                            .foregroundColor(Theme.nominal)
-                    }
-                    .padding(12)
-                    .background(Theme.secondaryBackground)
-                    .cornerRadius(10)
-                }
-
-                Text("OpenRing is built under the GNU General Public License Version 3 (GPLv3) with an explicit Section 7 Mobile Distribution Exception granting rights to distribute through the Apple App Store and Google Play Store while legally requiring all source code modifications to remain 100% free and open source.")
-                    .font(.body)
-                    .foregroundColor(.secondary)
-
-                Divider()
-
-                Text("Third-Party Acknowledgments")
-                    .font(.headline)
-
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("• **Th0rgal/open_oura**: Essential Oura Ring BLE protocol reverse engineering and hardware research.")
-                    Text("• **llama.cpp** (by Georgi Gerganov & contributors): Target Phase 6B on-device Metal GPU tensor runtime.")
-                    Text("• **Apple Accelerate**: Vectorized DSP (vDSP) signal processing.")
-                    Text("• **Apple SQLite3**: Native Write-Ahead Logging embedded storage.")
-                }
-                .font(.footnote)
-                .foregroundColor(.secondary)
-            }
-            .padding(16)
-        }
-        .navigationTitle("Licenses & Credits")
-    }
-
-    private var roadmapView: some View {
-        List {
-            Section {
-                roadmapMilestoneRow(
-                    icon: "checkmark.seal.fill",
-                    color: Theme.optimal,
-                    title: "v0.4 — Current Release (Edge AI)",
-                    badge: "Shipped",
-                    items: [
-                        "Phase 6B On-Device Edge AI: real llama.cpp b13556 + Apple Metal GPU inference, explicit user-triggered SHA-256 in-app downloader for Qwen3-1.7B (~1.11 GB, Compact) & Qwen3-4B (~2.50 GB, Standard) in Apache 2.0 /no_think mode, and automatic MockInferenceBackend fallback with zero app restart.",
-                        "UI polish pass (v0.3.3): generous gauge & tier badge spacing on Readiness & Sleep, interactive 7d / 14d / 30d trend chart window scaling, explicit sleep stage percentages across all 4 stages (Deep, REM, Light, Awake), and Raw Sensors vs. Ring Burst overnight data-source pill.",
-                        "DEC-024 scoring calibration (v0.3.2): 7-contributor Sleep Score (Total, Efficiency, Deep, REM, Latency U-curve, Timing, Restfulness), Recovery Index 6-hour rule, ±2.5 bpm RHR deadband, two-sided ±0.5 °C temperature deviation, 14d/60d dual-window HRV & Sleep Balance, 85/70/60 qualitative tiers, 0x58 contributor decoder, and v3 launch auto-recompute.",
-                        "Gen 3 overnight decoders (v0.3.1–v0.3.1.1): 0x5A MSB-first 30-second hardware hypnogram + 0x76 bedtime anchoring, 0x6A / 0x72 / 0x60 decoders, 0x75 30-second spacing fix, 0x80 adjacent-beat HRV filter, heuristic 4-stage sleep synthesis, lossless raw-packet reprocessing, and dedicated Ring Connection sub-page.",
-                        "Core foundation (v0.1–v0.3): CoreBluetooth GATT 98ED + AES-128-ECB PKCS#7 + Keychain, Gen 3 odd response tags, strict FIFO BLE framing & GATT error recovery, zero-dependency SQLite WAL + v3 raw dedupe/pruning, 64-event cursor sync + percentage progress + auto-reconnect, live daytime HR/Temp, 7d/14d/30d trends, °F/°C toggle, Advanced Options, Onboarding Wizard, file-based CSV/JSON exports, dual Swift 6.1/6.4 parity, and CI."
-                    ]
-                )
-            } header: {
-                Text("Current Release")
-            }
-
-            Section {
-                roadmapMilestoneRow(
-                    icon: "lock.shield.fill",
-                    color: Theme.strain,
-                    title: "v1.0 — Production Sideload Release",
-                    badge: "Up Next",
-                    items: [
-                        "Background willRestoreState BLE sync (< 30 s execution, 30–60 MB RAM).",
-                        "Native Apple SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN encryption at rest.",
-                        "Dedicated App Icon & Launch Screen, zero-telemetry biometric air-gap audit, and wellness copy review."
-                    ]
-                )
-            } header: {
-                Text("Road to v1.0")
-            }
-
-            Section {
-                roadmapMilestoneRow(
-                    icon: "figure.run.circle.fill",
-                    color: Theme.remSleep,
-                    title: "v2.0 — Future",
-                    badge: "v2.0",
-                    items: [
-                        "Daily Steps Counter derived from on-ring motion & activity packets.",
-                        "Opt-in in-app model updater for similar-size model upgrades.",
-                        "Custom .gguf model swapping via the iOS Files app.",
-                        "5th Workout Tracking tab, iPad / macOS adaptive layouts, and native Android client."
-                    ]
-                )
-
-                roadmapMilestoneRow(
-                    icon: "heart.text.square.fill",
-                    color: Theme.critical,
-                    title: "v3.0 — Ecosystem Integrations",
-                    badge: "v3.0",
-                    items: [
-                        "Write to Apple Health (HealthKit): opt-in on-device sync of sleep stages, resting heart rate, HRV, skin temperature, and daily steps while preserving zero cloud egress."
-                    ]
-                )
-            } header: {
-                Text("Beyond v1.0")
-            }
-        }
-        .navigationTitle("Product Roadmap")
-    }
-
-    private func roadmapMilestoneRow(
-        icon: String,
-        color: Color,
-        title: String,
-        badge: String,
-        items: [String]
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: icon)
-                    .font(.title3)
-                    .foregroundColor(color)
-
-                Text(title)
-                    .font(.headline)
-
-                Spacer()
-
-                Text(badge)
-                    .font(.caption2)
-                    .fontWeight(.semibold)
-                    .foregroundColor(color)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(color.opacity(0.14))
-                    .clipShape(Capsule())
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(items, id: \.self) { item in
-                    HStack(alignment: .top, spacing: 6) {
-                        Text("•")
-                            .foregroundColor(.secondary)
-                        Text(item)
-                            .font(.footnote)
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-        }
-        .padding(.vertical, 4)
-    }
-
     // MARK: - Helpers
-
-    private var appVersionString: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? OpenRingVersion.appVersion
-    }
 
     private var bleStatusColor: Color {
         switch viewModel.bleState {

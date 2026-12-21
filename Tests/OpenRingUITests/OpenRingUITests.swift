@@ -90,12 +90,12 @@ struct OpenRingUITests {
         #expect(TemperatureUnit.current == .celsius)
     }
 
-    @Test("OpenRingVersion exposes canonical v0.4 app version, release tag, and GitHub release URL")
+    @Test("OpenRingVersion exposes canonical v0.5 app version, release tag, and GitHub release URL")
     func testOpenRingVersionMetadata() {
-        #expect(OpenRingVersion.appVersion == "0.4.0")
-        #expect(OpenRingVersion.releaseTag == "v0.4")
+        #expect(OpenRingVersion.appVersion == "0.5.0")
+        #expect(OpenRingVersion.releaseTag == "v0.5")
         #expect(OpenRingVersion.githubRepoURL.absoluteString == "https://github.com/AMathur20/OpenRing")
-        #expect(OpenRingVersion.githubReleaseURL.absoluteString == "https://github.com/AMathur20/OpenRing/releases/tag/v0.4")
+        #expect(OpenRingVersion.githubReleaseURL.absoluteString == "https://github.com/AMathur20/OpenRing/releases/tag/v0.5")
     }
 
     @Test("SettingsViewModel observes live LLMInferenceService runtime snapshots without app restart")
@@ -864,13 +864,14 @@ struct OpenRingUITests {
             diagnosticLogger: logger
         )
 
-        // Seed recognized (0x5D) and unrecognized .raw (0x44, 0x99) packets into raw_ingestion_log
+        // Seed recognized (0x5D, 0x44) and unrecognized .raw (0x43, 0x99) packets into raw_ingestion_log
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         try await db.saveRawPackets([
             RawIngestionRecord(receivedTimestamp: nowMs, packetType: 0x5D, sequenceId: 1, framePayload: Data([0x01, 0x02, 0x36, 0x40])),
             RawIngestionRecord(receivedTimestamp: nowMs + 100, packetType: 0x5D, sequenceId: 2, framePayload: Data([0x03, 0x04, 0x35, 0x42])),
             RawIngestionRecord(receivedTimestamp: nowMs + 200, packetType: 0x44, sequenceId: 3, framePayload: Data([0xAA, 0xBB, 0xCC])),
-            RawIngestionRecord(receivedTimestamp: nowMs + 300, packetType: 0x99, sequenceId: 4, framePayload: Data([0xDE, 0xAD]))
+            RawIngestionRecord(receivedTimestamp: nowMs + 250, packetType: 0x43, sequenceId: 4, framePayload: Data([0x10, 0x20])),
+            RawIngestionRecord(receivedTimestamp: nowMs + 300, packetType: 0x99, sequenceId: 5, framePayload: Data([0xDE, 0xAD]))
         ])
 
         await logger.log(.ble, level: .info, "Test BLE diagnostic entry")
@@ -886,19 +887,23 @@ struct OpenRingUITests {
         #expect(vm.networkPostureDetail.contains("Sandbox Audit Pending Phase 8"))
 
         // Raw Event Tag Inspector & raw packet count checks
-        #expect(vm.totalRawPackets == 4)
-        #expect(vm.rawTagSummaries.count == 3)
+        #expect(vm.totalRawPackets == 5)
+        #expect(vm.rawTagSummaries.count == 4)
         let hrvSummary = try #require(vm.rawTagSummaries.first(where: { $0.tag == 0x5D }))
         #expect(hrvSummary.count == 2)
         #expect(hrvSummary.isRecognized == true)
 
         let ibiSummary = try #require(vm.rawTagSummaries.first(where: { $0.tag == 0x44 }))
         #expect(ibiSummary.count == 1)
-        #expect(ibiSummary.isRecognized == false)
+        #expect(ibiSummary.isRecognized == true)
+
+        let debugLogSummary = try #require(vm.rawTagSummaries.first(where: { $0.tag == 0x43 }))
+        #expect(debugLogSummary.count == 1)
+        #expect(debugLogSummary.isRecognized == false)
 
         let unknownSummary = try #require(vm.rawTagSummaries.first(where: { $0.tag == 0x99 }))
         #expect(unknownSummary.isRecognized == false)
-        #expect(vm.recentRawEvents.count == 4)
+        #expect(vm.recentRawEvents.count == 5)
 
         // DiagnosticLogger filtering & clearing
         #expect(vm.diagnosticEntries.contains(where: { $0.message == "Test BLE diagnostic entry" }))
@@ -1134,7 +1139,7 @@ struct OpenRingUITests {
 
         let report = vm.formattedRawTagInspectorReport()
         #expect(report.contains("OpenRing Raw Event Tag Inspector Report"))
-        #expect(report.contains("Release Tag: v0.4"))
+        #expect(report.contains("Release Tag: v0.5"))
         #expect(report.contains("Ring Firmware: 3.0.1 | Battery: 84%"))
         #expect(report.contains("=== Observed Packet Tags (2) ==="))
         #expect(report.contains("0x80 green_ibi_quality [Recognized] | 2x"))
@@ -1282,5 +1287,104 @@ struct OpenRingUITests {
         #expect(fallbackSections[0].body == "Your **resting HR** looks steady.")
         #expect(fallbackSections[1].title == nil)
         #expect(fallbackSections[1].body == "Focus on easy aerobic volume today.")
+    }
+
+    @Test("SettingsViewModel surfaces live InferencePerformanceMetrics and ProcessMemorySampler footprint")
+    @MainActor
+    func testPerformanceMetricsSurfaceInSettingsViewModel() async throws {
+        let logger = DiagnosticLogger(capacity: 50)
+        let db = try DatabaseService(inMemory: true, logger: logger)
+        let backend = MockInferenceBackend(isLoadedInitially: true)
+        let service = LLMInferenceService(backend: backend, database: db, isForeground: true, logger: logger)
+
+        let targetDate = "2026-06-25"
+        try await db.saveDailyEvaluation(DailyEvaluationRecord(
+            evaluationDate: targetDate,
+            readinessScore: 86,
+            sleepScore: 88,
+            rhrBaseline: 51.0,
+            hrvBaseline: 64.0,
+            generatedAt: 1_750_000_000_000
+        ))
+
+        let vm = SettingsViewModel(
+            database: db,
+            keyStore: InMemoryAuthKeyStore(),
+            inferenceService: service,
+            diagnosticLogger: logger
+        )
+        defer { vm.stopObservingAIStatus() }
+
+        vm.startObservingAIStatus()
+        vm.refreshMemoryFootprint()
+        #expect(!vm.currentMemoryFootprintFormatted.isEmpty)
+        #expect(ProcessMemorySampler.currentPhysicalFootprintBytes() > 0)
+        #expect(vm.lastPerformanceMetrics == nil)
+
+        // Run a synthesis pass and verify live performance telemetry arrives via subscribeRuntimeSnapshots()
+        let stream = try await service.synthesizeDailyRecovery(for: targetDate)
+        var collected = ""
+        for try await chunk in stream {
+            collected += chunk
+        }
+        #expect(!collected.isEmpty)
+
+        // Allow snapshot propagation onto MainActor
+        try? await Task.sleep(for: .milliseconds(50))
+        await vm.loadAIStatus()
+
+        let metrics = try #require(vm.lastPerformanceMetrics)
+        #expect(metrics.modelTag == "simulated-mock-v0.1")
+        #expect(metrics.isSimulated == true)
+        #expect(metrics.tokensGenerated > 0)
+        #expect(metrics.totalDurationSeconds >= 0)
+        #expect(metrics.meetsLatencyTarget == true)
+        #expect(!metrics.peakMemoryFormatted.isEmpty)
+        #expect(!metrics.summaryText.isEmpty)
+    }
+
+    @Test("SettingsViewModel.requestFullHistoryResync clears SyncCoordinator persisted 0x42 clock anchor")
+    @MainActor
+    func testFullResyncClearsPersistedClockAnchor() async throws {
+        let logger = DiagnosticLogger(capacity: 50)
+        let db = try DatabaseService(inMemory: true, logger: logger)
+        let suiteName = "org.openring.uitests.clockanchor.\(UUID().uuidString)"
+        let checkDefaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { checkDefaults.removePersistentDomain(forName: suiteName) }
+
+        let coordinator = SyncCoordinator(database: db, logger: logger, userDefaults: UserDefaults(suiteName: suiteName))
+        let bleEngine = BLEEngine(authKey: Data(repeating: 0xAA, count: 16), logger: logger)
+
+        // Seed a persisted 0x42 ring-clock anchor via SyncCoordinator
+        let anchorUnixSec: UInt32 = 1_780_000_000
+        var timeSyncPayload = Data()
+        var leUnix = anchorUnixSec.littleEndian
+        withUnsafeBytes(of: &leUnix) { timeSyncPayload.append(contentsOf: $0) }
+        timeSyncPayload.append(contentsOf: [0x00, 0x00, 0x00, 0x00])
+        let (eventName, eventPayload) = RingEvent.decodeEventBody(tag: 0x42, body: timeSyncPayload)
+        let timeSyncEvent = RingEvent(
+            tag: 0x42,
+            name: eventName,
+            timestampDeciseconds: 50_000,
+            rawBody: timeSyncPayload,
+            payload: eventPayload
+        )
+        try await coordinator.processEvents([timeSyncEvent])
+
+        #expect(checkDefaults.object(forKey: SyncCoordinator.clockAnchorRingDsDefaultsKey) != nil)
+        #expect(checkDefaults.object(forKey: SyncCoordinator.clockAnchorUnixSecDefaultsKey) != nil)
+
+        let vm = SettingsViewModel(
+            database: db,
+            bleEngine: bleEngine,
+            keyStore: InMemoryAuthKeyStore(),
+            syncCoordinator: coordinator,
+            diagnosticLogger: logger
+        )
+
+        await vm.requestFullHistoryResync()
+
+        #expect(checkDefaults.object(forKey: SyncCoordinator.clockAnchorRingDsDefaultsKey) == nil)
+        #expect(checkDefaults.object(forKey: SyncCoordinator.clockAnchorUnixSecDefaultsKey) == nil)
     }
 }

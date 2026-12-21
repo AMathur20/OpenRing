@@ -73,6 +73,9 @@ public struct HistorySyncStatus: Sendable, Equatable {
 public enum BLEEngineError: Error, Sendable, Equatable, LocalizedError {
     case invalidAuthKeyLength(Int)
     case notConnected
+    case provisioningFailed(status: UInt8)
+    case provisioningTimedOut
+    case provisioningAlreadyInProgress
 
     public var errorDescription: String? {
         switch self {
@@ -80,6 +83,12 @@ public enum BLEEngineError: Error, Sendable, Equatable, LocalizedError {
             return "Invalid AES-128 auth key length: expected 16 bytes, got \(actual)."
         case .notConnected:
             return "Ring is not connected or write characteristic is unavailable."
+        case .provisioningFailed(let status):
+            return String(format: "Ring rejected 0x24 key provisioning (0x25 status=0x%02X).", status)
+        case .provisioningTimedOut:
+            return "Timed out waiting for ring key provisioning acknowledgment (0x25)."
+        case .provisioningAlreadyInProgress:
+            return "A key provisioning request (0x24) is already in progress."
         }
     }
 }
@@ -140,10 +149,13 @@ public actor BLEEngine {
     private var isNotifyEnabled: Bool = false
     private var didStartAuthForConnection: Bool = false
 
-    // Background Tasks, Ordered RX Pump & Pagination
+    // Background Tasks, Ordered RX Pump, Provisioning ACK & Pagination
     private var scanTimeoutTask: Task<Void, Never>?
     private var paginationIdleTask: Task<Void, Never>?
     private var autoSyncTask: Task<Void, Never>?
+    private var provisioningTimeoutTask: Task<Void, Never>?
+    private var pendingProvisioningKey: Data?
+    private var pendingProvisioningContinuation: CheckedContinuation<Void, any Error>?
     private var isStartingUnifiedSync: Bool = false
     private var paginationState = HistoryPaginationState()
     private let incomingActionContinuation: AsyncStream<IncomingBLEAction>.Continuation
@@ -153,6 +165,7 @@ public actor BLEEngine {
     internal var testWriteHandler: (@Sendable (Data) -> Void)?
     internal var testConnectHandler: (@Sendable (UUID) -> Bool)?
     internal var paginationIdleTimeoutNanos: UInt64 = 1_500_000_000
+    internal var provisioningTimeoutNanos: UInt64 = 5_000_000_000
 
     // Telemetry & Sync Progress State
     private var latestTelemetry = RingTelemetry()
@@ -250,6 +263,10 @@ public actor BLEEngine {
         scanTimeoutTask?.cancel()
         paginationIdleTask?.cancel()
         autoSyncTask?.cancel()
+        provisioningTimeoutTask?.cancel()
+        pendingProvisioningContinuation?.resume(throwing: BLEEngineError.notConnected)
+        pendingProvisioningContinuation = nil
+        pendingProvisioningKey = nil
         incomingActionContinuation.finish()
         incomingActionPumpTask?.cancel()
         stateContinuation?.finish()
@@ -284,7 +301,7 @@ public actor BLEEngine {
     }
 
     /// Provisions a new 16-byte AES-128 authentication key onto a factory-reset ring via Packet `0x24`
-    /// and updates the engine's active key.
+    /// and awaits the ring's `0x25` provisioning ACK before updating the active key or allowing Keychain persistence.
     public func provisionAuthKey(_ newKey: Data) async throws {
         guard newKey.count == 16 else {
             await logger.log(.ble, level: .error, "Rejected 0x24 key provisioning: invalid length \(newKey.count)")
@@ -294,12 +311,32 @@ public actor BLEEngine {
             await logger.log(.ble, level: .error, "Cannot provision 0x24 auth key: ring not connected or write characteristic unavailable")
             throw BLEEngineError.notConnected
         }
+        guard pendingProvisioningContinuation == nil else {
+            await logger.log(.ble, level: .error, "Rejected duplicate 0x24 key provisioning while previous request awaits 0x25 ACK")
+            throw BLEEngineError.provisioningAlreadyInProgress
+        }
 
         let request = OuraProtocolRequests.setAuthKey(newKey)
-        sendRawData(request)
-        self.authKey = newKey
-        updateLastSyncedTimestamp(0, emitStatus: true)
-        await logger.log(.ble, level: .info, "Sent Packet 0x24 key provisioning command, updated active auth key, and reset sync cursor")
+        let timeoutNanos = provisioningTimeoutNanos
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                self.pendingProvisioningKey = newKey
+                self.pendingProvisioningContinuation = continuation
+                self.provisioningTimeoutTask?.cancel()
+                self.provisioningTimeoutTask = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: timeoutNanos)
+                    guard !Task.isCancelled else { return }
+                    await self?.handleProvisioningTimeout()
+                }
+                self.sendRawData(request)
+                self.log(.info, "Sent Packet 0x24 key provisioning command; awaiting 0x25 ACK")
+            }
+        } onCancel: {
+            Task { [weak self] in
+                await self?.finishPendingProvisioning(result: .failure(CancellationError()))
+            }
+        }
     }
 
     // MARK: - Telemetry & Sync Status Accessors
@@ -402,6 +439,7 @@ public actor BLEEngine {
         scanTimeoutTask = nil
         autoSyncTask?.cancel()
         autoSyncTask = nil
+        finishPendingProvisioning(result: .failure(BLEEngineError.notConnected))
         cancelPagination(reason: "disconnect")
         bridge?.disconnect()
         clearPeripheralState()
@@ -595,6 +633,7 @@ public actor BLEEngine {
         scanTimeoutTask = nil
         autoSyncTask?.cancel()
         autoSyncTask = nil
+        finishPendingProvisioning(result: .failure(BLEEngineError.notConnected))
         resetConnectionHandshakeState()
         latestTelemetry = RingTelemetry()
         self.activePeripheral = peripheral
@@ -612,6 +651,7 @@ public actor BLEEngine {
         scanTimeoutTask = nil
         autoSyncTask?.cancel()
         autoSyncTask = nil
+        finishPendingProvisioning(result: .failure(BLEEngineError.notConnected))
         cancelPagination(reason: "connect_failed")
         clearPeripheralState()
         if let error = error {
@@ -628,6 +668,7 @@ public actor BLEEngine {
         scanTimeoutTask = nil
         autoSyncTask?.cancel()
         autoSyncTask = nil
+        finishPendingProvisioning(result: .failure(BLEEngineError.notConnected))
         cancelPagination(reason: "peripheral_disconnected")
         clearPeripheralState()
         enqueueReassemblyReset()
@@ -863,12 +904,25 @@ public actor BLEEngine {
             let statusText = statusByte.map { String(format: "0x%02X", $0) } ?? "empty"
             await logger.log(.ble, level: .info, "Key provisioning response (0x25): status=\(statusText)")
 
-            if statusByte == 0x00 && canWriteToRing {
-                didStartAuthForConnection = true
-                pendingChallengeNonce = nil
-                updateState(.authenticating)
-                await logger.log(.ble, level: .info, "Key provisioning (0x25) succeeded; re-triggering auth handshake (0x2F/0x2B)")
-                sendRawData(OuraProtocolRequests.authNonce())
+            if statusByte == 0x00 {
+                if let provisionedKey = pendingProvisioningKey {
+                    self.authKey = provisionedKey
+                    updateLastSyncedTimestamp(0, emitStatus: true)
+                    await logger.log(.ble, level: .info, "Key provisioning (0x25) accepted; updated active auth key and reset sync cursor")
+                }
+                finishPendingProvisioning(result: .success(()))
+
+                if canWriteToRing {
+                    didStartAuthForConnection = true
+                    pendingChallengeNonce = nil
+                    updateState(.authenticating)
+                    await logger.log(.ble, level: .info, "Key provisioning (0x25) succeeded; re-triggering auth handshake (0x2F/0x2B)")
+                    sendRawData(OuraProtocolRequests.authNonce())
+                }
+            } else {
+                let errorCode = statusByte ?? 0xFF
+                await logger.log(.ble, level: .error, "Key provisioning (0x25) rejected (status=\(statusText)); active auth key unchanged")
+                finishPendingProvisioning(result: .failure(BLEEngineError.provisioningFailed(status: errorCode)))
             }
             return
         }
@@ -1044,6 +1098,27 @@ public actor BLEEngine {
         }
         log(.info, "Auto-sync on connect: syncing battery, firmware, and incremental history")
         await syncDataAndTelemetry(includeFirmware: true)
+    }
+
+    private func handleProvisioningTimeout() {
+        guard pendingProvisioningContinuation != nil else { return }
+        log(.error, "Key provisioning (0x24) timed out waiting for 0x25 ACK; active auth key unchanged")
+        finishPendingProvisioning(result: .failure(BLEEngineError.provisioningTimedOut))
+    }
+
+    private func finishPendingProvisioning(result: Result<Void, any Error>) {
+        provisioningTimeoutTask?.cancel()
+        provisioningTimeoutTask = nil
+        let continuation = pendingProvisioningContinuation
+        pendingProvisioningContinuation = nil
+        pendingProvisioningKey = nil
+        guard let continuation else { return }
+        switch result {
+        case .success:
+            continuation.resume()
+        case .failure(let error):
+            continuation.resume(throwing: error)
+        }
     }
 
     private func emitSyncStatus(

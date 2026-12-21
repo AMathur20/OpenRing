@@ -86,7 +86,7 @@ public actor DailyEvaluationEngine {
             updatedTempBaseline = priorTempBaseline
         }
 
-        // 4. Update the sleep episode with correlated biometrics (preserving hardware sleepStages)
+        // 4. Update the sleep episode with correlated biometrics (preserving hardware sleepStages & respiratory rate)
         let updatedEpisode = SleepEpisodeRecord(
             sessionId: episode.sessionId,
             startTime: episode.startTime,
@@ -101,7 +101,8 @@ public actor DailyEvaluationEngine {
             averageHeartRate: avgHr,
             averageRmssd: avgRmssd,
             temperatureDeviation: tempDev,
-            sleepStages: episode.sleepStages
+            sleepStages: episode.sleepStages,
+            averageRespiratoryRate: episode.averageRespiratoryRate
         )
         try await database.saveSleepEpisode(updatedEpisode)
 
@@ -235,11 +236,28 @@ public actor DailyEvaluationEngine {
             previous: priorSleep60d
         )
 
+        // 8b. Update 14-day nocturnal respiratory rate EMA baseline when valid 0x6A breath rate is present (8.0...28.0 brpm)
+        let priorRespBaseline = priorEvaluation?.respiratoryRateBaseline
+        let nightlyRespRate: Double?
+        let updatedRespBaseline: Double?
+        if let resp = updatedEpisode.averageRespiratoryRate, (8.0...28.0).contains(resp) {
+            nightlyRespRate = round(resp * 100.0) / 100.0
+            updatedRespBaseline = SignalProcessor.updateExponentialMovingAverage(
+                currentBaseline: priorRespBaseline,
+                newDailyValue: resp,
+                windowDays: 14.0
+            )
+        } else {
+            nightlyRespRate = nil
+            updatedRespBaseline = priorRespBaseline
+        }
+
         // 9. Compute DEC-024 3-pillar Readiness Score v2 contributors
         let baselineRhr = priorEvaluation?.rhrBaseline ?? nightlyRhr
         let baselineHrv14d = priorEvaluation?.hrvBaseline ?? nightlyHrv
         let baselineHrv60d = priorHrv60d ?? baselineHrv14d
         let sleepBalance60d = priorSleep60d ?? updatedSleepDurationBaseline60d
+        let baselineRespRate = priorRespBaseline ?? nightlyRespRate
 
         let readinessContributors = SignalProcessor.computeReadinessContributors(
             nightlyRhr: nightlyRhr,
@@ -251,7 +269,9 @@ public actor DailyEvaluationEngine {
             previousNightSleepScore: sleepScore,
             sleepDurationBaseline14dMinutes: updatedSleepDurationBaseline14d,
             sleepDurationBaseline60dMinutes: sleepBalance60d,
-            temperatureDeviationCelsius: tempDev
+            temperatureDeviationCelsius: tempDev,
+            nightlyRespiratoryRate: nightlyRespRate,
+            respiratoryRateBaseline: baselineRespRate
         )
         let readinessScore = readinessContributors.compositeScore
 
@@ -271,6 +291,8 @@ public actor DailyEvaluationEngine {
             recoveryIndexHours: recoveryIndexHours,
             sleepContributors: sleepContributors,
             readinessContributors: readinessContributors,
+            nocturnalRespiratoryRate: nightlyRespRate,
+            respiratoryRateBaseline: updatedRespBaseline,
             aiSynthesisMarkdown: existingToday?.aiSynthesisMarkdown,
             aiModelTag: existingToday?.aiModelTag,
             generatedAt: nowMs

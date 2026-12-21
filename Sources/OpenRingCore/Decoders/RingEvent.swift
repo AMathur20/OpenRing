@@ -79,6 +79,66 @@ public struct RingEvent: Sendable, Equatable {
             let unix = body.count >= 4 ? body.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).littleEndian } : 0
             return ("time_sync", .timeSync(unixSeconds: unix))
             
+        case 0x44:
+            // Legacy/raw IBI event: UInt16 LE pairs filtered to physiological 300...2000 ms
+            guard body.count >= 2 else {
+                return ("ibi_event", .raw(bytes: body))
+            }
+            let b = Array(body)
+            let pairCount = b.count / 2
+            var validIBIs: [UInt16] = []
+            validIBIs.reserveCapacity(pairCount)
+            for i in 0..<pairCount {
+                let value = UInt16(b[i * 2]) | (UInt16(b[i * 2 + 1]) << 8)
+                if (300...2000).contains(value) {
+                    validIBIs.append(value)
+                }
+            }
+            return ("ibi_event", .rawIBI(RawIBIEvent(ibiValuesMs: validIBIs, rawSampleCount: pairCount)))
+
+        case 0x49:
+            // Sleep summary 1 (4 bytes): [u16 LE asleepEpochs30s][u16 LE awakeEpochs30s]
+            guard body.count >= 4 else {
+                return ("sleep_summary_1", .raw(bytes: body))
+            }
+            let b = Array(body)
+            let asleep = UInt16(b[0]) | (UInt16(b[1]) << 8)
+            let awake = UInt16(b[2]) | (UInt16(b[3]) << 8)
+            return ("sleep_summary_1", .sleepSummary1(SleepSummary1(
+                asleepEpochs30s: asleep,
+                awakeEpochs30s: awake
+            )))
+
+        case 0x4C:
+            // Sleep summary 2 (14 bytes): 4x u16 LE stageEpochs30s, u16 LE totalBedMinutes, 4x u8 [lowestHR, eff, flags, rmssd]
+            guard body.count >= 14 else {
+                return ("sleep_summary_2", .raw(bytes: body))
+            }
+            let b = Array(body)
+            let stages: [UInt16] = [
+                UInt16(b[0]) | (UInt16(b[1]) << 8),
+                UInt16(b[2]) | (UInt16(b[3]) << 8),
+                UInt16(b[4]) | (UInt16(b[5]) << 8),
+                UInt16(b[6]) | (UInt16(b[7]) << 8)
+            ]
+            let totalBedMinutes = UInt16(b[8]) | (UInt16(b[9]) << 8)
+            return ("sleep_summary_2", .sleepSummary2(SleepSummary2(
+                stageEpochs30s: stages,
+                totalBedMinutes: totalBedMinutes,
+                lowestHeartRateBpm: b[10],
+                efficiencyScore: b[11],
+                flags: b[12],
+                averageRmssdMs: b[13]
+            )))
+
+        case 0x4F:
+            // Sleep summary 3 (11 bytes): preserve raw 11-byte field block without guessing unverified offsets
+            guard body.count >= 11 else {
+                return ("sleep_summary_3", .raw(bytes: body))
+            }
+            let fields = Data(body.prefix(11))
+            return ("sleep_summary_3", .sleepSummary3(SleepSummary3(rawFields: fields)))
+
         case 0x46, 0x69, 0x75:
             // Temperatures: series of i16 LE centi-Celsius (decodes all complete 2-byte pairs)
             var temps: [Double] = []
@@ -159,6 +219,24 @@ public struct RingEvent: Sendable, Equatable {
                 packetIndex: packetIndex,
                 stages30s: stages,
                 trailingPaddingSlots: trailingFFBytes * 4
+            )))
+
+        case 0x6F, 0x70:
+            // SpO2 event (>= 2 bytes): [u8 spo2Percent (70...100)][u8 qualityOrFlags][optional extra bytes]
+            let name = (tag == 0x6F ? "spo2_event" : "spo2_event_alt")
+            guard body.count >= 2 else {
+                return (name, .raw(bytes: body))
+            }
+            let b = Array(body)
+            let spo2 = b[0]
+            let flags = b[1]
+            guard (70...100).contains(spo2) else {
+                return (name, .raw(bytes: body))
+            }
+            return (name, .spo2(SpO2Event(
+                spo2Percent: spo2,
+                qualityOrFlags: flags,
+                rawBody: Data(b)
             )))
 
         case 0x76:

@@ -1,10 +1,10 @@
-# OpenRing Roadmap: `v0.4` → `v1.0` (and `v2.0` / `v3.0`)
+# OpenRing Roadmap: `v0.5` → `v1.0` (and `v2.0` / `v3.0`)
 
-This roadmap synthesizes every requirement, bug, architectural gap, and release gate across `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`/`OpenRingApp`, `OpenRing.xcodeproj`, and the project docs ([`Implementation Plan.md`](Implementation%20Plan.md), [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md), [`Decisions Log.md`](Decisions%20Log.md), [`RELEASE_v0.4.md`](releases/RELEASE_v0.4.md), [`RELEASE_v0.3.3.md`](releases/RELEASE_v0.3.3.md)).
+This roadmap synthesizes every requirement, bug, architectural gap, and release gate across `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`/`OpenRingApp`, `OpenRing.xcodeproj`, and the project docs ([`Implementation Plan.md`](Implementation%20Plan.md), [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md), [`Decisions Log.md`](Decisions%20Log.md), [`RELEASE_v0.5.md`](releases/RELEASE_v0.5.md), [`RELEASE_v0.4.md`](releases/RELEASE_v0.4.md)).
 
 > [!TIP]
-> **Current Release (`v0.4` / `0.4.0`, build `9` — Phase 6B Edge AI) & Next Up (`v1.0` Production Sideload Release):**
-> **[`v0.4`](https://github.com/AMathur20/OpenRing/releases/tag/v0.4)** ships real on-device Metal GPU Edge AI via official `ggml-org/llama.cpp` **`b13556`** (`llama.xcframework`), paired with an explicit, user-triggered, SHA-256-verified in-app model downloader (`EdgeAIManagerView` with visible `SHA-256 Verified` digests) for Apache 2.0 **Qwen3-1.7B-Q4_K_M (`~1.11 GB`, Compact)** and **Qwen3-4B-Q4_K_M (`~2.50 GB`, Standard)** in `/no_think` mode, structured 3-section coaching cards, horizontal 4-tab swipe navigation, and zero-restart automatic `MockInferenceBackend` fallback (`DEC-025`) — verified with **152/152 Swift Testing tests across 9 suites (`64/10/36/16/26`)** + **58/58 `TestRunner` tests** (0 errors, 0 warnings on **both** Apple CLT Swift `6.1.2` / Xcode 16 and Xcode 27.3 / Swift `6.4.4`). **Next up is `v1.0` (Phase 8): Production Sideload Release** (background `willRestoreState` BLE sync, native `completeUnlessOpen` SQLite encryption, `AppIcon`, and formal zero-egress audit).
+> **Current Release (`v0.5` / `0.5.0`, build `10`, `DEC-026`) & Next Up (`v1.0` Production Sideload Release):**
+> **[`v0.5`](https://github.com/AMathur20/OpenRing/releases/tag/v0.5)** adds live on-device Edge AI performance & memory profiling (`phys_footprint`, TTFT, tok/s, `< 5 s` indicator on Recovery & Settings), pre-night `priorEvaluation` EMA prompt alignment, `0x6A` nocturnal respiratory rate wired into Readiness Body Balance (`v5_respiratory_rate`), six structural firmware decoders (`0x49`/`0x4C`/`0x4F`/`0x44`/`0x6F`/`0x70`), persistent `0x42` clock-anchor survival across restarts, hardened `PacketReassemblyEngine` (`4096 B` cap) & `0x25`-gated provisioning, and a dedicated `AboutOpenRingView` sub-page — verified with **167/167 Swift Testing tests across 9 suites (`71/10/40/18/28`)** + **58/58 `TestRunner` tests** (0 errors, 0 warnings on **both** Apple CLT Swift `6.1.2` / Xcode 16 and Xcode 27.3 / Swift `6.4.4`). **Next up is `v1.0` (Phase 8): Production Sideload Release** (background `willRestoreState` BLE sync, native `completeUnlessOpen` SQLite encryption, `AppIcon`, `increased-memory-limit` entitlement, and formal zero-egress audit).
 
 ---
 
@@ -12,9 +12,9 @@ This roadmap synthesizes every requirement, bug, architectural gap, and release 
 
 ```mermaid
 flowchart LR
-    V032["v0.3.2 (8e1ca28)"] --> V033["v0.3.3 (1eaf8f8)"]
-    V033 --> V04["v0.4 Current Release (Phase 6B Edge AI)"]
-    V04 --> V10["v1.0 Production Sideload Release (Next)"]
+    V033["v0.3.3 (1eaf8f8)"] --> V04["v0.4 (9edc38d)"]
+    V04 --> V05["v0.5 Current Release (DEC-026)"]
+    V05 --> V10["v1.0 Production Sideload Release (Next)"]
     V10 --> V20["v2.0 Model Updater, Steps & Workouts"]
     V20 --> V30["v3.0 Write to Apple Health (HealthKit)"]
 ```
@@ -110,7 +110,7 @@ flowchart LR
 
 ---
 
-## Phase C — `v0.4` Phase 6B: Real On-Device Edge AI (`llama.cpp` `b13556` + Metal GPU + Qwen3) (SHIPPED — Current Release `0.4.0`, build `9`, `DEC-025`)
+## Phase C — `v0.4` Phase 6B: Real On-Device Edge AI (`llama.cpp` `b13556` + Metal GPU + Qwen3) (COMPLETED — `9edc38d`, `DEC-025`)
 *Replaces simulated-only coaching with genuine local Metal GPU inference and automatic `MockInferenceBackend` fallback.*
 
 - [x] **Real `llama.cpp` (`b13556`) + Metal GPU Integration (`P0`, [`Package.swift`](../Package.swift), [`LlamaCppBackend.swift`](../Sources/OpenRingAI/Backend/LlamaCppBackend.swift)):**
@@ -126,16 +126,34 @@ flowchart LR
     - **Compact (`~1.11 GB`):** `Qwen3-1.7B-Q4_K_M.gguf` (Apache 2.0, `/no_think`) — recommended for **4–6 GB iPhones**.
   - Wired `EdgeAIManagerView` under **Settings → Edge AI Engine** (showing `SHA-256 Verified` status & copyable 64-char pinned digests on every model card), decluttered `RecoveryCoachView` (single compact fallback card when simulated; clean `Metal GPU · Offline` card header when Qwen3 active) + structured icon-headed sections in `TypewriterTextCard.parseCoachingSections(from:)` + horizontal 4-tab swipe navigation in `MainTabView`, updated [`scripts/download_model.sh`](../scripts/download_model.sh) with `--compact`/`--standard` + SHA-256 verification, and removed `.github/workflows/ci.yml` in favor of local dual-toolchain & `ios-arm64` Xcode verification.
 - [x] **Expanded Verification Gate (`v0.4`):** **152 Swift Testing tests across 9 suites (`64/10/36/16/26`)** + **58 standalone `TestRunner` tests**, 0 errors/0 warnings on both Swift `6.1.2` and Swift `6.4.4`.
-- [ ] **Post-`v0.4` Refinements (Tracked for `v1.0`):** Physical-device peak RSS & token-latency (`< 5 s`) profiling across 1.7B/4B tiers, pre-night `priorEvaluation` EMA prompt alignment (`PromptBuilder`), and optional structural decoding of `0x49`/`0x4C`/`0x4F` / `0x44` / `0x6F`/`0x70`.
 
 ---
 
-## Phase D — `v1.0` Production Hardening, Background Sync & Sideload Release
+## Phase C.1 — `v0.5`: Edge AI Profiling, Respiratory Rate, Structural Decoders & BLE Hardening (SHIPPED — Current Release `0.5.0`, build `10`, `DEC-026`)
+*Closes pre-`v1.0` profiling, physiological telemetry, decoder coverage, BLE framing/provisioning, and Settings UX items.*
+
+- [x] **Live Edge AI Performance Profiling & Indicator ([`InferencePerformanceMetrics.swift`](../Sources/OpenRingAI/Model/InferencePerformanceMetrics.swift), [`LLMInferenceService.swift`](../Sources/OpenRingAI/Service/LLMInferenceService.swift), [`TypewriterTextCard.swift`](../Sources/OpenRingUI/Components/TypewriterTextCard.swift), [`EdgeAIManagerView.swift`](../Sources/OpenRingUI/Views/EdgeAIManagerView.swift)):**
+  - Sampled Darwin `TASK_VM_INFO` `phys_footprint` (`MACH_TASK_BASIC_INFO` fallback), TTFT ms, total duration (`< 5.0 s` target badge), tok/s, and baseline/peak/post-unload memory logged via `[EdgeAI Perf]` and streamed live to Recovery & Settings → Edge AI Engine.
+- [x] **Pre-Night `priorEvaluation` EMA Prompt Alignment ([`DatabaseService.swift`](../Sources/OpenRingStorage/DatabaseService.swift), [`PromptBuilder.swift`](../Sources/OpenRingAI/Prompt/PromptBuilder.swift), [`LLMInferenceService.swift`](../Sources/OpenRingAI/Service/LLMInferenceService.swift)):**
+  - Added `fetchPreviousDailyEvaluation(before:)` and passed uncontaminated pre-night `priorEvaluation` into `PromptBuilder` so RHR, HRV, and respiratory deltas match `computeReadinessContributors`.
+- [x] **Nocturnal Respiratory Rate (`0x6A`) in Readiness Body Balance (`v5_respiratory_rate`, [`SyncCoordinator.swift`](../Sources/OpenRingStorage/SyncCoordinator.swift), [`DailyEvaluationEngine.swift`](../Sources/OpenRingStorage/DailyEvaluationEngine.swift), [`OpenRingApp.swift`](../Sources/OpenRingApp/OpenRingApp.swift)):**
+  - Added idempotent `v5_respiratory_rate` SQLite columns, aggregated valid `0x6A` `8.0...28.0 brpm` medians into 14-day EMAs wired into `SignalProcessor.computeReadinessContributors`, preserved on AI save, and bumped `org.openring.rawReprocessVersion = 4` for automatic launch backfill.
+- [x] **Six Structural Firmware Decoders (`0x49`/`0x4C`/`0x4F`/`0x44`/`0x6F`/`0x70`, [`EventPayloads.swift`](../Sources/OpenRingCore/Decoders/EventPayloads.swift), [`RingEvent.swift`](../Sources/OpenRingCore/Decoders/RingEvent.swift), [`Models.swift`](../Sources/OpenRingStorage/Models.swift)):**
+  - Implemented slice-safe `SleepSummary1`, `SleepSummary2`, `SleepSummary3`, `RawIBIEvent` (`300...2000 ms`), and `SpO2Event` (`70...100%`) decoders and promoted all 6 tags to **Recognized** in `RawTagSummary`.
+- [x] **Persistent `0x42` Clock Anchor & BLE Framing / `0x25` Provisioning Hardening ([`PacketReassemblyEngine.swift`](../Sources/OpenRingCore/Engine/PacketReassemblyEngine.swift), [`BLEEngine.swift`](../Sources/OpenRingCore/Engine/BLEEngine.swift), [`SyncCoordinator.swift`](../Sources/OpenRingStorage/SyncCoordinator.swift)):**
+  - Persisted `(org.openring.lastClockAnchorRingDs, org.openring.lastClockAnchorUnixSec)` across restarts (cleared via `clearPersistedClockAnchor()` on reboot / Full Re-Sync), enforced `maxBufferBytes = 4096` + desync recovery (`desyncDropCount`), and gated `provisionAuthKey(0x24)` on the ring's `0x25` ACK with a `5.0 s` timeout and leak-proof continuation.
+- [x] **Dedicated `AboutOpenRingView` Settings Sub-Page ([`AboutOpenRingView.swift`](../Sources/OpenRingUI/Views/AboutOpenRingView.swift), [`SettingsView.swift`](../Sources/OpenRingUI/Views/SettingsView.swift)):**
+  - Extracted multi-row About OpenRing content into `AboutOpenRingView`, leaving top-level Settings with 5 clean rows (`Ring Connection`, `Edge AI Engine`, `Temperature Units`, `About OpenRing`, `Advanced Options`).
+- [x] **Expanded Verification Gate (`v0.5`):** **167 Swift Testing tests across 9 suites (`71/10/40/18/28`)** + **58 standalone `TestRunner` tests**, 0 errors/0 warnings on both Swift `6.1.2` and Swift `6.4.4`.
+
+---
+
+## Phase D — `v1.0` Production Hardening, Background Sync & Sideload Release (NEXT UP)
 *Closes remaining Phase 8 NFR, security, and sideload release gates (`~1–1.5 weeks`).*
 
 - [ ] **Full `willRestoreState` Background BLE Sync (`P1`, `FR-BLE-02`):**
   - Complete `centralManager(_:willRestoreState:)` handoff in [`BLEEngine.swift`](../Sources/OpenRingCore/Engine/BLEEngine.swift) to re-attach `activePeripheral`, rediscover characteristics, authenticate, run a bounded `< 30 s` incremental drain using our **non-destructive client-side incremental cursor**, flush SQLite, and stay within `30–60 MB` background RAM.
-  - Measure 24h BLE battery drain (`<= 3%/24h` NFR) and harden [`PacketReassemblyEngine.swift`](../Sources/OpenRingCore/Engine/PacketReassemblyEngine.swift) with max buffer cap + desync recovery + `0x25`-gated `provisionAuthKey`.
+  - Measure 24h BLE battery drain (`<= 3%/24h` NFR).
 - [ ] **Native Apple Encryption at Rest & Scale Verification (`P0`, `FR-DAT-01`, `DEC-021`):**
   - Enable hardware AES-256 encryption at rest via **`SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN`** (`sqlite3_open_v2`) + `FileProtectionType.completeUnlessOpen` on the `openring/` directory in [`DatabaseService.swift`](../Sources/OpenRingStorage/DatabaseService.swift) (zero external deps per `DEC-015`, writable during locked-screen background syncs).
   - Run the 100,000-sample on-disk WAL benchmark and verify `< 250 MB/yr` growth with raw-log pruning.
@@ -170,4 +188,4 @@ flowchart LR
 | **SQLite Encryption at Rest** | Native Apple **`SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN`** + `FileProtectionType.completeUnlessOpen` (hardware AES-256, zero external deps per `DEC-015`, background-sync compatible). |
 | **Ring Flash Sync Strategy** | Keep `v0.2`'s **non-destructive client-side incremental cursor** (`UserDefaults` per-page checkpoint + `0x13` reboot guard) in `v1.0`; do not mutate/clear ring flash pointers. |
 | **`v1.0` Distribution & Branding** | Target **open-source Xcode sideload** for `v1.0` (App Store submission deferred post-`v1.0`), **with `Assets.xcassets` + 1024×1024 `AppIcon`**. |
-| **Settings UX** | Decluttered **Tab 4: Settings** (`My Oura Ring → Ring Connection` dedicated `RingConnectionView`, `Edge AI Engine`, `Preferences` with `°F`/`°C`, `About OpenRing`, and `Advanced Options` sub-screen for AES-128 keys/`0x24`, Data Export, Full Re-Sync, Reprocess Stored Raw Packets, Diagnostics/Raw Inspector, and SQLite WAL stats/pruning) — **implemented in Phase B / `v0.3.1.1`**. |
+| **Settings UX** | Decluttered **Tab 4: Settings** (5 top-level rows: `Ring Connection` [`RingConnectionView`], `Edge AI Engine` [`EdgeAIManagerView`], `Temperature Units` [`°F`/`°C`], `About OpenRing` [`AboutOpenRingView`], and `Advanced Options` [`AdvancedSettingsView`]) — **implemented across Phase B – `v0.5`**. |

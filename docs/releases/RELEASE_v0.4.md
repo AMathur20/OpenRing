@@ -1,5 +1,8 @@
 # OpenRing `v0.4` (`0.4.0`) Release Notes
 
+> [!NOTE]
+> Superseded by **[`v0.5`](RELEASE_v0.5.md)** (`0.5.0`, build `10`), which adds live Edge AI performance/memory profiling (`phys_footprint`, TTFT, tok/s, `< 5 s` indicator), pre-night `priorEvaluation` EMA prompt alignment, `0x6A` nocturnal respiratory rate in Readiness Body Balance (`v5_respiratory_rate`), structural decoders (`0x49`/`0x4C`/`0x4F`/`0x44`/`0x6F`/`0x70`), persistent `0x42` clock anchor, `PacketReassemblyEngine` cap & `0x25`-gated provisioning, and `AboutOpenRingView` (`DEC-026`). The historical `v0.4` release notes are preserved below.
+
 **Release Version:** `v0.4` (`0.4.0`, build `9`)  
 **Release Tag:** [`v0.4`](https://github.com/AMathur20/OpenRing/releases/tag/v0.4)  
 **Builds On:** [`v0.3.3`](RELEASE_v0.3.3.md) (`1eaf8f8`), [`v0.3.2`](RELEASE_v0.3.2.md) (`8e1ca28`), [`v0.3.1.1`](RELEASE_v0.3.1.1.md) (`88c3a95`), [`v0.3.1`](RELEASE_v0.3.1.md) (`36ab9d4`), [`v0.3`](RELEASE_v0.3.md) (`689b76c`), [`v0.2-testable`](RELEASE_v0.2.md) (`e3f3a7a`), & [`v0.1-testable`](RELEASE_v0.1.md) (`c3b9226`)  

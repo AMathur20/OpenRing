@@ -10,6 +10,7 @@ public struct EdgeAIRuntimeSnapshot: Sendable, Equatable {
     public let isLoaded: Bool
     public let activeModelDescriptor: EdgeModelDescriptor?
     public let isRuntimeCompiledWithLlamaCpp: Bool
+    public let lastPerformanceMetrics: InferencePerformanceMetrics?
 
     public init(
         isSimulated: Bool,
@@ -17,7 +18,8 @@ public struct EdgeAIRuntimeSnapshot: Sendable, Equatable {
         backendDisplayName: String,
         isLoaded: Bool,
         activeModelDescriptor: EdgeModelDescriptor?,
-        isRuntimeCompiledWithLlamaCpp: Bool
+        isRuntimeCompiledWithLlamaCpp: Bool,
+        lastPerformanceMetrics: InferencePerformanceMetrics? = nil
     ) {
         self.isSimulated = isSimulated
         self.modelTag = modelTag
@@ -25,6 +27,7 @@ public struct EdgeAIRuntimeSnapshot: Sendable, Equatable {
         self.isLoaded = isLoaded
         self.activeModelDescriptor = activeModelDescriptor
         self.isRuntimeCompiledWithLlamaCpp = isRuntimeCompiledWithLlamaCpp
+        self.lastPerformanceMetrics = lastPerformanceMetrics
     }
 }
 
@@ -47,6 +50,7 @@ public actor LLMInferenceService {
     public private(set) var isBusy: Bool = false
     public private(set) var modelPath: String?
     public private(set) var activeModelDescriptor: EdgeModelDescriptor?
+    public private(set) var lastPerformanceMetrics: InferencePerformanceMetrics?
 
     private var configuredModelFileURL: URL?
     private var activeGenerationID: UUID?
@@ -107,7 +111,8 @@ public actor LLMInferenceService {
             backendDisplayName: backend.backendDisplayName,
             isLoaded: loaded,
             activeModelDescriptor: activeModelDescriptor,
-            isRuntimeCompiledWithLlamaCpp: LlamaCppBackend.isRuntimeCompiledWithLlamaCpp
+            isRuntimeCompiledWithLlamaCpp: LlamaCppBackend.isRuntimeCompiledWithLlamaCpp,
+            lastPerformanceMetrics: lastPerformanceMetrics
         )
     }
 
@@ -226,6 +231,10 @@ public actor LLMInferenceService {
         }
         await backend.unloadModel()
         self.modelPath = nil
+        if let metrics = lastPerformanceMetrics, metrics.postUnloadMemoryBytes == nil {
+            let postUnloadBytes = ProcessMemorySampler.currentPhysicalFootprintBytes()
+            self.lastPerformanceMetrics = metrics.withPostUnloadMemoryBytes(postUnloadBytes)
+        }
         await logger.log(.ai, level: .info, "Unloaded backend '\(backend.modelTag)' (previousPath=\(previousPath ?? "none"))")
         await emitRuntimeSnapshot()
     }
@@ -259,7 +268,16 @@ public actor LLMInferenceService {
         guard await backend.isLoaded else { return }
         await backend.unloadModel()
         self.modelPath = nil
+        if let metrics = lastPerformanceMetrics, metrics.postUnloadMemoryBytes == nil {
+            let postUnloadBytes = ProcessMemorySampler.currentPhysicalFootprintBytes()
+            self.lastPerformanceMetrics = metrics.withPostUnloadMemoryBytes(postUnloadBytes)
+        }
         await logger.log(.ai, level: .info, "Unloaded real on-device model weights on background transition (Jetsam protection)")
+        await emitRuntimeSnapshot()
+    }
+
+    private func recordPerformanceMetrics(_ metrics: InferencePerformanceMetrics) async {
+        self.lastPerformanceMetrics = metrics
         await emitRuntimeSnapshot()
     }
 
@@ -286,15 +304,19 @@ public actor LLMInferenceService {
         let generationID = beginGeneration()
         let activeBackend = self.backend
         let backendTag = activeBackend.modelTag
+        let backendIsSimulated = activeBackend.isSimulated
         let serviceLogger = self.logger
+        let baselineMemoryBytes = ProcessMemorySampler.currentPhysicalFootprintBytes()
+        let synthesisStartTime = Date()
 
         let database: DatabaseService
         let evaluation: DailyEvaluationRecord
+        let priorEvaluation: DailyEvaluationRecord?
         let episode: SleepEpisodeRecord?
         let rawStream: AsyncStream<String>
 
         do {
-            // 3. Retrieve Date-Matched Records from Storage
+            // 3. Retrieve Date-Matched Records & Pre-Night Baseline from Storage
             guard let db = self.database else {
                 throw InferenceError.evaluationRecordNotFound("DatabaseService dependency not provided")
             }
@@ -304,6 +326,7 @@ public actor LLMInferenceService {
                 throw InferenceError.evaluationRecordNotFound(date)
             }
             evaluation = fetchedEval
+            priorEvaluation = try await database.fetchPreviousDailyEvaluation(before: date)
             episode = try await database.fetchSleepEpisode(forDate: date)
 
             // 4. Lazy-load configured GGUF model if not currently resident in memory
@@ -320,11 +343,16 @@ public actor LLMInferenceService {
             await serviceLogger.log(
                 .ai,
                 level: .info,
-                "Starting synthesis for \(date) (backend=\(backendTag), simulated=\(activeBackend.isSimulated), hasSleepEpisode=\(episode != nil))"
+                "Starting synthesis for \(date) (backend=\(backendTag), simulated=\(backendIsSimulated), hasSleepEpisode=\(episode != nil), hasPriorBaseline=\(priorEvaluation != nil))"
             )
 
-            // 5. Construct Formatted Qwen3 ChatML Prompt & Start Generation
-            let prompt = PromptBuilder.buildPrompt(evaluation: evaluation, episode: episode, format: .qwen3NoThink)
+            // 5. Construct Formatted Qwen3 ChatML Prompt (using pre-night EMA baselines when available) & Start Generation
+            let prompt = PromptBuilder.buildPrompt(
+                evaluation: evaluation,
+                episode: episode,
+                priorEvaluation: priorEvaluation,
+                format: .qwen3NoThink
+            )
             rawStream = try await activeBackend.generate(prompt: prompt, maxTokens: maxTokens)
         } catch {
             finishGeneration(generationID)
@@ -332,23 +360,60 @@ public actor LLMInferenceService {
             throw error
         }
 
+        let postLoadPeakMemory = max(baselineMemoryBytes, ProcessMemorySampler.currentPhysicalFootprintBytes())
+
         var createdTask: Task<Void, Never>?
         let outputStream = AsyncStream<String> { continuation in
             let streamTask = Task { [weak self] in
                 var accumulatedText = ""
+                var tokenCount = 0
+                var firstTokenTime: Date?
+                var peakMemoryBytes = postLoadPeakMemory
 
                 for await token in rawStream {
                     if Task.isCancelled {
                         break
+                    }
+                    tokenCount += 1
+                    if firstTokenTime == nil {
+                        firstTokenTime = Date()
+                        peakMemoryBytes = max(peakMemoryBytes, ProcessMemorySampler.currentPhysicalFootprintBytes())
+                    } else if tokenCount % 8 == 0 {
+                        peakMemoryBytes = max(peakMemoryBytes, ProcessMemorySampler.currentPhysicalFootprintBytes())
                     }
                     accumulatedText.append(token)
                     continuation.yield(token)
                 }
 
                 if !Task.isCancelled {
+                    let completionTime = Date()
+                    peakMemoryBytes = max(peakMemoryBytes, ProcessMemorySampler.currentPhysicalFootprintBytes())
+                    let totalDurationSeconds = max(0.0001, completionTime.timeIntervalSince(synthesisStartTime))
+                    let ttftMs = max(0.0, (firstTokenTime ?? completionTime).timeIntervalSince(synthesisStartTime) * 1000.0)
+                    let tokensPerSecond = Double(tokenCount) / totalDurationSeconds
+
+                    let perfMetrics = InferencePerformanceMetrics(
+                        modelTag: backendTag,
+                        isSimulated: backendIsSimulated,
+                        baselineMemoryBytes: baselineMemoryBytes,
+                        peakMemoryBytes: peakMemoryBytes,
+                        postUnloadMemoryBytes: nil,
+                        timeToFirstTokenMs: ttftMs,
+                        totalDurationSeconds: totalDurationSeconds,
+                        tokensGenerated: tokenCount,
+                        tokensPerSecond: tokensPerSecond,
+                        recordedAt: completionTime
+                    )
+                    await self?.recordPerformanceMetrics(perfMetrics)
+                    await serviceLogger.log(
+                        .ai,
+                        level: .info,
+                        "[EdgeAI Perf] model=\(backendTag) simulated=\(backendIsSimulated) \(perfMetrics.summaryText) target<5s=\(perfMetrics.meetsLatencyTarget)"
+                    )
+
                     // 6. Strip any stray <think> tags and persist updated evaluation BEFORE finishing stream
                     let persistedMarkdown = PromptBuilder.stripThinkingTags(accumulatedText)
-                    let completedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+                    let completedAtMs = Int64(completionTime.timeIntervalSince1970 * 1000)
                     let updatedEvaluation = DailyEvaluationRecord(
                         evaluationDate: evaluation.evaluationDate,
                         readinessScore: evaluation.readinessScore,
@@ -363,6 +428,8 @@ public actor LLMInferenceService {
                         recoveryIndexHours: evaluation.recoveryIndexHours,
                         sleepContributors: evaluation.sleepContributors,
                         readinessContributors: evaluation.readinessContributors,
+                        nocturnalRespiratoryRate: evaluation.nocturnalRespiratoryRate,
+                        respiratoryRateBaseline: evaluation.respiratoryRateBaseline,
                         aiSynthesisMarkdown: persistedMarkdown,
                         aiModelTag: backendTag,
                         generatedAt: completedAtMs

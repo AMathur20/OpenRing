@@ -27,6 +27,14 @@ public actor SyncCoordinator {
     /// Most recent `0x42` time-sync anchor Unix epoch seconds.
     public private(set) var anchorUnixSeconds: UInt32? = nil
 
+    /// `UserDefaults` key storing the last verified `0x42` ring decisecond counter.
+    public static let clockAnchorRingDsDefaultsKey = "org.openring.lastClockAnchorRingDs"
+    /// `UserDefaults` key storing the last verified `0x42` Unix epoch seconds.
+    public static let clockAnchorUnixSecDefaultsKey = "org.openring.lastClockAnchorUnixSec"
+    /// Physiologically valid nocturnal respiratory rate range in breaths/min (`0x6A` `breathRatePerMin`).
+    public static let validRespiratoryRateRange: ClosedRange<Double> = 8.0...28.0
+
+    private let clockAnchorDefaults: UserDefaults?
     private var fallbackAnchorRingDeciseconds: UInt32? = nil
     private var fallbackAnchorUnixSeconds: UInt32? = nil
     private var hasInitializedSequenceId: Bool = false
@@ -35,8 +43,12 @@ public actor SyncCoordinator {
     private var nocturnalAcmMotionBins: [Int64: (sum: Double, count: Int)] = [:]
     /// Rolling 5-minute nocturnal motion fallback bins from Gen 3 `0x6A` (`sleep_period_info.motionCount`).
     private var nocturnalPeriodMotionBins: [Int64: (sum: Double, count: Int)] = [:]
+    /// Timestamped nocturnal respiratory rate samples (brpm) from Gen 3 `0x6A` (`sleep_period_info.breathRatePerMin`).
+    private var nocturnalRespiratorySamples: [(timestampMs: Int64, brpm: Double)] = []
     /// Maximum cached 5-minute motion bins retained in memory across live micro-batches.
     private static let maxCachedMotionBins = 600
+    /// Maximum cached 30-second respiratory rate samples retained in memory across live micro-batches (~33 hours).
+    private static let maxCachedRespiratorySamples = 4000
     /// Heuristic episode session ID prefix (hardware `0x4B`/`0x4E`/`0x5A` episodes always use `"sleep_"`).
     public static let heuristicSessionPrefix = "heuristic_sleep_"
     /// Maximum physically plausible sleep duration (24 hours) guarding against malformed packets.
@@ -71,13 +83,32 @@ public actor SyncCoordinator {
         evaluationEngine: DailyEvaluationEngine? = nil,
         logger: DiagnosticLogger = .shared,
         streamFlushDebounceNanoseconds: UInt64 = 500_000_000,
-        streamBatchSize: Int = 64
+        streamBatchSize: Int = 64,
+        userDefaults: UserDefaults? = nil
     ) {
         self.database = database
         self.evaluationEngine = evaluationEngine ?? DailyEvaluationEngine(database: database)
         self.logger = logger
         self.streamFlushDebounceNanoseconds = streamFlushDebounceNanoseconds
         self.streamBatchSize = max(1, streamBatchSize)
+        if let injectedDefaults = userDefaults {
+            self.clockAnchorDefaults = injectedDefaults
+        } else if database.databasePath != ":memory:" {
+            self.clockAnchorDefaults = .standard
+        } else {
+            self.clockAnchorDefaults = nil
+        }
+
+        if let defaults = self.clockAnchorDefaults,
+           defaults.object(forKey: Self.clockAnchorRingDsDefaultsKey) != nil,
+           defaults.object(forKey: Self.clockAnchorUnixSecDefaultsKey) != nil {
+            let storedRingDs = defaults.integer(forKey: Self.clockAnchorRingDsDefaultsKey)
+            let storedUnix = defaults.integer(forKey: Self.clockAnchorUnixSecDefaultsKey)
+            if storedRingDs >= 0 && storedUnix > 0 {
+                self.anchorRingDeciseconds = UInt32(clamping: storedRingDs)
+                self.anchorUnixSeconds = UInt32(clamping: storedUnix)
+            }
+        }
 
         let (stream, continuation) = AsyncStream.makeStream(of: SyncCompletionEvent.self)
         self.syncCompletions = stream
@@ -294,6 +325,7 @@ public actor SyncCoordinator {
             let binMs = Self.alignToFiveMinuteBin(baseTimestampMs)
             let periodMotion = min(1.0, max(0.0, Double(info.motionCount) / 30.0))
             recordNocturnalPeriodMotion(binMs: binMs, intensity: periodMotion)
+            recordNocturnalRespiratoryRate(timestampMs: baseTimestampMs, brpm: info.breathRatePerMin)
 
         case .bedtimePeriod(let bedtime):
             if let dirtyIdx = recordBedtimePeriod(bedtime, event: event, baseTimestampMs: baseTimestampMs) {
@@ -334,7 +366,10 @@ public actor SyncCoordinator {
                 accumulator = SleepSessionAccumulator(baseTimestampMs: baseTimestampMs, stages: stages)
             }
 
-            let episode = accumulator.toRecord()
+            let episode = accumulator.toRecord(
+                averageRespiratoryRate: computeMedianRespiratoryRate(from: accumulator.startTime, to: accumulator.endTime)
+                    ?? accumulator.averageRespiratoryRate
+            )
             guard episode.durationSeconds > 0 && episode.durationSeconds <= Self.maxValidSleepDurationSeconds else { break }
             affectedSleepSessionId = episode.sessionId
             try await database.saveSleepEpisode(episode)
@@ -345,6 +380,10 @@ public actor SyncCoordinator {
             if evaluateImmediately {
                 _ = try await evaluationEngine.evaluateSleepSession(episode)
             }
+
+        case .sleepSummary1, .sleepSummary2, .sleepSummary3, .rawIBI, .spo2, .sleepSummaryContributors:
+            // Structurally decoded summary/diagnostic events archived losslessly in raw_ingestion_log
+            break
 
         default:
             // Other payloads (timeSync, ringStart, motion, raw) are preserved losslessly in raw_ingestion_log
@@ -505,6 +544,7 @@ public actor SyncCoordinator {
                 nocturnalEpochBins.insert(binMs)
                 let periodMotion = min(1.0, max(0.0, Double(info.motionCount) / 30.0))
                 recordNocturnalPeriodMotion(binMs: binMs, intensity: periodMotion)
+                recordNocturnalRespiratoryRate(timestampMs: baseTimestampMs, brpm: info.breathRatePerMin)
                 if info.averageHeartRateBpm > 0 {
                     let existing = periodHrBinsInBatch[binMs] ?? (0.0, 0)
                     periodHrBinsInBatch[binMs] = (existing.sum + info.averageHeartRateBpm, existing.count + 1)
@@ -521,7 +561,7 @@ public actor SyncCoordinator {
                 let dirtyIdx = recordSleepPhaseDataChunk(chunk, summaryTimestampMs: baseTimestampMs)
                 dirtyPhaseSummaryIndices.insert(dirtyIdx)
 
-            case .sleepSummaryContributors:
+            case .sleepSummaryContributors, .sleepSummary1, .sleepSummary2, .sleepSummary3, .rawIBI, .spo2:
                 recognizedCount += 1
 
             case .sleepPhases(let stages):
@@ -586,7 +626,11 @@ public actor SyncCoordinator {
 
         let hardwareEpisodesToPersist = modifiedAccumulatorIndices
             .sorted()
-            .map { sleepAccumulators[$0].toRecord() }
+            .map { idx -> SleepEpisodeRecord in
+                let acc = sleepAccumulators[idx]
+                let respRate = computeMedianRespiratoryRate(from: acc.startTime, to: acc.endTime) ?? acc.averageRespiratoryRate
+                return acc.toRecord(averageRespiratoryRate: respRate)
+            }
             .filter { $0.durationSeconds > 0 && $0.durationSeconds <= Self.maxValidSleepDurationSeconds }
             .sorted { $0.startTime < $1.startTime }
 
@@ -644,8 +688,34 @@ public actor SyncCoordinator {
                     latestEvaluation = eval
                 }
             }
-        } else if !biometrics.isEmpty || !temperatures.isEmpty {
-            latestEvaluation = try await evaluationEngine.evaluateLatestSession()
+        } else if !biometrics.isEmpty || !temperatures.isEmpty || !nocturnalRespiratorySamples.isEmpty {
+            if let latestEpisode = try await database.fetchLatestSleepEpisode() {
+                let updatedResp = computeMedianRespiratoryRate(from: latestEpisode.startTime, to: latestEpisode.endTime)
+                if let updatedResp, updatedResp != latestEpisode.averageRespiratoryRate {
+                    let enriched = SleepEpisodeRecord(
+                        sessionId: latestEpisode.sessionId,
+                        startTime: latestEpisode.startTime,
+                        endTime: latestEpisode.endTime,
+                        durationSeconds: latestEpisode.durationSeconds,
+                        efficiencyRatio: latestEpisode.efficiencyRatio,
+                        deepSleepSeconds: latestEpisode.deepSleepSeconds,
+                        remSleepSeconds: latestEpisode.remSleepSeconds,
+                        lightSleepSeconds: latestEpisode.lightSleepSeconds,
+                        awakeSeconds: latestEpisode.awakeSeconds,
+                        lowestHeartRate: latestEpisode.lowestHeartRate,
+                        averageHeartRate: latestEpisode.averageHeartRate,
+                        averageRmssd: latestEpisode.averageRmssd,
+                        temperatureDeviation: latestEpisode.temperatureDeviation,
+                        sleepStages: latestEpisode.sleepStages,
+                        averageRespiratoryRate: updatedResp
+                    )
+                    try await database.saveSleepEpisode(enriched)
+                    let (eval, _) = try await evaluationEngine.evaluateSleepSession(enriched)
+                    latestEvaluation = eval
+                } else if !biometrics.isEmpty || !temperatures.isEmpty {
+                    latestEvaluation = try await evaluationEngine.evaluateLatestSession()
+                }
+            }
         }
 
         // 6. Emit diagnostics and notify UI subscribers
@@ -736,6 +806,7 @@ public actor SyncCoordinator {
         // 3. Reset in-memory caches before clean replay (only purge DB sleep episodes once raw packets are confirmed)
         nocturnalAcmMotionBins.removeAll()
         nocturnalPeriodMotionBins.removeAll()
+        nocturnalRespiratorySamples.removeAll()
         pendingPhaseSummaries.removeAll()
         recentBedtimePeriods.removeAll()
 
@@ -850,6 +921,7 @@ public actor SyncCoordinator {
                     allNocturnalBins.insert(binMs)
                     let periodMotion = min(1.0, max(0.0, Double(info.motionCount) / 30.0))
                     recordNocturnalPeriodMotion(binMs: binMs, intensity: periodMotion)
+                    recordNocturnalRespiratoryRate(timestampMs: baseTimestampMs, brpm: info.breathRatePerMin)
                     if info.averageHeartRateBpm > 0 {
                         let existing = allPeriodHrBins[binMs] ?? (0.0, 0)
                         allPeriodHrBins[binMs] = (existing.sum + info.averageHeartRateBpm, existing.count + 1)
@@ -915,7 +987,11 @@ public actor SyncCoordinator {
         // 5. Persist reconstructed hardware sleep episodes first (hardware-first priority)
         let hardwareEpisodes = modifiedHardwareIndices
             .sorted()
-            .map { hardwareAccumulators[$0].toRecord() }
+            .map { idx -> SleepEpisodeRecord in
+                let acc = hardwareAccumulators[idx]
+                let respRate = computeMedianRespiratoryRate(from: acc.startTime, to: acc.endTime) ?? acc.averageRespiratoryRate
+                return acc.toRecord(averageRespiratoryRate: respRate)
+            }
             .filter { $0.durationSeconds > 0 && $0.durationSeconds <= Self.maxValidSleepDurationSeconds }
             .sorted { $0.startTime < $1.startTime }
         if !hardwareEpisodes.isEmpty {
@@ -1160,6 +1236,7 @@ public actor SyncCoordinator {
                 try await database.deleteSleepEpisode(sessionId: ep.sessionId)
             }
 
+            let respRate = computeMedianRespiratoryRate(from: startTimeMs, to: endTimeMs)
             let episode = SleepEpisodeRecord(
                 sessionId: sessionId,
                 startTime: startTimeMs,
@@ -1174,7 +1251,8 @@ public actor SyncCoordinator {
                 averageHeartRate: 0.0,
                 averageRmssd: 0.0,
                 temperatureDeviation: 0.0,
-                sleepStages: stages5Min
+                sleepStages: stages5Min,
+                averageRespiratoryRate: respRate
             )
 
             try await database.saveSleepEpisode(episode)
@@ -1274,6 +1352,30 @@ public actor SyncCoordinator {
         let existing = nocturnalPeriodMotionBins[binMs] ?? (0.0, 0)
         nocturnalPeriodMotionBins[binMs] = (existing.sum + clamped, existing.count + 1)
         trimMotionBinCacheIfNeeded(&nocturnalPeriodMotionBins)
+    }
+
+    private func recordNocturnalRespiratoryRate(timestampMs: Int64, brpm: Double) {
+        guard Self.validRespiratoryRateRange.contains(brpm) else { return }
+        nocturnalRespiratorySamples.append((timestampMs: timestampMs, brpm: brpm))
+        if nocturnalRespiratorySamples.count > Self.maxCachedRespiratorySamples {
+            let dropCount = nocturnalRespiratorySamples.count - (Self.maxCachedRespiratorySamples / 2)
+            nocturnalRespiratorySamples.removeFirst(dropCount)
+        }
+    }
+
+    private func computeMedianRespiratoryRate(from startMs: Int64, to endMs: Int64) -> Double? {
+        let values = nocturnalRespiratorySamples
+            .filter { $0.timestampMs >= startMs && $0.timestampMs <= endMs && Self.validRespiratoryRateRange.contains($0.brpm) }
+            .map(\.brpm)
+            .sorted()
+        guard !values.isEmpty else { return nil }
+        let median: Double
+        if values.count % 2 == 1 {
+            median = values[values.count / 2]
+        } else {
+            median = (values[values.count / 2 - 1] + values[values.count / 2]) / 2.0
+        }
+        return round(median * 100.0) / 100.0
     }
 
     private func resolvedNocturnalMotion(forBin binMs: Int64) -> Double {
@@ -1469,6 +1571,7 @@ public actor SyncCoordinator {
             let episodeEnd = orderedBins.last! + intervalMs
             let sessionId = "\(Self.heuristicSessionPrefix)\(episodeStart)"
 
+            let respRate = computeMedianRespiratoryRate(from: episodeStart, to: episodeEnd)
             let episode = SleepEpisodeRecord(
                 sessionId: sessionId,
                 startTime: episodeStart,
@@ -1483,7 +1586,8 @@ public actor SyncCoordinator {
                 averageHeartRate: 0.0,
                 averageRmssd: 0.0,
                 temperatureDeviation: 0.0,
-                sleepStages: stages
+                sleepStages: stages,
+                averageRespiratoryRate: respRate
             )
 
             // Remove any obsolete heuristic fragment IDs merged into this session
@@ -1509,6 +1613,17 @@ public actor SyncCoordinator {
 
     // MARK: - Timestamp Anchoring
 
+    /// Clears both the in-memory and persisted `0x42` ring-clock anchor (call on `0x13` ring reboot or Full Re-Sync).
+    public func clearPersistedClockAnchor() {
+        anchorRingDeciseconds = nil
+        anchorUnixSeconds = nil
+        fallbackAnchorRingDeciseconds = nil
+        fallbackAnchorUnixSeconds = nil
+        clockAnchorDefaults?.removeObject(forKey: Self.clockAnchorRingDsDefaultsKey)
+        clockAnchorDefaults?.removeObject(forKey: Self.clockAnchorUnixSecDefaultsKey)
+        logger.logAsync(.sync, level: .info, "Cleared persisted 0x42 ring-clock anchor")
+    }
+
     private func applyTimeSyncAnchor(ringDeciseconds: UInt32, unixSeconds: UInt32) {
         guard unixSeconds > 0 else {
             logger.logAsync(
@@ -1522,6 +1637,11 @@ public actor SyncCoordinator {
         let changed = (anchorRingDeciseconds != ringDeciseconds || anchorUnixSeconds != unixSeconds)
         anchorRingDeciseconds = ringDeciseconds
         anchorUnixSeconds = unixSeconds
+
+        if let defaults = clockAnchorDefaults {
+            defaults.set(Int(ringDeciseconds), forKey: Self.clockAnchorRingDsDefaultsKey)
+            defaults.set(Int(unixSeconds), forKey: Self.clockAnchorUnixSecDefaultsKey)
+        }
 
         if changed {
             let hostUnixSeconds = Int64(Date().timeIntervalSince1970)
@@ -1645,6 +1765,7 @@ private struct SleepSessionAccumulator {
     var averageHeartRate: Double
     var averageRmssd: Double
     var temperatureDeviation: Double
+    var averageRespiratoryRate: Double?
 
     /// Preserved only when extending a pre-v2 episode that had no persisted `sleepStages` array.
     private var legacyBase: (startTime: Int64, endTime: Int64, deep: Int, rem: Int, light: Int, awake: Int)?
@@ -1656,6 +1777,7 @@ private struct SleepSessionAccumulator {
         self.averageHeartRate = 0.0
         self.averageRmssd = 0.0
         self.temperatureDeviation = 0.0
+        self.averageRespiratoryRate = nil
         self.legacyBase = nil
         merge(baseTimestampMs: baseTimestampMs, stages: stages)
     }
@@ -1667,6 +1789,7 @@ private struct SleepSessionAccumulator {
         self.averageHeartRate = episode.averageHeartRate
         self.averageRmssd = episode.averageRmssd
         self.temperatureDeviation = episode.temperatureDeviation
+        self.averageRespiratoryRate = episode.averageRespiratoryRate
 
         if let stages = episode.sleepStages, !stages.isEmpty {
             for (index, stage) in stages.enumerated() {
@@ -1718,7 +1841,7 @@ private struct SleepSessionAccumulator {
         }
     }
 
-    func toRecord() -> SleepEpisodeRecord {
+    func toRecord(averageRespiratoryRate overrideRespRate: Double? = nil) -> SleepEpisodeRecord {
         let sortedEpochs = epochStages.sorted { $0.key < $1.key }
 
         var deepSec = legacyBase?.deep ?? 0
@@ -1753,7 +1876,8 @@ private struct SleepSessionAccumulator {
             averageHeartRate: averageHeartRate,
             averageRmssd: averageRmssd,
             temperatureDeviation: temperatureDeviation,
-            sleepStages: orderedStages
+            sleepStages: orderedStages,
+            averageRespiratoryRate: overrideRespRate ?? averageRespiratoryRate
         )
     }
 }

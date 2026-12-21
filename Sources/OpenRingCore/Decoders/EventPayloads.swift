@@ -134,6 +134,94 @@ public struct SleepSummaryContributors: Sendable, Codable, Equatable {
     }
 }
 
+/// Hardware sleep summary 1: total asleep and awake 30-second epoch counts (Tag 0x49).
+public struct SleepSummary1: Sendable, Codable, Equatable {
+    public let asleepEpochs30s: UInt16
+    public let awakeEpochs30s: UInt16
+
+    public init(asleepEpochs30s: UInt16, awakeEpochs30s: UInt16) {
+        self.asleepEpochs30s = asleepEpochs30s
+        self.awakeEpochs30s = awakeEpochs30s
+    }
+
+    public var totalSeconds: Int {
+        (Int(asleepEpochs30s) + Int(awakeEpochs30s)) * 30
+    }
+
+    public var efficiencyRatio: Double {
+        let total = Int(asleepEpochs30s) + Int(awakeEpochs30s)
+        guard total > 0 else { return 0.0 }
+        return Double(asleepEpochs30s) / Double(total)
+    }
+}
+
+/// Hardware sleep summary 2: stage epoch totals, total bed minutes, lowest HR, efficiency, flags, and average rMSSD (Tag 0x4C).
+public struct SleepSummary2: Sendable, Codable, Equatable {
+    public let stageEpochs30s: [UInt16]
+    public let totalBedMinutes: UInt16
+    public let lowestHeartRateBpm: UInt8
+    public let efficiencyScore: UInt8
+    public let flags: UInt8
+    public let averageRmssdMs: UInt8
+
+    public init(
+        stageEpochs30s: [UInt16],
+        totalBedMinutes: UInt16,
+        lowestHeartRateBpm: UInt8,
+        efficiencyScore: UInt8,
+        flags: UInt8,
+        averageRmssdMs: UInt8
+    ) {
+        self.stageEpochs30s = stageEpochs30s
+        self.totalBedMinutes = totalBedMinutes
+        self.lowestHeartRateBpm = lowestHeartRateBpm
+        self.efficiencyScore = efficiencyScore
+        self.flags = flags
+        self.averageRmssdMs = averageRmssdMs
+    }
+}
+
+/// Hardware sleep summary 3: 11-byte summary payload preserved cleanly without guessing unverified offsets (Tag 0x4F).
+public struct SleepSummary3: Sendable, Codable, Equatable {
+    public let rawFields: Data
+
+    public init(rawFields: Data) {
+        self.rawFields = rawFields
+    }
+
+    public var byteValues: [UInt8] {
+        Array(rawFields)
+    }
+}
+
+/// Legacy/raw 16-bit LE inter-beat interval event filtered to physiological `300...2000 ms` range (Tag 0x44).
+public struct RawIBIEvent: Sendable, Codable, Equatable {
+    public let ibiValuesMs: [UInt16]
+    public let rawSampleCount: Int
+
+    public init(ibiValuesMs: [UInt16], rawSampleCount: Int) {
+        self.ibiValuesMs = ibiValuesMs
+        self.rawSampleCount = rawSampleCount
+    }
+}
+
+/// Nocturnal blood oxygen saturation (SpO2) event (Tags 0x6F, 0x70).
+public struct SpO2Event: Sendable, Codable, Equatable {
+    public let spo2Percent: UInt8
+    public let qualityOrFlags: UInt8
+    public let rawBody: Data
+
+    public init(spo2Percent: UInt8, qualityOrFlags: UInt8, rawBody: Data) {
+        self.spo2Percent = spo2Percent
+        self.qualityOrFlags = qualityOrFlags
+        self.rawBody = rawBody
+    }
+
+    public var isValid: Bool {
+        (70...100).contains(spo2Percent)
+    }
+}
+
 /// Typed representations of decoded Oura history event payloads.
 public enum EventPayload: Sendable, Codable, Equatable {
     /// 5-minute rolling HRV and resting heart rate averages (Tag 0x5D).
@@ -153,6 +241,21 @@ public enum EventPayload: Sendable, Codable, Equatable {
 
     /// 7-byte hardware sleep score contributor vector (Tag 0x58).
     case sleepSummaryContributors(SleepSummaryContributors)
+
+    /// Hardware sleep summary 1 (Tag 0x49).
+    case sleepSummary1(SleepSummary1)
+
+    /// Hardware sleep summary 2 (Tag 0x4C).
+    case sleepSummary2(SleepSummary2)
+
+    /// Hardware sleep summary 3 (Tag 0x4F).
+    case sleepSummary3(SleepSummary3)
+
+    /// Legacy/raw 16-bit LE inter-beat intervals (Tag 0x44).
+    case rawIBI(RawIBIEvent)
+
+    /// Blood oxygen saturation (SpO2) reading (Tags 0x6F, 0x70).
+    case spo2(SpO2Event)
     
     /// High-resolution inter-beat intervals in milliseconds (Tags 0x44, 0x60, 0x80).
     case interBeatIntervals(ibiMs: [UInt16], quality: [UInt8])

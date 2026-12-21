@@ -65,6 +65,10 @@ public final class SettingsViewModel: ObservableObject {
     @Published public private(set) var aiIsLoaded: Bool = false
     @Published public private(set) var activeEdgeModelDescriptor: EdgeModelDescriptor? = nil
     @Published public private(set) var isRuntimeCompiledWithLlamaCpp: Bool = LlamaCppBackend.isRuntimeCompiledWithLlamaCpp
+    @Published public private(set) var lastPerformanceMetrics: InferencePerformanceMetrics? = nil
+    @Published public private(set) var currentMemoryFootprintFormatted: String = ProcessMemorySampler.formattedBytes(
+        ProcessMemorySampler.currentPhysicalFootprintBytes()
+    )
 
     /// Convenience alias for `aiIsSimulated`.
     public var isSimulatedBackend: Bool { aiIsSimulated }
@@ -230,6 +234,15 @@ public final class SettingsViewModel: ObservableObject {
         self.aiIsLoaded = snapshot.isLoaded
         self.activeEdgeModelDescriptor = snapshot.activeModelDescriptor
         self.isRuntimeCompiledWithLlamaCpp = snapshot.isRuntimeCompiledWithLlamaCpp
+        self.lastPerformanceMetrics = snapshot.lastPerformanceMetrics
+        refreshMemoryFootprint()
+    }
+
+    /// Samples current process physical memory footprint (`phys_footprint`) for live UI display.
+    public func refreshMemoryFootprint() {
+        self.currentMemoryFootprintFormatted = ProcessMemorySampler.formattedBytes(
+            ProcessMemorySampler.currentPhysicalFootprintBytes()
+        )
     }
 
     /// Prunes raw BLE packets older than `olderThanDays`, refreshes DB stats, and reports the result.
@@ -445,6 +458,7 @@ public final class SettingsViewModel: ObservableObject {
 
     public func requestFullHistoryResync() async {
         guard !isSyncing else { return }
+        await syncCoordinator?.clearPersistedClockAnchor()
         guard let engine = bleEngine else {
             presentAlert("BLE engine is unavailable.")
             return
@@ -455,6 +469,11 @@ public final class SettingsViewModel: ObservableObject {
         await engine.requestHistorySync(startTimestamp: 0)
         let currentStatus = await engine.currentSyncStatus()
         updateSyncStatus(currentStatus)
+    }
+
+    /// Convenience alias for `requestFullHistoryResync()`.
+    public func triggerFullResync() async {
+        await requestFullHistoryResync()
     }
 
     public func readBatteryAndFirmware() async {

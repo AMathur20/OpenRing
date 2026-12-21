@@ -98,11 +98,15 @@ public struct RawTagSummary: Sendable, Identifiable, Equatable {
         // Recognized structured decoders in RingEvent.decodeEventBody
         case 0x41: return ("ring_start", true)
         case 0x42: return ("time_sync", true)
+        case 0x44: return ("ibi_event", true)
         case 0x46: return ("temp_event", true)
         case 0x69: return ("temp_period", true)
         case 0x75: return ("sleep_temp", true)
+        case 0x49: return ("sleep_summary_1", true)
         case 0x4B: return ("sleep_phase_info", true)
+        case 0x4C: return ("sleep_summary_2", true)
         case 0x4E: return ("sleep_phase_details", true)
+        case 0x4F: return ("sleep_summary_3", true)
         case 0x58: return ("sleep_summary_4", true)
         case 0x5A: return ("sleep_phase_data", true)
         case 0x47: return ("motion_event", true)
@@ -111,12 +115,13 @@ public struct RawTagSummary: Sendable, Identifiable, Equatable {
         case 0x5D: return ("hrv_event", true)
         case 0x60: return ("ibi_and_amplitude", true)
         case 0x6A: return ("sleep_period_info", true)
+        case 0x6F: return ("spo2_event", true)
+        case 0x70: return ("spo2_event_alt", true)
         case 0x76: return ("bedtime_period", true)
         case 0x80: return ("green_ibi_quality", true)
 
-        // Known Oura Gen 3 tags currently captured as `.raw` (triage targets for Phase 8)
+        // Known Oura Gen 3 tags currently captured as `.raw` (triage targets for future phases)
         case 0x43: return ("debug_log (raw)", false)
-        case 0x44: return ("ibi_event (raw)", false)
         case 0x45: return ("debug_state (raw)", false)
         case 0x4A: return ("ppg_amplitude (raw)", false)
         case 0x50: return ("activity_info (raw)", false)
@@ -127,11 +132,6 @@ public struct RawTagSummary: Sendable, Identifiable, Equatable {
         case 0x68: return ("raw_ppg_data (raw)", false)
         case 0x6C: return ("meas_quality (raw)", false)
         case 0x6D: return ("spo2_ibi_and_amplitude (raw)", false)
-        case 0x6F: return ("spo2_event (raw)", false)
-        case 0x70: return ("spo2_event_alt (raw)", false)
-        case 0x49: return ("sleep_summary_1 (raw)", false)
-        case 0x4C: return ("sleep_summary_2 (raw)", false)
-        case 0x4F: return ("sleep_summary_3 (raw)", false)
         default:
             return ("unknown_0x\(String(format: "%02X", tag))", false)
         }
@@ -211,6 +211,8 @@ public struct SleepEpisodeRecord: Codable, Sendable, Equatable, Identifiable {
     public let temperatureDeviation: Double
     /// Chronological 5-minute hardware sleep stages decoded from `0x4B`/`0x4E`/`0x5A` packets, if available.
     public let sleepStages: [SleepStage]?
+    /// Nocturnal respiratory rate in breaths/min aggregated from Gen 3 `0x6A` (`sleep_period_info`) telemetry (`v5_respiratory_rate`).
+    public let averageRespiratoryRate: Double?
 
     public init(
         sessionId: String,
@@ -226,7 +228,8 @@ public struct SleepEpisodeRecord: Codable, Sendable, Equatable, Identifiable {
         averageHeartRate: Double,
         averageRmssd: Double,
         temperatureDeviation: Double,
-        sleepStages: [SleepStage]? = nil
+        sleepStages: [SleepStage]? = nil,
+        averageRespiratoryRate: Double? = nil
     ) {
         self.sessionId = sessionId
         self.startTime = startTime
@@ -242,6 +245,7 @@ public struct SleepEpisodeRecord: Codable, Sendable, Equatable, Identifiable {
         self.averageRmssd = averageRmssd
         self.temperatureDeviation = temperatureDeviation
         self.sleepStages = sleepStages
+        self.averageRespiratoryRate = averageRespiratoryRate
     }
 }
 
@@ -271,6 +275,10 @@ public struct DailyEvaluationRecord: Codable, Sendable, Equatable, Identifiable 
     public let sleepContributors: SleepContributors?
     /// Full 3-pillar DEC-024 Readiness Score v2 contributor breakdown (persisted as JSON in `v4_dec024_scoring_v2`).
     public let readinessContributors: ReadinessContributors?
+    /// Nightly nocturnal respiratory rate in breaths/min (`v5_respiratory_rate`).
+    public let nocturnalRespiratoryRate: Double?
+    /// Rolling 14-day nocturnal respiratory rate EMA baseline in breaths/min (`v5_respiratory_rate`).
+    public let respiratoryRateBaseline: Double?
     public let aiSynthesisMarkdown: String?
     public let aiModelTag: String?
     public let generatedAt: Int64
@@ -289,6 +297,8 @@ public struct DailyEvaluationRecord: Codable, Sendable, Equatable, Identifiable 
         recoveryIndexHours: Double? = nil,
         sleepContributors: SleepContributors? = nil,
         readinessContributors: ReadinessContributors? = nil,
+        nocturnalRespiratoryRate: Double? = nil,
+        respiratoryRateBaseline: Double? = nil,
         aiSynthesisMarkdown: String? = nil,
         aiModelTag: String? = nil,
         generatedAt: Int64
@@ -306,6 +316,8 @@ public struct DailyEvaluationRecord: Codable, Sendable, Equatable, Identifiable 
         self.recoveryIndexHours = recoveryIndexHours
         self.sleepContributors = sleepContributors
         self.readinessContributors = readinessContributors
+        self.nocturnalRespiratoryRate = nocturnalRespiratoryRate
+        self.respiratoryRateBaseline = respiratoryRateBaseline
         self.aiSynthesisMarkdown = aiSynthesisMarkdown
         self.aiModelTag = aiModelTag
         self.generatedAt = generatedAt
