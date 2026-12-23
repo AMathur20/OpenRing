@@ -32,7 +32,8 @@ public struct MainTabView: View {
     @StateObject private var settingsVM: SettingsViewModel
     @StateObject private var navigationModel = TabNavigationModel()
     @State private var showingOnboarding: Bool = false
-    @State private var wasScrubbingHypnogram: Bool = false
+    @State private var isScrubbingHypnogram: Bool = false
+    @State private var lastHypnogramScrubEndedAt: Date = .distantPast
 
     private let bleEngine: BLEEngine?
     private let syncCoordinator: SyncCoordinator?
@@ -94,6 +95,7 @@ public struct MainTabView: View {
 
             SleepArchitectureView(
                 viewModel: sleepVM,
+                isScrubbingHypnogram: $isScrubbingHypnogram,
                 onNavigateToSettings: navigateToSettings
             )
             .tabItem {
@@ -118,13 +120,9 @@ public struct MainTabView: View {
         }
         .tint(Theme.nominal)
         .simultaneousGesture(tabSwipeGesture)
-        .onChange(of: sleepVM.selectedEpoch) { _, newValue in
-            if newValue != nil {
-                wasScrubbingHypnogram = true
-            } else if wasScrubbingHypnogram {
-                Task { @MainActor in
-                    wasScrubbingHypnogram = false
-                }
+        .onChange(of: isScrubbingHypnogram) { wasScrubbing, nowScrubbing in
+            if wasScrubbing && !nowScrubbing {
+                lastHypnogramScrubEndedAt = Date()
             }
         }
         .sheet(isPresented: $showingOnboarding) {
@@ -149,7 +147,10 @@ public struct MainTabView: View {
     private var tabSwipeGesture: some Gesture {
         DragGesture(minimumDistance: 35, coordinateSpace: .local)
             .onEnded { value in
-                guard !wasScrubbingHypnogram else { return }
+                guard !isScrubbingHypnogram,
+                      Date().timeIntervalSince(lastHypnogramScrubEndedAt) > 0.25 else { return }
+                // Ignore left-edge swipes so NavigationStack interactive pop-back never triggers a tab switch.
+                guard value.startLocation.x > 30 else { return }
                 let dx = value.translation.width
                 let dy = value.translation.height
                 guard abs(dx) > 65, abs(dx) > abs(dy) * 1.8 else { return }
@@ -189,11 +190,14 @@ public struct MainTabView: View {
         let initialState = await engine.state
         let initialTelemetry = await engine.currentTelemetry()
         let initialSyncStatus = await engine.currentSyncStatus()
+        let initialCharging = await engine.isRingCharging
         dashboardVM.updateBLEState(initialState, battery: initialTelemetry.batteryPercent)
         dashboardVM.updateSyncStatus(initialSyncStatus)
+        dashboardVM.updateChargingState(initialCharging)
         settingsVM.updateBLEState(initialState)
         settingsVM.updateTelemetry(initialTelemetry)
         settingsVM.updateSyncStatus(initialSyncStatus)
+        settingsVM.updateChargingState(initialCharging)
 
         await withTaskGroup(of: Void.self) { group in
             group.addTask { [dashboardVM, settingsVM] in
@@ -228,6 +232,15 @@ public struct MainTabView: View {
                     await MainActor.run {
                         dashboardVM.updateSyncStatus(syncStatus)
                         settingsVM.updateSyncStatus(syncStatus)
+                    }
+                }
+            }
+            group.addTask { [dashboardVM, settingsVM] in
+                for await isCharging in engine.chargingStates {
+                    guard !Task.isCancelled else { break }
+                    await MainActor.run {
+                        dashboardVM.updateChargingState(isCharging)
+                        settingsVM.updateChargingState(isCharging)
                     }
                 }
             }

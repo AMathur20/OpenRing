@@ -6,6 +6,7 @@ import OpenRingStorage
 public struct SleepArchitectureView: View {
     @ObservedObject public var viewModel: SleepViewModel
     @AppStorage(TemperatureUnit.defaultsKey) private var temperatureUnitRaw: String = TemperatureUnit.fahrenheit.rawValue
+    @Binding private var isScrubbingHypnogram: Bool
     private let onNavigateToSettings: (() -> Void)?
 
     private var temperatureUnit: TemperatureUnit {
@@ -14,9 +15,11 @@ public struct SleepArchitectureView: View {
 
     public init(
         viewModel: SleepViewModel,
+        isScrubbingHypnogram: Binding<Bool> = .constant(false),
         onNavigateToSettings: (() -> Void)? = nil
     ) {
         self.viewModel = viewModel
+        self._isScrubbingHypnogram = isScrubbingHypnogram
         self.onNavigateToSettings = onNavigateToSettings
     }
 
@@ -56,7 +59,7 @@ public struct SleepArchitectureView: View {
                             )
 
                             if let source = viewModel.overnightDataSource {
-                                OvernightSourceBadge(source: source, showSleepDetail: true)
+                                OvernightSourceBadge(source: source, showSleepDetail: source == .rawSensors)
                             }
                         }
                         .padding(.top, 6)
@@ -66,7 +69,8 @@ public struct SleepArchitectureView: View {
                         VStack(alignment: .leading, spacing: 8) {
                             HypnogramChartView(
                                 epochs: viewModel.hypnogramEpochs,
-                                selectedEpoch: $viewModel.selectedEpoch
+                                selectedEpoch: $viewModel.selectedEpoch,
+                                isScrubbing: $isScrubbingHypnogram
                             )
 
                             HStack(spacing: 8) {
@@ -269,17 +273,7 @@ public struct SleepArchitectureView: View {
                     .clipShape(Capsule())
             }
 
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(color.opacity(0.18))
-                        .frame(height: 6)
-                    Capsule()
-                        .fill(color)
-                        .frame(width: geo.size.width * CGFloat(fraction), height: 6)
-                }
-            }
-            .frame(height: 6)
+            progressBar(fraction: fraction, color: color)
 
             HStack {
                 Text(targetText)
@@ -364,21 +358,21 @@ public struct SleepArchitectureView: View {
                     .frame(minWidth: 28, alignment: .trailing)
             }
 
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(color.opacity(0.18))
-                        .frame(height: 6)
-                    Capsule()
-                        .fill(color)
-                        .frame(width: geo.size.width * CGFloat(fraction), height: 6)
-                }
-            }
-            .frame(height: 6)
+            progressBar(fraction: fraction, color: color)
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(title)
         .accessibilityValue("\(clamped) out of 100, \(tier.label)")
+    }
+
+    private func progressBar(fraction: Double, color: Color) -> some View {
+        ZStack(alignment: .leading) {
+            Capsule()
+                .fill(color.opacity(0.18))
+            SleepProgressBarShape(fraction: fraction)
+                .fill(color)
+        }
+        .frame(height: 6)
     }
 
     private func tierColor(for tier: ScoreTier) -> Color {
@@ -507,5 +501,23 @@ public struct SleepArchitectureView: View {
             RoundedRectangle(cornerRadius: 16)
                 .stroke(Theme.cardBorder, lineWidth: 1)
         )
+    }
+}
+
+/// Zero-GeometryReader capsule progress bar eliminating 0-width first-pass layout flashes inside ScrollView.
+private struct SleepProgressBarShape: Shape {
+    var fraction: Double
+
+    var animatableData: Double {
+        get { fraction }
+        set { fraction = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let clamped = max(0.0, min(1.0, fraction))
+        guard clamped > 0, rect.width > 0 else { return Path() }
+        let fillWidth = min(rect.width, max(rect.height, rect.width * CGFloat(clamped)))
+        let fillRect = CGRect(x: rect.minX, y: rect.minY, width: fillWidth, height: rect.height)
+        return Capsule().path(in: fillRect)
     }
 }

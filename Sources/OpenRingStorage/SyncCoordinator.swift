@@ -366,9 +366,11 @@ public actor SyncCoordinator {
                 accumulator = SleepSessionAccumulator(baseTimestampMs: baseTimestampMs, stages: stages)
             }
 
+            let inheritedRespRate = overlappingHeuristic.compactMap(\.averageRespiratoryRate).first
             let episode = accumulator.toRecord(
                 averageRespiratoryRate: computeMedianRespiratoryRate(from: accumulator.startTime, to: accumulator.endTime)
                     ?? accumulator.averageRespiratoryRate
+                    ?? inheritedRespRate
             )
             guard episode.durationSeconds > 0 && episode.durationSeconds <= Self.maxValidSleepDurationSeconds else { break }
             affectedSleepSessionId = episode.sessionId
@@ -443,6 +445,7 @@ public actor SyncCoordinator {
         var sleepAccumulators: [SleepSessionAccumulator] = []
         var modifiedAccumulatorIndices: Set<Int> = []
         var heuristicIdsSupersededByHardware: Set<String> = []
+        var supersededHeuristicEpisodes: [SleepEpisodeRecord] = []
         if let minTs = minSleepTs, let maxEnd = maxSleepEndTs {
             let overlappingEpisodes = try await database.fetchSleepEpisodesOverlapping(
                 from: minTs - SleepSessionAccumulator.contiguityGapMs,
@@ -451,6 +454,7 @@ public actor SyncCoordinator {
             for ep in overlappingEpisodes {
                 if Self.isHeuristicSession(ep.sessionId) {
                     heuristicIdsSupersededByHardware.insert(ep.sessionId)
+                    supersededHeuristicEpisodes.append(ep)
                 } else {
                     sleepAccumulators.append(SleepSessionAccumulator(from: ep))
                 }
@@ -628,7 +632,14 @@ public actor SyncCoordinator {
             .sorted()
             .map { idx -> SleepEpisodeRecord in
                 let acc = sleepAccumulators[idx]
-                let respRate = computeMedianRespiratoryRate(from: acc.startTime, to: acc.endTime) ?? acc.averageRespiratoryRate
+                let inheritedResp = supersededHeuristicEpisodes.first(where: { ep in
+                    ep.endTime >= acc.startTime - SleepSessionAccumulator.contiguityGapMs &&
+                    ep.startTime <= acc.endTime + SleepSessionAccumulator.contiguityGapMs &&
+                    ep.averageRespiratoryRate != nil
+                })?.averageRespiratoryRate
+                let respRate = computeMedianRespiratoryRate(from: acc.startTime, to: acc.endTime)
+                    ?? acc.averageRespiratoryRate
+                    ?? inheritedResp
                 return acc.toRecord(averageRespiratoryRate: respRate)
             }
             .filter { $0.durationSeconds > 0 && $0.durationSeconds <= Self.maxValidSleepDurationSeconds }
@@ -1227,16 +1238,21 @@ public actor SyncCoordinator {
                 try await database.deleteSleepEpisode(sessionId: prevId)
             }
 
-            // Delete overlapping heuristic episodes in [startTime - 30m, endTime + 30m] (hardware stages win)
+            // Delete overlapping heuristic episodes in [startTime - 30m, endTime + 30m] (hardware stages win),
+            // carrying forward any persisted 0x6A respiratory rate if in-memory samples were cleared across restarts.
             let overlapping = try await database.fetchSleepEpisodesOverlapping(
                 from: startTimeMs - SleepSessionAccumulator.contiguityGapMs,
                 to: endTimeMs + SleepSessionAccumulator.contiguityGapMs
             )
+            let inheritedRespRate = overlapping
+                .filter { Self.isHeuristicSession($0.sessionId) }
+                .compactMap(\.averageRespiratoryRate)
+                .first
             for ep in overlapping where Self.isHeuristicSession(ep.sessionId) {
                 try await database.deleteSleepEpisode(sessionId: ep.sessionId)
             }
 
-            let respRate = computeMedianRespiratoryRate(from: startTimeMs, to: endTimeMs)
+            let respRate = computeMedianRespiratoryRate(from: startTimeMs, to: endTimeMs) ?? inheritedRespRate
             let episode = SleepEpisodeRecord(
                 sessionId: sessionId,
                 startTime: startTimeMs,
@@ -1565,8 +1581,12 @@ public actor SyncCoordinator {
                 }
             }
 
-            let totalSec = deepSec + remSec + lightSec + awakeSec
-            let efficiency = totalSec > 0 ? Double(totalSec - awakeSec) / Double(totalSec) : 1.0
+            let asleepSec = deepSec + remSec + lightSec
+            // Reject zero-sleep / all-awake daytime motion bursts and <15m stillness fragments
+            guard asleepSec >= 15 * 60 else { continue }
+
+            let totalSec = asleepSec + awakeSec
+            let efficiency = totalSec > 0 ? Double(asleepSec) / Double(totalSec) : 0.0
             let episodeStart = orderedBins.first!
             let episodeEnd = orderedBins.last! + intervalMs
             let sessionId = "\(Self.heuristicSessionPrefix)\(episodeStart)"

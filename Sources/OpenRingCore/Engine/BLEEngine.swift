@@ -170,6 +170,7 @@ public actor BLEEngine {
     // Telemetry & Sync Progress State
     private var latestTelemetry = RingTelemetry()
     private var latestSyncStatus: HistorySyncStatus
+    public private(set) var isRingCharging: Bool = false
 
     // Async Streams
     private var stateContinuation: AsyncStream<BLEConnectionState>.Continuation?
@@ -183,6 +184,9 @@ public actor BLEEngine {
 
     private var telemetryContinuation: AsyncStream<RingTelemetry>.Continuation?
     public nonisolated let telemetry: AsyncStream<RingTelemetry>
+
+    private var chargingStateContinuation: AsyncStream<Bool>.Continuation?
+    public nonisolated let chargingStates: AsyncStream<Bool>
 
     private var syncStatusContinuation: AsyncStream<HistorySyncStatus>.Continuation?
     public nonisolated let syncStatuses: AsyncStream<HistorySyncStatus>
@@ -247,6 +251,10 @@ public actor BLEEngine {
         self.telemetry = AsyncStream { tCont = $0 }
         self.telemetryContinuation = tCont
 
+        var cCont: AsyncStream<Bool>.Continuation?
+        self.chargingStates = AsyncStream { cCont = $0 }
+        self.chargingStateContinuation = cCont
+
         var syncCont: AsyncStream<HistorySyncStatus>.Continuation?
         self.syncStatuses = AsyncStream { syncCont = $0 }
         self.syncStatusContinuation = syncCont
@@ -273,6 +281,7 @@ public actor BLEEngine {
         eventContinuation?.finish()
         discoveryContinuation?.finish()
         telemetryContinuation?.finish()
+        chargingStateContinuation?.finish()
         syncStatusContinuation?.finish()
     }
 
@@ -441,6 +450,7 @@ public actor BLEEngine {
         autoSyncTask = nil
         finishPendingProvisioning(result: .failure(BLEEngineError.notConnected))
         cancelPagination(reason: "disconnect")
+        updateChargingState(false)
         bridge?.disconnect()
         clearPeripheralState()
         enqueueReassemblyReset()
@@ -636,6 +646,7 @@ public actor BLEEngine {
         finishPendingProvisioning(result: .failure(BLEEngineError.notConnected))
         resetConnectionHandshakeState()
         latestTelemetry = RingTelemetry()
+        updateChargingState(false)
         self.activePeripheral = peripheral
         updateState(.discoveringServices)
         log(.info, "Connected to peripheral \(peripheral.identifier.uuidString); discovering GATT services")
@@ -653,6 +664,7 @@ public actor BLEEngine {
         autoSyncTask = nil
         finishPendingProvisioning(result: .failure(BLEEngineError.notConnected))
         cancelPagination(reason: "connect_failed")
+        updateChargingState(false)
         clearPeripheralState()
         if let error = error {
             log(.error, "Failed to connect to peripheral: \(error.localizedDescription)")
@@ -670,6 +682,7 @@ public actor BLEEngine {
         autoSyncTask = nil
         finishPendingProvisioning(result: .failure(BLEEngineError.notConnected))
         cancelPagination(reason: "peripheral_disconnected")
+        updateChargingState(false)
         clearPeripheralState()
         enqueueReassemblyReset()
         if let error = error {
@@ -876,6 +889,8 @@ public actor BLEEngine {
                 updateTelemetry(batteryPercent: percent)
                 if packet.payload.count >= 2 {
                     let chargingByte = packet.payload[packet.payload.startIndex + 1]
+                    let isCharging = (chargingByte != 0x00)
+                    updateChargingState(isCharging)
                     let chargingHex = String(format: "0x%02X", chargingByte)
                     await logger.log(.ble, level: .info, "Battery response (0x0D): \(percent)% (charging=\(chargingHex))")
                 } else {
@@ -1060,6 +1075,11 @@ public actor BLEEngine {
         )
         latestTelemetry = updated
         telemetryContinuation?.yield(updated)
+    }
+
+    private func updateChargingState(_ charging: Bool) {
+        isRingCharging = charging
+        chargingStateContinuation?.yield(charging)
     }
 
     private func updateLastSyncedTimestamp(_ ts: UInt32, emitStatus: Bool) {

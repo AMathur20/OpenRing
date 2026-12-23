@@ -1579,17 +1579,17 @@ func runAllTests() async {
         try expect(vm.hypnogramEpochs[2].stage == .rem, "Epoch 2 should be rem")
         try expect(vm.hypnogramEpochs[3].stage == .light, "Epoch 3 should be light")
         
-        // Seed a newer episode WITH persisted hardware sleep stages -> exercises hardware hypnogram path
+        // Seed a newer primary episode WITH persisted hardware sleep stages -> exercises hardware hypnogram path
         let hwEpisode = SleepEpisodeRecord(
             sessionId: "sleep_hw_2",
             startTime: 200_000,
             endTime: 201_200_000,
-            durationSeconds: 1200,
+            durationSeconds: 28800,
             efficiencyRatio: 0.75,
-            deepSleepSeconds: 300,
-            remSleepSeconds: 300,
-            lightSleepSeconds: 300,
-            awakeSeconds: 300,
+            deepSleepSeconds: 7200,
+            remSleepSeconds: 7200,
+            lightSleepSeconds: 7200,
+            awakeSeconds: 7200,
             lowestHeartRate: 50,
             averageHeartRate: 52.0,
             averageRmssd: 68.0,
@@ -1597,7 +1597,7 @@ func runAllTests() async {
             sleepStages: [.deep, .light, .rem, .awake]
         )
         try await db.saveSleepEpisode(hwEpisode)
-        await vm.refresh()
+        await vm.loadLatestSleep()
         try expect(vm.isUsingHardwareStages, "Persisted sleepStages must activate hardware hypnogram path")
         try expect(vm.hypnogramEpochs.map(\.stage) == [.deep, .light, .rem, .awake])
     }

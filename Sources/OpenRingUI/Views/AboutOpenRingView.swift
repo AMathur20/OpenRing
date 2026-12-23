@@ -1,7 +1,7 @@
 import SwiftUI
 import OpenRingCore
 
-/// Dedicated About OpenRing sub-page navigated from Settings (`v0.5`).
+/// Dedicated About OpenRing sub-page navigated from Settings (`v0.5.5`).
 /// Houses zero-telemetry architecture posture, app version, GitHub release link,
 /// open-source license, credits (`AMathur20`), and the Product Roadmap (`v1.0 – v3.0`).
 public struct AboutOpenRingView: View {
@@ -138,10 +138,11 @@ public struct AboutOpenRingView: View {
                 roadmapMilestoneRow(
                     icon: "checkmark.seal.fill",
                     color: Theme.optimal,
-                    title: "v0.5 — Current Release",
+                    title: "v0.5.5 — Current Release",
                     badge: "Shipped",
                     items: [
-                        "Live Edge AI RSS & latency performance indicator (< 5 s target profiling via Darwin phys_footprint), pre-night priorEvaluation EMA prompt alignment, 0x6A nocturnal respiratory rate wired into Readiness Body Balance, structural decoders (0x49 / 0x4C / 0x4F / 0x44 / 0x6F / 0x70), persistent 0x42 ring-clock anchor, PacketReassemblyEngine buffer-cap & desync recovery, 0x25-gated key provisioning, and dedicated About OpenRing sub-page.",
+                        "Sleep & Readiness stability, Ring Charging & Edge AI Model Picker (v0.5.5): primary ≥ 3h & Ring Burst sleep priority, rejecting < 15m/all-awake heuristic fragments, 0x6A respiratory rate inheritance across restarts, atomic SleepViewModel reloads, smooth scroll-friendly hypnogram scrubbing & zero-flash progress bars, clean Ring Burst pill, live Ring Charging indicators (0x0D) on Readiness & Settings, and native Edge AI Active Model dropdown selector.",
+                        "Edge AI profiling & protocol hardening (v0.5): live Edge AI RSS & latency performance indicator (< 5 s target profiling via Darwin phys_footprint), pre-night priorEvaluation EMA prompt alignment, 0x6A nocturnal respiratory rate wired into Readiness Body Balance, structural decoders (0x49 / 0x4C / 0x4F / 0x44 / 0x6F / 0x70), persistent 0x42 ring-clock anchor, PacketReassemblyEngine buffer-cap & desync recovery, 0x25-gated key provisioning, and dedicated About OpenRing sub-page.",
                         "Phase 6B On-Device Edge AI (v0.4): real llama.cpp b13556 + Apple Metal GPU inference, explicit user-triggered SHA-256 in-app downloader for Qwen3-1.7B (~1.11 GB) & Qwen3-4B (~2.50 GB) in Apache 2.0 /no_think mode, automatic MockInferenceBackend fallback, structured coaching section rendering, and 4-tab swipe navigation.",
                         "UI polish & DEC-024 scoring calibration (v0.3.2–v0.3.3): 7-contributor Sleep Score, Recovery Index 6-hour rule, ±2.5 bpm RHR deadband, two-sided ±0.5 °C temperature deviation, 14d/60d dual-window HRV & Sleep Balance, 85/70/60 qualitative tiers, 0x58 contributor decoder, interactive 7d/14d/30d trend window scaling, all-4-stage sleep percentages, and Raw Sensors vs. Ring Burst pill.",
                         "Gen 3 overnight decoders (v0.3.1–v0.3.1.1): 0x5A MSB-first 30-second hardware hypnogram + 0x76 bedtime anchoring, 0x6A / 0x72 / 0x60 decoders, 0x75 30-second spacing fix, 0x80 adjacent-beat HRV filter, heuristic 4-stage sleep synthesis, lossless raw-packet reprocessing, and dedicated Ring Connection sub-page.",

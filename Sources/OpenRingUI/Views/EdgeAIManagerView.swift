@@ -20,8 +20,33 @@ public struct EdgeAIManagerView: View {
         self.downloadManager = downloadManager ?? viewModel.modelDownloadManager
     }
 
+    private static let simulatedFallbackSelectionTag = "__simulated_fallback__"
+
     private var recommendedModel: EdgeModelDescriptor {
         EdgeModelCatalog.recommendedModel()
+    }
+
+    private var downloadedModels: [EdgeModelDescriptor] {
+        downloadManager.catalog.filter { downloadManager.state(for: $0.id).isDownloaded }
+    }
+
+    private var activeEngineSelectionBinding: Binding<String> {
+        Binding(
+            get: {
+                if let id = downloadManager.activeModelId,
+                   downloadManager.state(for: id).isDownloaded {
+                    return id
+                }
+                return Self.simulatedFallbackSelectionTag
+            },
+            set: { newTag in
+                if newTag == Self.simulatedFallbackSelectionTag {
+                    downloadManager.selectModel(id: nil)
+                } else {
+                    downloadManager.selectModel(id: newTag)
+                }
+            }
+        )
     }
 
     public var body: some View {
@@ -45,14 +70,18 @@ public struct EdgeAIManagerView: View {
                         .foregroundColor(Theme.nominal)
                 }
 
-                HStack {
-                    Label("Active Engine", systemImage: viewModel.isSimulatedBackend ? "cpu" : "bolt.fill")
-                    Spacer()
-                    Text(viewModel.isSimulatedBackend ? "Simulated Fallback" : "On-Device Metal GPU")
-                        .font(.subheadline)
-                        .fontWeight(.semibold)
-                        .foregroundColor(viewModel.isSimulatedBackend ? Theme.strain : Theme.optimal)
+                Picker(selection: activeEngineSelectionBinding) {
+                    ForEach(downloadedModels) { descriptor in
+                        Text(descriptor.displayName)
+                            .tag(descriptor.id)
+                    }
+                    Text("Simulated AI (Fallback)")
+                        .tag(Self.simulatedFallbackSelectionTag)
+                } label: {
+                    Label("Active Model", systemImage: viewModel.isSimulatedBackend ? "cpu" : "bolt.fill")
                 }
+                .pickerStyle(.menu)
+                .tint(viewModel.isSimulatedBackend ? Theme.strain : Theme.optimal)
 
                 if downloadManager.totalDownloadedBytes > 0 {
                     HStack {
@@ -161,42 +190,14 @@ public struct EdgeAIManagerView: View {
             }
 
             // Section 3: Curated Apache 2.0 Qwen3 Models
-            Section("On-Device Models (Qwen3 · Apache 2.0)") {
+            Section {
                 ForEach(downloadManager.catalog) { descriptor in
                     modelCardRow(for: descriptor)
                 }
-            }
-
-            // Section 3: Simulated Fallback
-            Section {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Simulated Fallback (Mock)")
-                            .font(.subheadline)
-                            .fontWeight(.semibold)
-                        Text("Zero-storage deterministic coaching summary used when no on-device GGUF model is active.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-
-                    Spacer()
-
-                    if downloadManager.activeModelId == nil {
-                        activeBadge
-                    } else {
-                        Button("Use Fallback") {
-                            downloadManager.selectModel(id: nil)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                }
-                .padding(.vertical, 4)
             } header: {
-                Text("Simulated Fallback")
+                Text("On-Device Models (Qwen3 · Apache 2.0)")
             } footer: {
-                Text("OpenRing automatically falls back to Simulated Mode whenever no on-device GGUF model is downloaded or selected. Switching models takes effect immediately without restarting the app.")
+                Text("Downloaded models appear in the Active Model selector above. Switching between on-device models or Simulated AI (Fallback) takes effect immediately without restarting the app.")
             }
         }
         .navigationTitle("Edge AI Engine")

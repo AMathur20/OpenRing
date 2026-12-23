@@ -90,12 +90,12 @@ struct OpenRingUITests {
         #expect(TemperatureUnit.current == .celsius)
     }
 
-    @Test("OpenRingVersion exposes canonical v0.5 app version, release tag, and GitHub release URL")
+    @Test("OpenRingVersion exposes canonical v0.5.5 app version, release tag, and GitHub release URL")
     func testOpenRingVersionMetadata() {
-        #expect(OpenRingVersion.appVersion == "0.5.0")
-        #expect(OpenRingVersion.releaseTag == "v0.5")
+        #expect(OpenRingVersion.appVersion == "0.5.5")
+        #expect(OpenRingVersion.releaseTag == "v0.5.5")
         #expect(OpenRingVersion.githubRepoURL.absoluteString == "https://github.com/AMathur20/OpenRing")
-        #expect(OpenRingVersion.githubReleaseURL.absoluteString == "https://github.com/AMathur20/OpenRing/releases/tag/v0.5")
+        #expect(OpenRingVersion.githubReleaseURL.absoluteString == "https://github.com/AMathur20/OpenRing/releases/tag/v0.5.5")
     }
 
     @Test("SettingsViewModel observes live LLMInferenceService runtime snapshots without app restart")
@@ -1139,7 +1139,7 @@ struct OpenRingUITests {
 
         let report = vm.formattedRawTagInspectorReport()
         #expect(report.contains("OpenRing Raw Event Tag Inspector Report"))
-        #expect(report.contains("Release Tag: v0.5"))
+        #expect(report.contains("Release Tag: v0.5.5"))
         #expect(report.contains("Ring Firmware: 3.0.1 | Battery: 84%"))
         #expect(report.contains("=== Observed Packet Tags (2) ==="))
         #expect(report.contains("0x80 green_ibi_quality [Recognized] | 2x"))
@@ -1386,5 +1386,153 @@ struct OpenRingUITests {
 
         #expect(checkDefaults.object(forKey: SyncCoordinator.clockAnchorRingDsDefaultsKey) == nil)
         #expect(checkDefaults.object(forKey: SyncCoordinator.clockAnchorUnixSecDefaultsKey) == nil)
+    }
+
+    @Test("SettingsViewModel and DashboardViewModel update ring charging state and reset on disconnect")
+    @MainActor
+    func testChargingStateUpdatesAndDisconnectReset() async throws {
+        let db = try DatabaseService(inMemory: true, logger: DiagnosticLogger(capacity: 50))
+        let settingsVM = SettingsViewModel(database: db, keyStore: InMemoryAuthKeyStore())
+        let dashboardVM = DashboardViewModel(database: db)
+
+        // Charging must NEVER display while disconnected
+        settingsVM.updateChargingState(true)
+        dashboardVM.updateChargingState(true)
+        #expect(settingsVM.isRingCharging == false)
+        #expect(dashboardVM.isRingCharging == false)
+
+        // Connected + charging -> true
+        settingsVM.updateBLEState(.connected(authenticated: true), name: "Oura Gen3", battery: 82)
+        dashboardVM.updateBLEState(.connected(authenticated: true), battery: 82)
+        settingsVM.updateChargingState(true)
+        dashboardVM.updateChargingState(true)
+        #expect(settingsVM.isRingCharging == true)
+        #expect(dashboardVM.isRingCharging == true)
+
+        // Stopped charging while still connected -> false
+        settingsVM.updateChargingState(false)
+        dashboardVM.updateChargingState(false)
+        #expect(settingsVM.isRingCharging == false)
+        #expect(dashboardVM.isRingCharging == false)
+
+        // Charging again, then disconnect -> resets cleanly to false
+        settingsVM.updateChargingState(true)
+        dashboardVM.updateChargingState(true)
+        #expect(settingsVM.isRingCharging == true)
+        #expect(dashboardVM.isRingCharging == true)
+
+        settingsVM.updateBLEState(.disconnected)
+        dashboardVM.updateBLEState(.disconnected)
+        #expect(settingsVM.isRingCharging == false)
+        #expect(dashboardVM.isRingCharging == false)
+    }
+
+    @Test("ModelDownloadManager active-model dropdown switches cleanly between downloaded Qwen3 model and Simulated Fallback")
+    @MainActor
+    func testEdgeAIManagerModelSelectionAndFallbackSwitching() async throws {
+        let logger = DiagnosticLogger(capacity: 50)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openring-uitest-dropdown-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let suiteName = "org.openring.uitests.dropdown.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Seed a downloaded compact model file on disk
+        let compact = EdgeModelCatalog.qwen3Compact
+        let fakeModelURL = tempDir.appendingPathComponent(compact.fileName)
+        try Data("GGUF-test-bytes".utf8).write(to: fakeModelURL)
+
+        let manager = ModelDownloadManager(
+            modelsDirectory: tempDir,
+            userDefaults: defaults,
+            backupExcluder: { _ in },
+            logger: logger
+        )
+
+        #expect(manager.state(for: compact.id).isDownloaded == true)
+        #expect(manager.state(for: EdgeModelCatalog.qwen3Standard.id) == .notDownloaded)
+        #expect(manager.activeModelId == nil)
+
+        // Select downloaded model (matching EdgeAIManagerView Active Model picker selection)
+        manager.selectModel(id: compact.id)
+        #expect(manager.activeModelId == compact.id)
+        #expect(manager.activeModelDescriptor() == compact)
+        #expect(manager.activeModelFileURL() == fakeModelURL)
+
+        // Switch back to Simulated AI (Fallback) via nil selection
+        manager.selectModel(id: nil)
+        #expect(manager.activeModelId == nil)
+        #expect(manager.activeModelDescriptor() == nil)
+        #expect(manager.activeModelFileURL() == nil)
+    }
+
+    @Test("SleepViewModel atomic refresh preserves selectedDateString, keeps deterministic epoch IDs, and clears stale selectedEpoch")
+    @MainActor
+    func testSleepViewModelAtomicReloadPreservesSelectedDateAndDeterministicEpochIds() async throws {
+        let db = try DatabaseService(inMemory: true, logger: DiagnosticLogger(capacity: 50))
+        let vm = SleepViewModel(database: db)
+
+        let stagesDay1: [SleepStage] = [.light, .deep, .rem, .light]
+        let stagesDay2: [SleepStage] = [.awake, .light, .deep, .rem]
+
+        let wakeDay1 = try wakeTimestampMs(forDate: "2026-06-25", hour: 7, minute: 0)
+        let wakeDay2 = try wakeTimestampMs(forDate: "2026-06-26", hour: 7, minute: 0)
+
+        try await db.saveSleepEpisode(SleepEpisodeRecord(
+            sessionId: "sleep_\(wakeDay1 - 28_800_000)",
+            startTime: wakeDay1 - 28_800_000,
+            endTime: wakeDay1,
+            durationSeconds: 28_800,
+            efficiencyRatio: 0.90,
+            deepSleepSeconds: 7_200,
+            remSleepSeconds: 5_400,
+            lightSleepSeconds: 14_400,
+            awakeSeconds: 1_800,
+            lowestHeartRate: 50,
+            averageHeartRate: 54.0,
+            averageRmssd: 66.0,
+            temperatureDeviation: 0.0,
+            sleepStages: stagesDay1
+        ))
+        try await db.saveSleepEpisode(SleepEpisodeRecord(
+            sessionId: "sleep_\(wakeDay2 - 28_800_000)",
+            startTime: wakeDay2 - 28_800_000,
+            endTime: wakeDay2,
+            durationSeconds: 28_800,
+            efficiencyRatio: 0.88,
+            deepSleepSeconds: 6_600,
+            remSleepSeconds: 5_400,
+            lightSleepSeconds: 14_400,
+            awakeSeconds: 2_400,
+            lowestHeartRate: 51,
+            averageHeartRate: 55.0,
+            averageRmssd: 64.0,
+            temperatureDeviation: 0.05,
+            sleepStages: stagesDay2
+        ))
+
+        // Select historical Day 1
+        await vm.selectDate("2026-06-25")
+        #expect(vm.selectedDateString == "2026-06-25")
+        #expect(vm.hypnogramEpochs.map(\.stage) == stagesDay1)
+        let firstLoadIds = vm.hypnogramEpochs.map(\.id)
+        #expect(firstLoadIds.count == 4)
+
+        // Simulate scrubbing an epoch on Day 1
+        vm.selectedEpoch = vm.hypnogramEpochs.first
+
+        // Refreshing while viewing Day 1 must preserve Day 1 AND keep identical deterministic epoch IDs
+        await vm.refresh()
+        #expect(vm.selectedDateString == "2026-06-25")
+        #expect(vm.hypnogramEpochs.map(\.id) == firstLoadIds)
+
+        // Switching to Day 2 must clear stale selectedEpoch from Day 1
+        await vm.selectDate("2026-06-26")
+        #expect(vm.selectedDateString == "2026-06-26")
+        #expect(vm.hypnogramEpochs.map(\.stage) == stagesDay2)
+        #expect(vm.selectedEpoch == nil)
     }
 }

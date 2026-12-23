@@ -2548,4 +2548,209 @@ struct DatabaseServiceTests {
         #expect(summaries.count == 6)
         #expect(summaries.allSatisfy { $0.isRecognized == true })
     }
+
+    // MARK: - v0.5.1 Sleep Stability & Respiratory Rate Inheritance Fixes
+
+    @Test("Heuristic sleep synthesis rejects zero-sleep all-awake daytime motion clusters")
+    func testHeuristicSleepRejectsAllAwakeDaytimeCluster() async throws {
+        let db = try DatabaseService(inMemory: true)
+        let coordinator = SyncCoordinator(database: db)
+
+        let afternoonStartMs = Self.utcTimestampMs(year: 2026, month: 12, day: 22, hour: 15, minute: 15)
+        let startUnix = UInt32(afternoonStartMs / 1000)
+        let baseRingDs: UInt32 = 800_000
+        var unixLE = startUnix.littleEndian
+        let tsEvent = RingEvent(
+            tag: 0x42,
+            name: "time_sync",
+            timestampDeciseconds: baseRingDs,
+            rawBody: Data(bytes: &unixLE, count: 4),
+            payload: .timeSync(unixSeconds: startUnix)
+        )
+
+        // 2 x 5-min daytime bins with high ACM motion (madTmean = 160 -> intensity = 0.80 > 0.30 -> Awake 100%)
+        var events: [RingEvent] = [tsEvent]
+        for idx in 0..<2 {
+            let ds = baseRingDs + UInt32(idx * 300 * 10)
+            let acm = SleepAcmPeriod(madTmean: 160, madMax: 240, madIqr: 80, angleTmean: 10, angleMax: 20, angleIqr: 5)
+            events.append(RingEvent(
+                tag: 0x72,
+                name: "sleep_acm_period",
+                timestampDeciseconds: ds,
+                rawBody: Data(repeating: 0, count: 12),
+                payload: .sleepAcmPeriod(acm)
+            ))
+            events.append(RingEvent(
+                tag: 0x5D,
+                name: "hrv_event",
+                timestampDeciseconds: ds,
+                rawBody: Data([72, 38]),
+                payload: .hrv(samples: [HRVSample(averageHeartRateBpm: 72, averageRmssdMs: 38)])
+            ))
+        }
+
+        try await coordinator.processEvents(events)
+
+        let episodes = try await db.fetchAllSleepEpisodes()
+        #expect(episodes.isEmpty)
+    }
+
+    @Test("fetchLatestSleepEpisode prefers primary overnight Ring Burst over newer afternoon heuristic and fetchSleepEpisode(forDate:) prefers hardware")
+    func testFetchLatestAndForDatePreferHardwarePrimarySleep() async throws {
+        let db = try DatabaseService(inMemory: true)
+        let utc = TimeZone(secondsFromGMT: 0)!
+
+        // Overnight 7h Ring Burst (00:00 -> 07:00 UTC on 2026-12-22)
+        let burstStart = Self.utcTimestampMs(year: 2026, month: 12, day: 22, hour: 0)
+        let burstEnd = Self.utcTimestampMs(year: 2026, month: 12, day: 22, hour: 7)
+        let burstEpisode = SleepEpisodeRecord(
+            sessionId: "sleep_\(burstStart)",
+            startTime: burstStart,
+            endTime: burstEnd,
+            durationSeconds: 7 * 3600,
+            efficiencyRatio: 0.88,
+            deepSleepSeconds: 5400,
+            remSleepSeconds: 5400,
+            lightSleepSeconds: 11_376,
+            awakeSeconds: 3024,
+            lowestHeartRate: 51,
+            averageHeartRate: 55.0,
+            averageRmssd: 64.0,
+            temperatureDeviation: 0.05,
+            sleepStages: [.light, .deep, .rem, .light]
+        )
+        try await db.saveSleepEpisode(burstEpisode)
+
+        // Newer 20-min afternoon heuristic episode (15:05 -> 15:25 UTC on 2026-12-22)
+        let napStart = Self.utcTimestampMs(year: 2026, month: 12, day: 22, hour: 15, minute: 5)
+        let napEnd = Self.utcTimestampMs(year: 2026, month: 12, day: 22, hour: 15, minute: 25)
+        let afternoonHeuristic = SleepEpisodeRecord(
+            sessionId: "heuristic_sleep_\(napStart)",
+            startTime: napStart,
+            endTime: napEnd,
+            durationSeconds: 20 * 60,
+            efficiencyRatio: 0.50,
+            deepSleepSeconds: 0,
+            remSleepSeconds: 0,
+            lightSleepSeconds: 600,
+            awakeSeconds: 600,
+            lowestHeartRate: 62,
+            averageHeartRate: 66.0,
+            averageRmssd: 42.0,
+            temperatureDeviation: 0.0,
+            sleepStages: [.awake, .light, .light, .awake]
+        )
+        try await db.saveSleepEpisode(afternoonHeuristic)
+
+        // Also add a slightly longer heuristic row on the same date to verify hardware wins even when heuristic is longer
+        let longHeuristic = SleepEpisodeRecord(
+            sessionId: "heuristic_sleep_\(burstStart - 1_800_000)",
+            startTime: burstStart - 1_800_000,
+            endTime: burstEnd + 1_800_000,
+            durationSeconds: 8 * 3600,
+            efficiencyRatio: 0.96,
+            deepSleepSeconds: 3600,
+            remSleepSeconds: 3600,
+            lightSleepSeconds: 20_400,
+            awakeSeconds: 1200,
+            lowestHeartRate: 51,
+            averageHeartRate: 55.0,
+            averageRmssd: 64.0,
+            temperatureDeviation: 0.05,
+            sleepStages: [.light, .light, .deep, .rem]
+        )
+        try await db.saveSleepEpisode(longHeuristic)
+
+        let latest = try #require(try await db.fetchLatestSleepEpisode(timeZone: utc))
+        #expect(latest.sessionId == burstEpisode.sessionId)
+
+        let forDate = try #require(try await db.fetchSleepEpisode(forDate: "2026-12-22", timeZone: utc))
+        #expect(forDate.sessionId == burstEpisode.sessionId)
+    }
+
+    @Test("Gen 3 0x5A + 0x76 Ring Burst inherits persisted 0x6A averageRespiratoryRate from superseded heuristic across app restarts")
+    func testRingBurstInheritsRespiratoryRateAcrossRestart() async throws {
+        let db = try DatabaseService(inMemory: true)
+
+        let bedtimeStartMs = Self.utcTimestampMs(year: 2026, month: 12, day: 22, hour: 1, minute: 0)
+        let bedtimeStartUnix = UInt32(bedtimeStartMs / 1000)
+        let bedtimeStartDs: UInt32 = 1_000_000
+        let durationSec = 7 * 3600
+        let bedtimeEndDs: UInt32 = bedtimeStartDs + UInt32(durationSec * 10)
+        let noonSummaryDs: UInt32 = bedtimeEndDs + 180_000 // +5h later
+
+        // Session 1: Morning raw sync created heuristic_sleep_ with persisted 0x6A respiratory rate (15.5 brpm)
+        let morningHeuristic = SleepEpisodeRecord(
+            sessionId: "heuristic_sleep_\(bedtimeStartMs)",
+            startTime: bedtimeStartMs,
+            endTime: bedtimeStartMs + Int64(durationSec) * 1000,
+            durationSeconds: durationSec,
+            efficiencyRatio: 0.94,
+            deepSleepSeconds: 5400,
+            remSleepSeconds: 5400,
+            lightSleepSeconds: 12_900,
+            awakeSeconds: 1500,
+            lowestHeartRate: 50,
+            averageHeartRate: 54.0,
+            averageRmssd: 65.0,
+            temperatureDeviation: 0.05,
+            sleepStages: Array(repeating: .light, count: 84),
+            averageRespiratoryRate: 15.5
+        )
+        try await db.saveSleepEpisode(morningHeuristic)
+
+        // Session 2: Fresh SyncCoordinator (simulating app restart -> empty in-memory nocturnalRespiratorySamples!)
+        // receives ONLY 0x42 + 0x76 + 0x5A Ring Burst (no new 0x6A packets).
+        let freshCoordinator = SyncCoordinator(database: db)
+
+        var unixLE = bedtimeStartUnix.littleEndian
+        let timeSyncEvent = RingEvent(
+            tag: 0x42,
+            name: "time_sync",
+            timestampDeciseconds: bedtimeStartDs,
+            rawBody: Data(bytes: &unixLE, count: 4),
+            payload: .timeSync(unixSeconds: bedtimeStartUnix)
+        )
+
+        var bedtimeBody = Data(count: 8)
+        bedtimeBody.withUnsafeMutableBytes { ptr in
+            ptr.storeBytes(of: bedtimeStartDs.littleEndian, toByteOffset: 0, as: UInt32.self)
+            ptr.storeBytes(of: bedtimeEndDs.littleEndian, toByteOffset: 4, as: UInt32.self)
+        }
+        let bedtimeEvent = RingEvent(
+            tag: 0x76,
+            name: "bedtime_period",
+            timestampDeciseconds: noonSummaryDs,
+            rawBody: bedtimeBody,
+            payload: .bedtimePeriod(BedtimePeriod(startRingDeciseconds: bedtimeStartDs, endRingDeciseconds: bedtimeEndDs))
+        )
+
+        var burstEvents: [RingEvent] = [timeSyncEvent, bedtimeEvent]
+        // 16 chunks x 52 x 30s = 832 slots (~6h 56m)
+        for pktIdx in UInt8(0)..<16 {
+            let stages = Array(repeating: SleepStage.light, count: 52)
+            let chunk = SleepPhaseDataChunk(packetIndex: pktIdx, stages30s: stages, trailingPaddingSlots: 0)
+            var body = Data([pktIdx])
+            body.append(Data(repeating: 0x55, count: 13))
+            burstEvents.append(RingEvent(
+                tag: 0x5A,
+                name: "sleep_phase_data",
+                timestampDeciseconds: noonSummaryDs,
+                rawBody: body,
+                payload: .sleepPhaseDataChunk(chunk)
+            ))
+        }
+
+        try await freshCoordinator.processEvents(burstEvents)
+
+        let episodes = try await db.fetchAllSleepEpisodes()
+        #expect(episodes.count == 1)
+        let upgraded = try #require(episodes.first)
+        #expect(upgraded.sessionId == "sleep_\(bedtimeStartMs)")
+        #expect(upgraded.averageRespiratoryRate == 15.5)
+
+        let eval = try #require(try await db.fetchLatestDailyEvaluation())
+        #expect(eval.nocturnalRespiratoryRate == 15.5)
+        #expect(eval.readinessContributors?.respiratoryRateScore == 100)
+    }
 }

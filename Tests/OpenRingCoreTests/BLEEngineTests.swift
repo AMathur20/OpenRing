@@ -1069,6 +1069,48 @@ struct BLEEngineTests {
         try? await Task.sleep(for: .milliseconds(450))
         #expect(cancelRecorder.all().count == 1)
     }
+
+    @Test("0x0D charging byte emits chargingStates (0x01/0x02 -> true, 0x00 -> false) and disconnect resets isRingCharging to false")
+    func testRingChargingStateAndDisconnectReset() async {
+        let engine = BLEEngine(authKey: defaultKey, logger: DiagnosticLogger(capacity: 50))
+        #expect(await engine.isRingCharging == false)
+
+        let streamTask = Task<[Bool], Never> {
+            var collected: [Bool] = []
+            for await charging in engine.chargingStates {
+                collected.append(charging)
+                if collected.count == 5 {
+                    break
+                }
+            }
+            return collected
+        }
+
+        // 1. 0x0D chargingByte = 0x01 (charging) -> true
+        await engine.handleIncomingNotification(data: Packet(tag: 0x0D, payload: Data([85, 0x01])).encode())
+        #expect(await engine.isRingCharging == true)
+
+        // 2. 0x0D chargingByte = 0x00 (discharging) -> false
+        await engine.handleIncomingNotification(data: Packet(tag: 0x0D, payload: Data([84, 0x00])).encode())
+        #expect(await engine.isRingCharging == false)
+
+        // 3. 0x0D chargingByte = 0x02 (charged on dock) -> true
+        await engine.handleIncomingNotification(data: Packet(tag: 0x0D, payload: Data([100, 0x02])).encode())
+        #expect(await engine.isRingCharging == true)
+
+        // 4. disconnect() resets isRingCharging -> false
+        await engine.disconnect()
+        #expect(await engine.isRingCharging == false)
+
+        // 5. Re-enter charging then handleDisconnected resets -> false
+        await engine.handleIncomingNotification(data: Packet(tag: 0x0D, payload: Data([90, 0x01])).encode())
+        #expect(await engine.isRingCharging == true)
+        await engine.handleDisconnected(error: CBError(.connectionTimeout))
+        #expect(await engine.isRingCharging == false)
+
+        let events = await streamTask.value
+        #expect(events == [true, false, true, false, true])
+    }
 }
 
 private extension BLEEngine {

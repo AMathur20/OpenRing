@@ -1,10 +1,10 @@
-# OpenRing Roadmap: `v0.5` → `v1.0` (and `v2.0` / `v3.0`)
+# OpenRing Roadmap: `v0.5.5` → `v1.0` (and `v2.0` / `v3.0`)
 
-This roadmap synthesizes every requirement, bug, architectural gap, and release gate across `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`/`OpenRingApp`, `OpenRing.xcodeproj`, and the project docs ([`Implementation Plan.md`](Implementation%20Plan.md), [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md), [`Decisions Log.md`](Decisions%20Log.md), [`RELEASE_v0.5.md`](releases/RELEASE_v0.5.md), [`RELEASE_v0.4.md`](releases/RELEASE_v0.4.md)).
+This roadmap synthesizes every requirement, bug, architectural gap, and release gate across `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`/`OpenRingApp`, `OpenRing.xcodeproj`, and the project docs ([`Implementation Plan.md`](Implementation%20Plan.md), [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md), [`Decisions Log.md`](Decisions%20Log.md), [`RELEASE_v0.5.5.md`](releases/RELEASE_v0.5.5.md), [`RELEASE_v0.5.md`](releases/RELEASE_v0.5.md)).
 
 > [!TIP]
-> **Current Release (`v0.5` / `0.5.0`, build `10`, `DEC-026`) & Next Up (`v1.0` Production Sideload Release):**
-> **[`v0.5`](https://github.com/AMathur20/OpenRing/releases/tag/v0.5)** adds live on-device Edge AI performance & memory profiling (`phys_footprint`, TTFT, tok/s, `< 5 s` indicator on Recovery & Settings), pre-night `priorEvaluation` EMA prompt alignment, `0x6A` nocturnal respiratory rate wired into Readiness Body Balance (`v5_respiratory_rate`), six structural firmware decoders (`0x49`/`0x4C`/`0x4F`/`0x44`/`0x6F`/`0x70`), persistent `0x42` clock-anchor survival across restarts, hardened `PacketReassemblyEngine` (`4096 B` cap) & `0x25`-gated provisioning, and a dedicated `AboutOpenRingView` sub-page — verified with **167/167 Swift Testing tests across 9 suites (`71/10/40/18/28`)** + **58/58 `TestRunner` tests** (0 errors, 0 warnings on **both** Apple CLT Swift `6.1.2` / Xcode 16 and Xcode 27.3 / Swift `6.4.4`). **Next up is `v1.0` (Phase 8): Production Sideload Release** (background `willRestoreState` BLE sync, native `completeUnlessOpen` SQLite encryption, `AppIcon`, `increased-memory-limit` entitlement, and formal zero-egress audit).
+> **Current Release (`v0.5.5` / `0.5.5`, build `11`) & Next Up (`v1.0` Production Sideload Release):**
+> **[`v0.5.5`](https://github.com/AMathur20/OpenRing/releases/tag/v0.5.5)** hardens Sleep/Readiness stability (`≥ 3h` primary & Ring Burst priority, `< 15m`/all-awake heuristic rejection, cross-restart `0x6A` respiratory rate inheritance, `v5` launch auto-clean, atomic flicker-free `SleepViewModel`, smooth hypnogram scrubbing, zero-flash bars, clean `Ring Burst` pill), adds live **Ring Charging (`0x0D`)** indicators across Readiness & Settings, and replaces the static Edge AI engine status with an **Active Model** dropdown selector — verified with **174/174 Swift Testing tests across 9 suites (`72/10/43/18/31`)** + **58/58 `TestRunner` tests** (0 errors, 0 warnings on **both** Apple CLT Swift `6.1.2` / Xcode 16 and Xcode 27.3 / Swift `6.4.4`). **Next up is `v1.0` (Phase 8): Production Sideload Release** (background `willRestoreState` BLE sync, native `completeUnlessOpen` SQLite encryption, `AppIcon`, `increased-memory-limit` entitlement, and formal zero-egress audit).
 
 ---
 
@@ -12,9 +12,9 @@ This roadmap synthesizes every requirement, bug, architectural gap, and release 
 
 ```mermaid
 flowchart LR
-    V033["v0.3.3 (1eaf8f8)"] --> V04["v0.4 (9edc38d)"]
-    V04 --> V05["v0.5 Current Release (DEC-026)"]
-    V05 --> V10["v1.0 Production Sideload Release (Next)"]
+    V04["v0.4 (9edc38d)"] --> V05["v0.5 (2156f87)"]
+    V05 --> V055["v0.5.5 Current Release (Stability & UX)"]
+    V055 --> V10["v1.0 Production Sideload Release (Next)"]
     V10 --> V20["v2.0 Model Updater, Steps & Workouts"]
     V20 --> V30["v3.0 Write to Apple Health (HealthKit)"]
 ```
@@ -129,7 +129,7 @@ flowchart LR
 
 ---
 
-## Phase C.1 — `v0.5`: Edge AI Profiling, Respiratory Rate, Structural Decoders & BLE Hardening (SHIPPED — Current Release `0.5.0`, build `10`, `DEC-026`)
+## Phase C.1 — `v0.5`: Edge AI Profiling, Respiratory Rate, Structural Decoders & BLE Hardening (COMPLETED — `2156f87`, `DEC-026`)
 *Closes pre-`v1.0` profiling, physiological telemetry, decoder coverage, BLE framing/provisioning, and Settings UX items.*
 
 - [x] **Live Edge AI Performance Profiling & Indicator ([`InferencePerformanceMetrics.swift`](../Sources/OpenRingAI/Model/InferencePerformanceMetrics.swift), [`LLMInferenceService.swift`](../Sources/OpenRingAI/Service/LLMInferenceService.swift), [`TypewriterTextCard.swift`](../Sources/OpenRingUI/Components/TypewriterTextCard.swift), [`EdgeAIManagerView.swift`](../Sources/OpenRingUI/Views/EdgeAIManagerView.swift)):**
@@ -145,6 +145,19 @@ flowchart LR
 - [x] **Dedicated `AboutOpenRingView` Settings Sub-Page ([`AboutOpenRingView.swift`](../Sources/OpenRingUI/Views/AboutOpenRingView.swift), [`SettingsView.swift`](../Sources/OpenRingUI/Views/SettingsView.swift)):**
   - Extracted multi-row About OpenRing content into `AboutOpenRingView`, leaving top-level Settings with 5 clean rows (`Ring Connection`, `Edge AI Engine`, `Temperature Units`, `About OpenRing`, `Advanced Options`).
 - [x] **Expanded Verification Gate (`v0.5`):** **167 Swift Testing tests across 9 suites (`71/10/40/18/28`)** + **58 standalone `TestRunner` tests**, 0 errors/0 warnings on both Swift `6.1.2` and Swift `6.4.4`.
+
+---
+
+## Phase C.2 — `v0.5.5`: Sleep/Readiness Stability, Live Ring Charging & Edge AI Model Dropdown (SHIPPED — Current Release `0.5.5`, build `11`)
+- [x] **Readiness & Sleep Data Accuracy ([`SyncCoordinator.swift`](../Sources/OpenRingStorage/SyncCoordinator.swift), [`DatabaseService.swift`](../Sources/OpenRingStorage/DatabaseService.swift), [`OpenRingApp.swift`](../Sources/OpenRingApp/OpenRingApp.swift)):**
+  - Rejected `< 15 min` / all-awake daytime heuristic clusters, prioritized `≥ 3h` primary sleep and hardware **Ring Burst (`sleep_`)** over `heuristic_sleep_` in `fetchLatestSleepEpisode()` & `fetchSleepEpisode(forDate:)`, inherited `0x6A` `averageRespiratoryRate` across app restarts when Ring Burst supersedes heuristic, and bumped `org.openring.rawReprocessVersion = 5` to purge stale fragments losslessly.
+- [x] **Sleep Page UI Stability & Polish ([`SleepViewModel.swift`](../Sources/OpenRingUI/ViewModels/SleepViewModel.swift), [`SleepArchitectureView.swift`](../Sources/OpenRingUI/Views/SleepArchitectureView.swift), [`HypnogramChartView.swift`](../Sources/OpenRingUI/Components/HypnogramChartView.swift), [`ScoreGaugeView.swift`](../Sources/OpenRingUI/Components/ScoreGaugeView.swift), [`MainTabView.swift`](../Sources/OpenRingUI/Views/MainTabView.swift)):**
+  - Made `SleepViewModel` reloads atomic with `loadGeneration` guard & deterministic `HypnogramEpoch` IDs (eliminating 3-phase flicker and olive-green gauge crossfade), fixed `ScoreGaugeView`'s 12 o'clock seam, added scroll-safe horizontal hypnogram scrubbing (`isScrubbing` + `0.25s` cooldown + left-edge pop-back guard) with fixed `28pt` header, replaced 11 `GeometryReader` bars with zero-flash `SleepProgressBarShape` capsules, and removed `"Firmware 0x5A"` clutter from the `Ring Burst` pill.
+- [x] **Live Ring Charging Indicators (`0x0D`, [`BLEEngine.swift`](../Sources/OpenRingCore/Engine/BLEEngine.swift), [`ReadinessDashboardView.swift`](../Sources/OpenRingUI/Views/ReadinessDashboardView.swift), [`SettingsView.swift`](../Sources/OpenRingUI/Views/SettingsView.swift), [`RingConnectionView.swift`](../Sources/OpenRingUI/Views/RingConnectionView.swift)):**
+  - Exposed `BLEEngine.isRingCharging` + `chargingStates` (reset on disconnect) and surfaced emerald `battery.100.bolt` + `XX% · Charging` badges on Readiness, top-level Settings, and Ring Connection.
+- [x] **Edge AI Active Model Dropdown ([`EdgeAIManagerView.swift`](../Sources/OpenRingUI/Views/EdgeAIManagerView.swift)):**
+  - Replaced static `"On-Device Metal GPU"` text with a native menu `Picker` (`Active Model`) switching live across downloaded Qwen3 models and `Simulated AI (Fallback)`, and removed the redundant bottom fallback section.
+- [x] **Expanded Verification Gate (`v0.5.5`):** **174 Swift Testing tests across 9 suites (`72/10/43/18/31`)** + **58 standalone `TestRunner` tests**, 0 errors/0 warnings on both Swift `6.1.2` and Swift `6.4.4`.
 
 ---
 

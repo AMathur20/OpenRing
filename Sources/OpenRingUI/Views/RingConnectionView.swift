@@ -37,13 +37,40 @@ public struct RingConnectionView: View {
 
                 if let battery = viewModel.ringBatteryLevel {
                     HStack {
-                        Image(systemName: batteryIconName(for: battery))
-                            .foregroundColor(battery > 20 ? Theme.optimal : Theme.critical)
+                        Image(systemName: (viewModel.isConnected && viewModel.isRingCharging) ? "battery.100.bolt" : batteryIconName(for: battery))
+                            .foregroundColor((viewModel.isConnected && viewModel.isRingCharging) ? Theme.optimal : (battery > 20 ? Theme.optimal : Theme.critical))
                         Text("Ring Battery")
                         Spacer()
-                        Text("\(battery)%")
-                            .fontWeight(.semibold)
-                            .foregroundColor(.primary)
+                        if viewModel.isConnected && viewModel.isRingCharging {
+                            HStack(spacing: 4) {
+                                Image(systemName: "bolt.fill")
+                                    .font(.caption2)
+                                    .foregroundColor(Theme.optimal)
+                                Text("\(battery)% · Charging")
+                                    .fontWeight(.semibold)
+                                    .foregroundColor(Theme.optimal)
+                                    .lineLimit(1)
+                            }
+                        } else {
+                            Text("\(battery)%")
+                                .fontWeight(.semibold)
+                                .foregroundColor(.primary)
+                        }
+                    }
+                } else if viewModel.isConnected && viewModel.isRingCharging {
+                    HStack {
+                        Image(systemName: "battery.100.bolt")
+                            .foregroundColor(Theme.optimal)
+                        Text("Ring Battery")
+                        Spacer()
+                        HStack(spacing: 4) {
+                            Image(systemName: "bolt.fill")
+                                .font(.caption2)
+                                .foregroundColor(Theme.optimal)
+                            Text("Charging")
+                                .fontWeight(.semibold)
+                                .foregroundColor(Theme.optimal)
+                        }
                     }
                 }
 

@@ -22,6 +22,7 @@ public final class SettingsViewModel: ObservableObject {
     @Published public private(set) var discoveredRings: [DiscoveredRing] = []
     @Published public private(set) var connectedRingName: String?
     @Published public private(set) var ringBatteryLevel: Int?
+    @Published public private(set) var isRingCharging: Bool = false
     @Published public private(set) var firmwareVersion: String?
     @Published public private(set) var isScanning: Bool = false
     @Published public var isSyncing: Bool = false
@@ -340,7 +341,15 @@ public final class SettingsViewModel: ObservableObject {
                 self?.updateSyncStatus(syncStatus)
             }
         }
-        bleObservationTasks = [stateTask, discoveryTask, telemetryTask, syncStatusTask]
+        let chargingTask = Task { [weak self] in
+            let initialCharging = await engine.isRingCharging
+            self?.updateChargingState(initialCharging)
+            for await isCharging in engine.chargingStates {
+                guard !Task.isCancelled else { break }
+                self?.updateChargingState(isCharging)
+            }
+        }
+        bleObservationTasks = [stateTask, discoveryTask, telemetryTask, syncStatusTask, chargingTask]
     }
 
     /// Cancels active BLE stream subscriptions.
@@ -383,6 +392,10 @@ public final class SettingsViewModel: ObservableObject {
         }
     }
 
+    public func updateChargingState(_ isCharging: Bool) {
+        self.isRingCharging = isConnected ? isCharging : false
+    }
+
     public func updateBLEState(_ state: BLEConnectionState, name: String? = nil, battery: Int? = nil) {
         self.bleState = state
         self.isScanning = (state == .scanning)
@@ -391,6 +404,9 @@ public final class SettingsViewModel: ObservableObject {
         }
         if let battery = battery {
             self.ringBatteryLevel = battery
+        }
+        if !isConnected {
+            self.isRingCharging = false
         }
         if state == .disconnected {
             self.isScanning = false

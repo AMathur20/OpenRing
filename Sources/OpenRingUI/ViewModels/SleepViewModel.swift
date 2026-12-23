@@ -96,6 +96,9 @@ public final class SleepViewModel: ObservableObject {
 
     private let database: DatabaseService
     private let diagnosticLogger: DiagnosticLogger
+    private var loadGeneration: Int = 0
+    private var loadedSessionId: String? = nil
+    private var hasExplicitDateSelection: Bool = false
 
     // MARK: - Initialization
 
@@ -108,6 +111,7 @@ public final class SleepViewModel: ObservableObject {
     // MARK: - Date Navigation
 
     public func selectDate(_ dateString: String) async {
+        self.hasExplicitDateSelection = true
         self.selectedDateString = dateString
         if let parsed = Self.parseDateString(dateString) {
             self.selectedDate = parsed
@@ -133,66 +137,156 @@ public final class SleepViewModel: ObservableObject {
 
     // MARK: - Data Loading
 
-    /// Reloads the latest persisted sleep session and rebuilds the hypnogram timeline.
+    /// Reloads the active sleep session (preserving the user's selected date when already viewing one)
+    /// and rebuilds the hypnogram timeline atomically.
     public func refresh() async {
-        await loadLatestSleep()
+        if hasSleepSession || hasExplicitDateSelection {
+            await loadSleep(forDate: selectedDateString, fallbackToLatest: true)
+        } else {
+            await loadLatestSleep()
+        }
     }
 
     public func loadLatestSleep() async {
-        await loadSleep(forDate: nil)
+        self.hasExplicitDateSelection = false
+        await loadSleep(forDate: nil, fallbackToLatest: false)
     }
 
     public func loadSleep(forDate dateString: String?) async {
+        await loadSleep(forDate: dateString, fallbackToLatest: false)
+    }
+
+    private func loadSleep(forDate dateString: String?, fallbackToLatest: Bool) async {
+        loadGeneration &+= 1
+        let generation = loadGeneration
+
         isLoading = true
-        defer { isLoading = false }
+        defer {
+            if loadGeneration == generation {
+                isLoading = false
+            }
+        }
         lastErrorMessage = nil
 
         do {
+            // 1. Perform all SQLite fetches into local state BEFORE mutating any @Published properties.
             let allEpisodes = try await database.fetchAllSleepEpisodes()
             let uniqueDates = Set(allEpisodes.map { episode -> String in
                 let wakeDate = Date(timeIntervalSince1970: Double(episode.endTime) / 1000.0)
                 return Self.formatDateString(wakeDate)
             })
-            self.availableDates = uniqueDates.sorted()
+            let sortedDates = uniqueDates.sorted()
 
-            let resolvedEpisode: SleepEpisodeRecord?
+            var resolvedEpisode: SleepEpisodeRecord?
+            var resolvedExplicitDate: String? = dateString
             if let dateString {
                 resolvedEpisode = try await database.fetchSleepEpisode(forDate: dateString)
+                if resolvedEpisode == nil && fallbackToLatest {
+                    resolvedEpisode = try await database.fetchLatestSleepEpisode()
+                    resolvedExplicitDate = nil
+                }
             } else {
                 resolvedEpisode = try await database.fetchLatestSleepEpisode()
             }
 
             if let episode = resolvedEpisode {
                 let wakeDate = Date(timeIntervalSince1970: Double(episode.endTime) / 1000.0)
-                let wakeDateStr = dateString ?? Self.formatDateString(wakeDate)
-                self.selectedDateString = wakeDateStr
-                self.selectedDate = Self.parseDateString(wakeDateStr) ?? wakeDate
-                applyEpisode(episode)
-                if let evaluation = try? await database.fetchDailyEvaluation(for: wakeDateStr) {
-                    self.sleepContributors = evaluation.sleepContributors
+                let wakeDateStr = resolvedExplicitDate ?? Self.formatDateString(wakeDate)
+                let parsedWakeDate = Self.parseDateString(wakeDateStr) ?? wakeDate
+                let evaluation = try? await database.fetchDailyEvaluation(for: wakeDateStr)
+                let hypnogramResult = await buildHypnogramData(for: episode)
+
+                // Discard stale async completions if a newer load started while awaiting SQLite.
+                guard loadGeneration == generation else { return }
+
+                // Compute final score BEFORE committing so ScoreGaugeView never flashes a transient score/color.
+                let finalScore: Int
+                let finalTitle: String
+                let finalContributors: SleepContributors?
+                if let evaluation {
+                    finalContributors = evaluation.sleepContributors
                     if let contrib = evaluation.sleepContributors {
-                        self.sleepScore = contrib.compositeScore
-                        self.sleepTitle = Theme.sleepTierTitle(for: contrib.compositeScore)
+                        finalScore = contrib.compositeScore
+                        finalTitle = Theme.sleepTierTitle(for: contrib.compositeScore)
                     } else if evaluation.sleepScore > 0 {
-                        self.sleepScore = evaluation.sleepScore
-                        self.sleepTitle = Theme.sleepTierTitle(for: evaluation.sleepScore)
+                        finalScore = evaluation.sleepScore
+                        finalTitle = Theme.sleepTierTitle(for: evaluation.sleepScore)
+                    } else {
+                        let computed = SignalProcessor.computeSleepScore(
+                            durationSeconds: episode.durationSeconds,
+                            efficiencyRatio: episode.efficiencyRatio,
+                            deepSleepSeconds: episode.deepSleepSeconds,
+                            remSleepSeconds: episode.remSleepSeconds
+                        )
+                        finalScore = computed
+                        finalTitle = Theme.sleepTierTitle(for: computed)
                     }
                 } else {
-                    self.sleepContributors = nil
+                    finalContributors = nil
+                    let computed = SignalProcessor.computeSleepScore(
+                        durationSeconds: episode.durationSeconds,
+                        efficiencyRatio: episode.efficiencyRatio,
+                        deepSleepSeconds: episode.deepSleepSeconds,
+                        remSleepSeconds: episode.remSleepSeconds
+                    )
+                    finalScore = computed
+                    finalTitle = Theme.sleepTierTitle(for: computed)
                 }
-                hasSleepSession = true
-                await loadHypnogramData(for: episode)
+
+                // Clear stale chart scrub selection whenever switching episodes or if outside new window.
+                if loadedSessionId != episode.sessionId {
+                    self.selectedEpoch = nil
+                } else if let selected = self.selectedEpoch {
+                    let startSec = Double(episode.startTime) / 1000.0
+                    let endSec = Double(episode.endTime) / 1000.0 + 300.0
+                    let selSec = selected.timestamp.timeIntervalSince1970
+                    if selSec < startSec || selSec > endSec {
+                        self.selectedEpoch = nil
+                    }
+                }
+                self.loadedSessionId = episode.sessionId
+
+                // 2. Single atomic synchronous @MainActor commit (zero multi-frame flicker).
+                self.availableDates = sortedDates
+                self.selectedDateString = wakeDateStr
+                self.selectedDate = parsedWakeDate
+                self.durationSeconds = episode.durationSeconds
+                let hours = episode.durationSeconds / 3600
+                let minutes = (episode.durationSeconds % 3600) / 60
+                self.durationString = "\(hours)h \(minutes)m"
+                self.efficiencyRatio = episode.efficiencyRatio
+                self.efficiencyPercentage = Int(round(episode.efficiencyRatio * 100.0))
+                self.deepSleepSeconds = episode.deepSleepSeconds
+                self.remSleepSeconds = episode.remSleepSeconds
+                self.lightSleepSeconds = episode.lightSleepSeconds
+                self.awakeSeconds = episode.awakeSeconds
+                self.lowestHeartRate = episode.lowestHeartRate
+                self.averageHeartRate = episode.averageHeartRate
+                self.averageRmssd = episode.averageRmssd
+                self.temperatureDeviation = episode.temperatureDeviation
+                self.sleepScore = finalScore
+                self.sleepTitle = finalTitle
+                self.sleepContributors = finalContributors
+                self.hypnogramEpochs = hypnogramResult.epochs
+                self.isUsingHardwareStages = hypnogramResult.isHardware
+                self.hasSleepSession = true
             } else {
-                hasSleepSession = false
-                sleepScore = 0
-                sleepTitle = "Pair Ring to Begin"
-                sleepContributors = nil
-                hypnogramEpochs = []
-                isUsingHardwareStages = false
+                guard loadGeneration == generation else { return }
+                self.selectedEpoch = nil
+                self.loadedSessionId = nil
+                self.availableDates = sortedDates
+                self.hasSleepSession = false
+                self.sleepScore = 0
+                self.sleepTitle = "Pair Ring to Begin"
+                self.sleepContributors = nil
+                self.hypnogramEpochs = []
+                self.isUsingHardwareStages = false
             }
         } catch {
-            hasSleepSession = false
-            lastErrorMessage = "Failed to load sleep data: \(error.localizedDescription)"
+            guard loadGeneration == generation else { return }
+            self.selectedEpoch = nil
+            self.hasSleepSession = false
+            self.lastErrorMessage = "Failed to load sleep data: \(error.localizedDescription)"
             diagnosticLogger.logAsync(.app, level: .error, "SleepViewModel.loadSleep failed: \(error.localizedDescription)")
         }
     }
@@ -227,43 +321,51 @@ public final class SleepViewModel: ObservableObject {
         self.sleepTitle = Theme.sleepTierTitle(for: score)
     }
 
-    private func loadHypnogramData(for episode: SleepEpisodeRecord) async {
+    private func buildHypnogramData(for episode: SleepEpisodeRecord) async -> (epochs: [HypnogramEpoch], isHardware: Bool) {
         // Render persisted 5-minute (300s) sleep stages directly when available.
         // Mark hardware status strictly from sessionId so Gen 3 synthesized heuristic sessions are labeled honestly.
         if let persistedStages = episode.sleepStages, !persistedStages.isEmpty {
             let startSeconds = Double(episode.startTime) / 1000.0
             let epochs = persistedStages.enumerated().map { index, stage in
                 let timestamp = Date(timeIntervalSince1970: startSeconds + Double(index) * 300.0)
-                return HypnogramEpoch(timestamp: timestamp, stage: stage)
+                return HypnogramEpoch(
+                    id: "\(episode.sessionId)-\(index)",
+                    timestamp: timestamp,
+                    stage: stage
+                )
             }
-            self.hypnogramEpochs = epochs
-            self.isUsingHardwareStages = !episode.sessionId.hasPrefix("heuristic_sleep_")
-            return
+            return (epochs, !episode.sessionId.hasPrefix("heuristic_sleep_"))
         }
 
         // Fallback: heuristic stage classification when hardware sleep stages are absent/empty.
-        self.isUsingHardwareStages = false
         do {
             let samples = try await database.fetchBiometrics(
                 from: episode.startTime,
                 to: episode.endTime
             )
 
+            let baselineRhr = episode.averageHeartRate > 0 ? episode.averageHeartRate : 60.0
             var epochs: [HypnogramEpoch] = []
             epochs.reserveCapacity(samples.count)
-            for sample in samples {
+            for (index, sample) in samples.enumerated() {
                 let date = Date(timeIntervalSince1970: Double(sample.timestamp) / 1000.0)
                 let stage = SignalProcessor.classifySleepStageHeuristic(
                     heartRateBpm: sample.heartRateBpm,
-                    baselineRhr: averageHeartRate > 0 ? averageHeartRate : 60.0,
+                    baselineRhr: baselineRhr,
                     motionIntensity: sample.motionIntensity
                 )
-                epochs.append(HypnogramEpoch(timestamp: date, stage: stage))
+                epochs.append(
+                    HypnogramEpoch(
+                        id: "\(episode.sessionId)-fallback-\(sample.timestamp)-\(index)",
+                        timestamp: date,
+                        stage: stage
+                    )
+                )
             }
-            self.hypnogramEpochs = epochs
+            return (epochs, false)
         } catch {
-            self.hypnogramEpochs = []
-            diagnosticLogger.logAsync(.app, level: .warning, "SleepViewModel.loadHypnogramData fallback query failed: \(error.localizedDescription)")
+            diagnosticLogger.logAsync(.app, level: .warning, "SleepViewModel.buildHypnogramData fallback query failed: \(error.localizedDescription)")
+            return ([], false)
         }
     }
 

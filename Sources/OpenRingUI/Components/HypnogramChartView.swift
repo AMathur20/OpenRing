@@ -2,19 +2,19 @@ import SwiftUI
 import Charts
 import OpenRingCore
 
-/// Formatted epoch for interactive hypnogram visualization.
+/// Formatted epoch for interactive hypnogram visualization with deterministic identity across reloads.
 public struct HypnogramEpoch: Identifiable, Sendable, Equatable {
-    public let id: UUID
+    public let id: String
     public let timestamp: Date
     public let stage: SleepStage
     public let stageIndex: Int
     
     public init(
-        id: UUID = UUID(),
+        id: String? = nil,
         timestamp: Date,
         stage: SleepStage
     ) {
-        self.id = id
+        self.id = id ?? "\(Int64((timestamp.timeIntervalSince1970 * 1000.0).rounded()))-\(stage.rawValue)"
         self.timestamp = timestamp
         self.stage = stage
         switch stage {
@@ -47,12 +47,25 @@ public struct HypnogramEpoch: Identifiable, Sendable, Equatable {
 
 /// 60 FPS interactive hypnogram chart rendering nocturnal sleep stages with time scrubbing (DEC-018).
 public struct HypnogramChartView: View {
+    private enum DragAxis {
+        case undecided
+        case horizontal
+        case vertical
+    }
+
     public let epochs: [HypnogramEpoch]
     @Binding public var selectedEpoch: HypnogramEpoch?
+    @Binding public var isScrubbing: Bool
+    @State private var dragAxis: DragAxis = .undecided
     
-    public init(epochs: [HypnogramEpoch], selectedEpoch: Binding<HypnogramEpoch?> = .constant(nil)) {
+    public init(
+        epochs: [HypnogramEpoch],
+        selectedEpoch: Binding<HypnogramEpoch?> = .constant(nil),
+        isScrubbing: Binding<Bool> = .constant(false)
+    ) {
         self.epochs = epochs
         self._selectedEpoch = selectedEpoch
+        self._isScrubbing = isScrubbing
     }
     
     public var body: some View {
@@ -85,11 +98,12 @@ public struct HypnogramChartView: View {
                     .background(Theme.tertiaryBackground)
                     .cornerRadius(8)
                 } else {
-                    Text("Touch to inspect")
+                    Text("Swipe horizontally to inspect")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
             }
+            .frame(minHeight: 28)
             
             if epochs.isEmpty {
                 // Empty state
@@ -158,19 +172,37 @@ public struct HypnogramChartView: View {
                         Rectangle()
                             .fill(Color.clear)
                             .contentShape(Rectangle())
-                            .gesture(
-                                DragGesture(minimumDistance: 0)
+                            .simultaneousGesture(
+                                DragGesture(minimumDistance: 10, coordinateSpace: .local)
                                     .onChanged { value in
+                                        if dragAxis == .undecided {
+                                            let dx = abs(value.translation.width)
+                                            let dy = abs(value.translation.height)
+                                            if dx >= dy {
+                                                dragAxis = .horizontal
+                                                isScrubbing = true
+                                            } else {
+                                                dragAxis = .vertical
+                                                return
+                                            }
+                                        }
+                                        guard dragAxis == .horizontal else { return }
+                                        isScrubbing = true
                                         if let frame = proxy.plotFrame {
-                                            let currentX = value.location.x - geometry[frame].origin.x
-                                            guard currentX >= 0, currentX <= proxy.plotSize.width else { return }
-                                            if let date: Date = proxy.value(atX: currentX) {
+                                            let rawX = value.location.x - geometry[frame].origin.x
+                                            let clampedX = min(max(rawX, 0), proxy.plotSize.width)
+                                            if let date: Date = proxy.value(atX: clampedX) {
                                                 selectedEpoch = findNearestEpoch(to: date)
                                             }
                                         }
                                     }
                                     .onEnded { _ in
-                                        selectedEpoch = nil
+                                        let wasHorizontal = (dragAxis == .horizontal)
+                                        dragAxis = .undecided
+                                        if wasHorizontal {
+                                            selectedEpoch = nil
+                                            isScrubbing = false
+                                        }
                                     }
                             )
                     }

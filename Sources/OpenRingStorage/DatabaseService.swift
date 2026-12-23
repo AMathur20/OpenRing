@@ -977,7 +977,9 @@ public actor DatabaseService {
             SELECT \(Self.sleepEpisodeSelectColumns)
             FROM \(SleepEpisodeRecord.databaseTableName)
             WHERE endTime >= ? AND endTime < ?
-            ORDER BY durationSeconds DESC, endTime DESC
+            ORDER BY CASE WHEN sessionId LIKE 'heuristic_sleep_%' THEN 1 ELSE 0 END ASC,
+                     durationSeconds DESC,
+                     endTime DESC
             LIMIT 1;
         """
         var stmt: OpaquePointer?
@@ -1147,31 +1149,66 @@ public actor DatabaseService {
         return Self.decodeSleepEpisode(from: stmt)
     }
 
-    /// Queries the most recent sleep episode record by endTime.
-    public func fetchLatestSleepEpisode() throws -> SleepEpisodeRecord? {
+    /// Queries the most recent primary sleep episode (`durationSeconds >= 10800` / 3h),
+    /// preferring hardware (`sleep_`) over heuristic (`heuristic_sleep_`) on that wake date.
+    /// Falls back to hardware-first longest/newest episode only when no `>= 3h` episode exists.
+    public func fetchLatestSleepEpisode(timeZone: TimeZone = .current) throws -> SleepEpisodeRecord? {
         guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
-        let sql = """
+
+        let primarySql = """
             SELECT \(Self.sleepEpisodeSelectColumns)
             FROM \(SleepEpisodeRecord.databaseTableName)
+            WHERE durationSeconds >= 10800
             ORDER BY endTime DESC
             LIMIT 1;
         """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+        var primaryStmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, primarySql, -1, &primaryStmt, nil) == SQLITE_OK else {
             let msg = String(cString: sqlite3_errmsg(db))
             logger.logAsync(.database, level: .error, "fetchLatestSleepEpisode prepare failed: \(msg)")
             throw DatabaseError.prepareFailed(msg)
         }
-        defer { sqlite3_finalize(stmt) }
+        defer { sqlite3_finalize(primaryStmt) }
 
-        let rc = sqlite3_step(stmt)
-        if rc == SQLITE_DONE { return nil }
-        guard rc == SQLITE_ROW else {
+        let primaryRc = sqlite3_step(primaryStmt)
+        if primaryRc == SQLITE_ROW {
+            let latestPrimary = Self.decodeSleepEpisode(from: primaryStmt)
+            let wakeDate = DailyEvaluationEngine.calculateWakeDate(forEndTimeMs: latestPrimary.endTime, timeZone: timeZone)
+            if let bestForWakeDate = try fetchSleepEpisode(forDate: wakeDate, timeZone: timeZone),
+               bestForWakeDate.durationSeconds >= 10800 {
+                return bestForWakeDate
+            }
+            return latestPrimary
+        } else if primaryRc != SQLITE_DONE {
             let msg = String(cString: sqlite3_errmsg(db))
-            logger.logAsync(.database, level: .error, "fetchLatestSleepEpisode step failed (rc=\(rc)): \(msg)")
+            logger.logAsync(.database, level: .error, "fetchLatestSleepEpisode step failed (rc=\(primaryRc)): \(msg)")
             throw DatabaseError.queryFailed(msg)
         }
-        return Self.decodeSleepEpisode(from: stmt)
+
+        let fallbackSql = """
+            SELECT \(Self.sleepEpisodeSelectColumns)
+            FROM \(SleepEpisodeRecord.databaseTableName)
+            ORDER BY CASE WHEN sessionId LIKE 'heuristic_sleep_%' THEN 1 ELSE 0 END ASC,
+                     durationSeconds DESC,
+                     endTime DESC
+            LIMIT 1;
+        """
+        var fallbackStmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, fallbackSql, -1, &fallbackStmt, nil) == SQLITE_OK else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchLatestSleepEpisode fallback prepare failed: \(msg)")
+            throw DatabaseError.prepareFailed(msg)
+        }
+        defer { sqlite3_finalize(fallbackStmt) }
+
+        let fallbackRc = sqlite3_step(fallbackStmt)
+        if fallbackRc == SQLITE_DONE { return nil }
+        guard fallbackRc == SQLITE_ROW else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchLatestSleepEpisode fallback step failed (rc=\(fallbackRc)): \(msg)")
+            throw DatabaseError.queryFailed(msg)
+        }
+        return Self.decodeSleepEpisode(from: fallbackStmt)
     }
 
     // MARK: - Raw Event Tag Inspector Queries

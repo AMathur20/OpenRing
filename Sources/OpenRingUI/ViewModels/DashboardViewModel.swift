@@ -85,6 +85,7 @@ public final class DashboardViewModel: ObservableObject {
 
     @Published public private(set) var bleState: BLEConnectionState = .disconnected
     @Published public private(set) var ringBattery: Int?
+    @Published public private(set) var isRingCharging: Bool = false
     @Published public var isSyncing: Bool = false
     @Published public var syncProgressText: String? = nil
     @Published public private(set) var isLoading: Bool = false
@@ -271,7 +272,15 @@ public final class DashboardViewModel: ObservableObject {
                 self?.updateSyncStatus(syncStatus)
             }
         }
-        bleObservationTasks = [stateTask, telemetryTask, syncStatusTask]
+        let chargingTask = Task { [weak self] in
+            let initialCharging = await engine.isRingCharging
+            self?.updateChargingState(initialCharging)
+            for await isCharging in engine.chargingStates {
+                guard !Task.isCancelled else { break }
+                self?.updateChargingState(isCharging)
+            }
+        }
+        bleObservationTasks = [stateTask, telemetryTask, syncStatusTask, chargingTask]
     }
 
     /// Cancels active BLE stream subscriptions.
@@ -519,10 +528,17 @@ public final class DashboardViewModel: ObservableObject {
         if let battery = battery {
             self.ringBattery = battery
         }
+        if !isConnected {
+            self.isRingCharging = false
+        }
         if state == .disconnected {
             self.isSyncing = false
             self.syncProgressText = nil
         }
+    }
+
+    public func updateChargingState(_ isCharging: Bool) {
+        self.isRingCharging = isConnected ? isCharging : false
     }
 
     public func updateTelemetry(_ telemetry: RingTelemetry) {

@@ -43,21 +43,23 @@ public struct ScoreGaugeView: View {
                         scoreColor.opacity(0.18),
                         style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
                     )
+                    .animation(nil, value: scoreColor)
                 
-                // Progress Arc
+                // Progress Arc (0°...360° aligned with -90° rotation so gradient seam sits cleanly at 12 o'clock)
                 Circle()
                     .trim(from: 0.0, to: CGFloat(targetProgress))
                     .stroke(
                         AngularGradient(
                             gradient: Gradient(colors: [scoreColor.opacity(0.8), scoreColor]),
                             center: .center,
-                            startAngle: .degrees(-90),
-                            endAngle: .degrees(270)
+                            startAngle: .degrees(0),
+                            endAngle: .degrees(360)
                         ),
                         style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
                     )
                     .rotationEffect(.degrees(-90))
-                    .animation(.easeOut(duration: 0.8), value: targetProgress)
+                    .animation(nil, value: scoreColor)
+                    .animation(.easeOut(duration: 0.65), value: targetProgress)
                 
                 // Central Score Typography
                 VStack(spacing: 4) {

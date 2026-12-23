@@ -2,7 +2,7 @@ import SwiftUI
 import OpenRingCore
 import OpenRingStorage
 
-/// Tab 4: Decluttered Settings view (DEC-021, v0.5) with 5 compact top-level sections:
+/// Tab 4: Decluttered Settings view (DEC-021, v0.5.5) with 5 compact top-level sections:
 /// My Oura Ring, Edge AI Engine, Preferences, About OpenRing, and Advanced Options.
 public struct SettingsView: View {
     @ObservedObject public var viewModel: SettingsViewModel
@@ -41,6 +41,17 @@ public struct SettingsView: View {
                             if viewModel.isSyncing {
                                 ProgressView()
                                     .scaleEffect(0.75)
+                            } else if viewModel.isConnected && viewModel.isRingCharging {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "battery.100.bolt")
+                                        .foregroundColor(Theme.optimal)
+                                    Text(viewModel.ringBatteryLevel.map { "\($0)% · Charging" } ?? "Charging")
+                                        .font(.caption)
+                                        .fontWeight(.semibold)
+                                        .foregroundColor(Theme.optimal)
+                                        .lineLimit(1)
+                                }
+                                .fixedSize()
                             } else if let battery = viewModel.ringBatteryLevel {
                                 HStack(spacing: 4) {
                                     Image(systemName: batteryIconName(for: battery))

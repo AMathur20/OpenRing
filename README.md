@@ -5,16 +5,16 @@
 OpenRing restores device sovereignty by establishing an offline BLE bridge directly between your Oura Ring’s flash memory and your iPhone. It bypasses cloud accounts and recurring subscription paywalls — running natively in Swift 6 & SwiftUI with local SQLite WAL persistence, deterministic digital signal processing (DSP), and real on-device Metal GPU Edge AI coaching with zero biometric egress.
 
 > [!NOTE]
-> **Current Release ([`v0.5`](https://github.com/AMathur20/OpenRing/releases/tag/v0.5) / `0.5.0`, build `10`):** Adds live on-device Edge AI performance & memory profiling (`phys_footprint`, TTFT, tok/s, `< 5 s` indicator on Recovery & Settings), pre-night `priorEvaluation` EMA prompt alignment, `0x6A` nocturnal respiratory rate wired into Readiness Body Balance (`v5_respiratory_rate`), six structural firmware decoders (`0x49`/`0x4C`/`0x4F`/`0x44`/`0x6F`/`0x70`), persistent `0x42` clock-anchor survival, hardened `PacketReassemblyEngine` (`4096 B` cap) & `0x25`-gated provisioning, and a dedicated `AboutOpenRingView` sub-page (`DEC-026`). Verified with **167 Swift Testing tests (`71/10/40/18/28`) + 58 `TestRunner` tests** (0 warnings on Swift `6.1.2` & `6.4.4`). **No `.gguf` download is required to build or run.** See [`docs/releases/RELEASE_v0.5.md`](docs/releases/RELEASE_v0.5.md).
+> **Current Release ([`v0.5.5`](https://github.com/AMathur20/OpenRing/releases/tag/v0.5.5) / `0.5.5`, build `11`):** Hardens Sleep/Readiness accuracy (`≥ 3h` primary & Ring Burst priority, `< 15m`/all-awake heuristic rejection, cross-restart `0x6A` respiratory rate inheritance, `v5` launch auto-clean) and Sleep page stability (atomic `SleepViewModel`, smooth scroll-safe hypnogram scrubbing, zero-flash bars, clean `Ring Burst` pill), adds live **Ring Charging (`0x0D`)** indicators on Readiness & Settings, and introduces an **Active Model** dropdown selector in `EdgeAIManagerView`. Verified with **174 Swift Testing tests (`72/10/43/18/31`) + 58 `TestRunner` tests** (0 warnings on Swift `6.1.2` & `6.4.4`). **No `.gguf` download is required to build or run.** See [`docs/releases/RELEASE_v0.5.5.md`](docs/releases/RELEASE_v0.5.5.md).
 
 ---
 
 ## Core Highlights
 
 * **Zero-Telemetry Biometric Air-Gap:** Zero analytics, cloud accounts, or biometric network egress ever (`DEC-006` amended by `DEC-021`). The sole network capability is the explicit, user-triggered HTTPS `.gguf` model download with pinned SHA-256 verification.
-* **Real On-Device Metal GPU Edge AI (`llama.cpp` `b13556` + Qwen3):** Run Apache 2.0 **Qwen3 1.7B** (`~1.11 GB`, 4–6 GB RAM) or **Qwen3 4B** (`~2.50 GB`, 8 GB+ RAM) 100% offline on Apple Metal GPU with live latency/memory telemetry, foreground-only Jetsam protection (`DEC-007`), pre-night EMA prompt accuracy, and zero-restart `MockInferenceBackend` fallback (`DEC-025`, `DEC-026`).
-* **Direct Gen 3 BLE Protocol & Lossless SQLite WAL Storage:** Native CoreBluetooth (`0x98ED`), AES-128-ECB-PKCS#7 auth persisted in Keychain, `0x25`-gated provisioning, bounded `4096 B` TLV reassembly, `bytesLeft`-driven incremental sync (`autoSyncOnConnect`, foreground auto-reconnect), persistent `0x42` clock anchor, lossless `raw_ingestion_log` archival (`v1`–`v5` WAL), Gen 3 `0x5A`+`0x76` hardware hypnograms, structural `0x49`/`0x4C`/`0x4F`/`0x58`/`0x44`/`0x6F`/`0x70` decoders, `0x6A` nocturnal respiratory rate, and **`DEC-024`** 7-contributor Sleep & 3-pillar dual-window (14d/60d) Readiness scoring.
-* **Native 4-Tab SwiftUI Experience (with Horizontal Swipe Navigation):** **Readiness** (`ScoreTier` & `Raw Sensors`/`Ring Burst` pills, `Readiness Contributors`, Live Daytime Vitals, interactive 7d/14d/30d trends), **Sleep** (60 FPS floating `RectangleMark` hypnogram, all-4-stage `%` breakdown & `Sleep Contributors`), **Recovery** (decluttered `Metal GPU · Offline` streaming coaching rendered into icon-headed sections + live performance/memory strip), and **Settings** (5 crisp rows: `RingConnectionView`, `EdgeAIManagerView`, `Temperature Units`, `AboutOpenRingView`, `AdvancedSettingsView`).
+* **Real On-Device Metal GPU Edge AI (`llama.cpp` `b13556` + Qwen3):** Run Apache 2.0 **Qwen3 1.7B** (`~1.11 GB`, 4–6 GB RAM) or **Qwen3 4B** (`~2.50 GB`, 8 GB+ RAM) 100% offline on Apple Metal GPU with live latency/memory telemetry, foreground-only Jetsam protection (`DEC-007`), pre-night EMA prompt accuracy, and a live **Active Model** dropdown with automatic `MockInferenceBackend` fallback (`DEC-025`, `DEC-026`).
+* **Direct Gen 3 BLE Protocol & Lossless SQLite WAL Storage:** Native CoreBluetooth (`0x98ED`), AES-128-ECB-PKCS#7 auth persisted in Keychain, `0x25`-gated provisioning, live `0x0D` charging telemetry, bounded `4096 B` TLV reassembly, `bytesLeft`-driven incremental sync (`autoSyncOnConnect`, foreground auto-reconnect), persistent `0x42` clock anchor, lossless `raw_ingestion_log` archival (`v1`–`v5` WAL), Gen 3 `0x5A`+`0x76` hardware hypnograms, structural `0x49`/`0x4C`/`0x4F`/`0x58`/`0x44`/`0x6F`/`0x70` decoders, `0x6A` nocturnal respiratory rate, and **`DEC-024`** 7-contributor Sleep & 3-pillar dual-window (14d/60d) Readiness scoring.
+* **Native 4-Tab SwiftUI Experience (with Horizontal Swipe Navigation):** **Readiness** (`ScoreTier`, `Raw Sensors`/`Ring Burst` & live Charging pills, `Readiness Contributors`, Live Daytime Vitals, interactive 7d/14d/30d trends), **Sleep** (flicker-free atomic hypnogram with scroll-safe scrubbing, all-4-stage `%` breakdown & `Sleep Contributors`), **Recovery** (decluttered `Metal GPU · Offline` streaming coaching rendered into icon-headed sections + live performance/memory strip), and **Settings** (5 crisp rows: `RingConnectionView`, `EdgeAIManagerView`, `Temperature Units`, `AboutOpenRingView`, `AdvancedSettingsView`).
 
 ---
 
@@ -22,8 +22,8 @@ OpenRing restores device sovereignty by establishing an offline BLE bridge direc
 
 | Milestone | Status | Focus |
 | :--- | :--- | :--- |
-| **`v0.1` – `v0.4`** | Completed | Core BLE/Crypto, Gen 3 fast sync, SQLite WAL `v1`–`v4`, `0x5A`+`0x76` hypnograms, `DEC-024` scoring, UI polish, and Phase 6B real `llama.cpp` (`b13556`) Metal GPU + Qwen3-1.7B/4B downloader |
-| **`v0.5`** | **Current Release** | Live Edge AI RSS/latency profiling, pre-night EMA prompt alignment, `0x6A` respiratory rate (`v5`), structural decoders (`0x49`/`0x4C`/`0x4F`/`0x44`/`0x6F`/`0x70`), persistent `0x42` anchor, BLE framing/`0x25` hardening & `AboutOpenRingView` (`DEC-026`) |
+| **`v0.1` – `v0.5`** | Completed | Core BLE/Crypto, Gen 3 fast sync, SQLite WAL `v1`–`v5`, `0x5A`+`0x76` hypnograms, `DEC-024` scoring, Phase 6B `llama.cpp` (`b13556`) Metal GPU + Qwen3-1.7B/4B, Edge AI profiling, `0x6A` respiratory rate & structural decoders |
+| **`v0.5.5`** | **Current Release** | Sleep/Readiness stability (`≥ 3h` primary & Ring Burst priority, atomic `SleepViewModel`, smooth scrubbing, cross-restart `0x6A` inheritance), live `0x0D` Ring Charging badges & Edge AI Active Model dropdown |
 | **`v1.0`** | Planned *(Next)* | Background `willRestoreState` BLE sync, native `completeUnlessOpen` SQLite encryption, `AppIcon`, `increased-memory-limit` entitlement & sideload release |
 | **`v2.0` / `v3.0`** | Future | Opt-in model updater, custom GGUF import, Daily Steps Counter, Workouts, iPad/macOS & Android (`v2.0`); opt-in Write to Apple Health (`v3.0`) |
 
@@ -35,7 +35,7 @@ See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the full milestone tracker and rele
 
 ### Prerequisites
 * macOS 14.0+ with Swift 6.0+ (Xcode 16+ / Swift `6.1.2` or Xcode 27.3 / Swift `6.4.4`)
-* **No `.gguf` model download required** to build or launch `v0.5` (download Qwen3 anytime inside **Settings → Edge AI Engine**).
+* **No `.gguf` model download required** to build or launch `v0.5.5` (download Qwen3 anytime inside **Settings → Edge AI Engine**).
 
 ### Run on iPhone (Xcode)
 1. Open [`OpenRing.xcodeproj`](OpenRing.xcodeproj) in Xcode *(SwiftPM resolves the official `llama.xcframework` `b13556` `ios-arm64` + `macos-arm64_x86_64` binary automatically)*.
@@ -52,12 +52,12 @@ For full dual-toolchain CLI verification, the 58-test standalone `TestRunner`, `
 
 ## Documentation
 
-* [**`docs/releases/RELEASE_v0.5.md`**](docs/releases/RELEASE_v0.5.md) — Current `v0.5` release notes *(earlier releases in [`docs/releases/`](docs/releases))*
-* [**`docs/ROADMAP.md`**](docs/ROADMAP.md) — Live `v0.5 → v1.0 → v2.0 → v3.0` milestone tracker
-* [**`docs/TESTING.md`**](docs/TESTING.md) — Automated test suites (`167 + 58`), `MockRunner`, local verification, and physical iPhone + Gen 3 pairing runbook
+* [**`docs/releases/RELEASE_v0.5.5.md`**](docs/releases/RELEASE_v0.5.5.md) — Current `v0.5.5` release notes *(earlier releases in [`docs/releases/`](docs/releases))*
+* [**`docs/ROADMAP.md`**](docs/ROADMAP.md) — Live `v0.5.5 → v1.0 → v2.0 → v3.0` milestone tracker
+* [**`docs/TESTING.md`**](docs/TESTING.md) — Automated test suites (`174 + 58`), `MockRunner`, local verification, and physical iPhone + Gen 3 pairing runbook
 * [**`docs/Math_Logic.md`**](docs/Math_Logic.md) — Shipped `DEC-024` / `DEC-026` scoring formulas (incl. `0x6A` respiratory rate) & legacy `v0.3.1.1` reference
 * [**`docs/Decisions Log.md`**](docs/Decisions%20Log.md) — Architecture Decision Records (`DEC-001` – `DEC-026`)
-* [**`docs/Implementation Plan.md`**](docs/Implementation%20Plan.md) — Detailed phased execution plan and completed tracks through `v0.5`
+* [**`docs/Implementation Plan.md`**](docs/Implementation%20Plan.md) — Detailed phased execution plan and completed tracks through `v0.5.5`
 * [**`docs/OpenRing App Engineering Docs.md`**](docs/OpenRing%20App%20Engineering%20Docs.md) — Unified PRD, Technical Design Document, and Gen 3 BLE tag catalog
 
 ---

@@ -173,7 +173,24 @@ public struct ReadinessDashboardView: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
 
-            if let battery = viewModel.batteryPercent {
+            if viewModel.isConnected && viewModel.isRingCharging {
+                HStack(spacing: 3) {
+                    Image(systemName: viewModel.batteryPercent != nil ? "battery.100.bolt" : "bolt.fill")
+                        .font(.caption2)
+                        .foregroundColor(Theme.optimal)
+                    Text(viewModel.batteryPercent.map { "\($0)% · Charging" } ?? "Charging")
+                        .font(.caption2)
+                        .fontWeight(.semibold)
+                        .foregroundColor(Theme.optimal)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(Theme.optimal.opacity(0.14))
+                .cornerRadius(6)
+                .fixedSize()
+                .accessibilityLabel(viewModel.batteryPercent.map { "Battery \($0) percent, Charging" } ?? "Ring Charging")
+            } else if let battery = viewModel.batteryPercent {
                 HStack(spacing: 3) {
                     Image(systemName: batteryIcon(for: battery))
                         .font(.caption2)
@@ -649,6 +666,9 @@ public struct ReadinessDashboardView: View {
         var parts = [bleStatusTitle]
         if let battery = viewModel.batteryPercent {
             parts.append("Battery \(battery) percent")
+        }
+        if viewModel.isConnected && viewModel.isRingCharging {
+            parts.append("Charging")
         }
         if let progress = viewModel.syncProgressText {
             parts.append(progress)

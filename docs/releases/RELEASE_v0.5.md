@@ -1,5 +1,8 @@
 # OpenRing `v0.5` (`0.5.0`) Release Notes
 
+> [!NOTE]
+> Superseded by **[`v0.5.5`](RELEASE_v0.5.5.md)** (`0.5.5`, build `11`), which fixes Sleep/Readiness stability (`≥ 3h` primary & Ring Burst priority, rejecting `< 15m`/all-awake heuristic fragments, `0x6A` respiratory rate inheritance across restarts, atomic `SleepViewModel`, smooth hypnogram scrubbing & zero-flash bars, clean Ring Burst pill), adds live Ring Charging indicators (`0x0D`) on Readiness & Settings, and adds the Edge AI Active Model dropdown selector. The historical `v0.5` release notes are preserved below.
+
 **Release Version:** `v0.5` (`0.5.0`, build `10`)  
 **Release Tag:** [`v0.5`](https://github.com/AMathur20/OpenRing/releases/tag/v0.5)  
 **Builds On:** [`v0.4`](RELEASE_v0.4.md) (`9edc38d`), [`v0.3.3`](RELEASE_v0.3.3.md) (`1eaf8f8`), [`v0.3.2`](RELEASE_v0.3.2.md) (`8e1ca28`), [`v0.3.1.1`](RELEASE_v0.3.1.1.md) (`88c3a95`), [`v0.3.1`](RELEASE_v0.3.1.md) (`36ab9d4`), [`v0.3`](RELEASE_v0.3.md) (`689b76c`), [`v0.2-testable`](RELEASE_v0.2.md) (`e3f3a7a`), & [`v0.1-testable`](RELEASE_v0.1.md) (`c3b9226`)  

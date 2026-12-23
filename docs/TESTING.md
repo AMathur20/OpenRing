@@ -1,6 +1,6 @@
 # Testing & Verification Guide
 
-OpenRing ships with **167 Swift Testing tests across 5 SwiftPM test targets (9 suites)** plus a **58-test standalone `TestRunner`** — all hermetic, zero-network, and Keychain-isolated (`InMemoryAuthKeyStore`). Every build and test suite compiles and passes with **0 errors and 0 warnings** on **both** Apple Command Line Tools (`Swift 6.1.2` / Xcode 16) and Xcode 27.3 (`Swift 6.4.4`).
+OpenRing ships with **174 Swift Testing tests across 5 SwiftPM test targets (9 suites)** plus a **58-test standalone `TestRunner`** — all hermetic, zero-network, and Keychain-isolated (`InMemoryAuthKeyStore`). Every build and test suite compiles and passes with **0 errors and 0 warnings** on **both** Apple Command Line Tools (`Swift 6.1.2` / Xcode 16) and Xcode 27.3 (`Swift 6.4.4`).
 
 This guide covers automated tests, virtual BLE mock testing (`MockRunner`), local project hygiene verification, and physical iPhone + Oura Ring Gen 3 sideloading & pairing.
 
@@ -14,21 +14,21 @@ This guide covers automated tests, virtual BLE mock testing (`MockRunner`), loca
 
 ---
 
-## Automated Test Suite Overview (`v0.5`)
+## Automated Test Suite Overview (`v0.5.5`)
 
 | Target / Runner | Suites | Tests | Coverage Highlights |
 | :--- | :-: | :-: | :--- |
-| [`OpenRingCoreTests`](../Tests/OpenRingCoreTests) | 5 | **71** | Packet framing, `PacketReassemblyEngine` `4096 B` cap & desync recovery, FIFO BLE pump, `0x25`-gated `provisionAuthKey`, AES-128-ECB PKCS#7, `0x5A`+`0x76`, `0x58`, structural `0x49`/`0x4C`/`0x4F`/`0x44`/`0x6F`/`0x70`, `0x6A`/`0x72`/`0x60`/`0x75`, adjacent-pair rMSSD, `DEC-024` scoring |
+| [`OpenRingCoreTests`](../Tests/OpenRingCoreTests) | 5 | **72** | Packet framing, `PacketReassemblyEngine` `4096 B` cap & desync recovery, FIFO BLE pump, `0x25`-gated `provisionAuthKey`, `0x0D` live Ring Charging state & disconnect reset, AES-128-ECB PKCS#7, `0x5A`+`0x76`, `0x58`, structural `0x49`/`0x4C`/`0x4F`/`0x44`/`0x6F`/`0x70`, `0x6A`/`0x72`/`0x60`/`0x75`, adjacent-pair rMSSD, `DEC-024` scoring |
 | [`OpenRingMockTests`](../Tests/OpenRingMockTests) | 1 | **10** | MTU-chunked FIFO notifications, odd Gen 3 response opcodes (`0x0D`/`0x09`/`0x11`/`0x13`/`0x25`), today-anchored `0x42` stream, 4-stage packing |
-| [`OpenRingStorageTests`](../Tests/OpenRingStorageTests) | 1 | **40** | SQLite WAL `v1`–`v5_respiratory_rate` migrations, `fetchPreviousDailyEvaluation`, `0x6A` respiratory rate → Readiness Body Balance, persistent `0x42` clock anchor + clear, `v0.5` recognized tags, contributor JSON, Recovery Index, 14d/60d EMA cascade, `0x5A`+`0x76`, `0x80` filter, 30-day query benchmark (`< 1 ms`) |
+| [`OpenRingStorageTests`](../Tests/OpenRingStorageTests) | 1 | **43** | SQLite WAL `v1`–`v5_respiratory_rate` migrations, `≥ 3h` primary & hardware Ring Burst priority, `< 15m`/all-awake heuristic rejection, cross-restart `0x6A` respiratory rate inheritance, `fetchPreviousDailyEvaluation`, persistent `0x42` clock anchor + clear, `v0.5` recognized tags, contributor JSON, Recovery Index, 14d/60d EMA cascade, 30-day query benchmark (`< 1 ms`) |
 | [`OpenRingAITests`](../Tests/OpenRingAITests) | 1 | **18** | Linked with real `llama.xcframework` `b13556`; `ProcessMemorySampler` & `InferencePerformanceMetrics` live snapshots, `PromptBuilder` `priorEvaluation` pre-night EMA alignment & `v5` column preservation, `EdgeModelCatalog`, `ModelDownloadManager` streaming SHA-256, Qwen3 `/no_think`, dynamic Mock fallback |
-| [`OpenRingUITests`](../Tests/OpenRingUITests) | 1 | **28** | `OpenRingVersion` (`0.5.0` / `v0.5`), `InferencePerformanceMetrics` & memory indicator in `SettingsViewModel`, `Full Re-Sync` clearing persisted clock anchor, `0x44` recognized tag, `parseCoachingSections`, `EdgeModelCatalog`, `TrendRange` domains, all-4-stage sleep %, `OvernightDataSource`, `ScoreTier` & contributors |
-| **SwiftPM Total (`swift test`)** | **9** | **167** | **0 errors, 0 warnings** on Swift `6.1.2` & Swift `6.4.4` |
+| [`OpenRingUITests`](../Tests/OpenRingUITests) | 1 | **31** | `OpenRingVersion` (`0.5.5` / `v0.5.5`), Ring Charging updates & disconnect reset, `EdgeAIManagerView` Active Model dropdown & fallback switching, atomic `SleepViewModel` reload & deterministic epoch IDs, `InferencePerformanceMetrics`, `Full Re-Sync` clock-anchor clear, `parseCoachingSections`, `TrendRange`, `OvernightDataSource`, `ScoreTier` |
+| **SwiftPM Total (`swift test`)** | **9** | **174** | **0 errors, 0 warnings** on Swift `6.1.2` & Swift `6.4.4` |
 | [`TestRunner`](../Tests/TestRunner/main.swift) | 11 sections | **58** | Consolidated end-to-end Swift 6 runner (`expect()`/`fail()`, Qwen3 `/no_think` & `.llama3` prompts, `DEC-024` contributors & `ScoreTier`, `InMemoryAuthKeyStore`) |
 
 ---
 
-## 1. Run SwiftPM Tests (`swift test` — 167 Tests)
+## 1. Run SwiftPM Tests (`swift test` — 174 Tests)
 
 Run the full Swift Testing suite from the repository root:
 
@@ -133,7 +133,7 @@ Before tagging a release or pushing changes, run OpenRing's local verification a
    xmllint --noout OpenRing.xcodeproj/xcshareddata/xcschemes/OpenRing.xcscheme
    bash -n scripts/download_model.sh
    ```
-3. **Full Dual-Toolchain Swift Testing Suite:** Execute `swift test` (**167/167**, linking `llama.xcframework` `b13556`) on both Apple CLT Swift `6.1.2` and Xcode 27.3 / Swift `6.4.4`, plus standalone `Tests/TestRunner/main.swift` (**58/58**).
+3. **Full Dual-Toolchain Swift Testing Suite:** Execute `swift test` (**174/174**, linking `llama.xcframework` `b13556`) on both Apple CLT Swift `6.1.2` and Xcode 27.3 / Swift `6.4.4`, plus standalone `Tests/TestRunner/main.swift` (**58/58**).
 4. **iOS Device Build (`ios-arm64`):**
    ```bash
    xcodebuild -project OpenRing.xcodeproj -scheme OpenRing \
@@ -148,7 +148,7 @@ Before tagging a release or pushing changes, run OpenRing's local verification a
 ### 5.1 Build & Deploy to iPhone (Xcode Sideload)
 1. **Enable iOS Developer Mode:** On your iPhone, go to **Settings → Privacy & Security → Developer Mode**, toggle it ON, and restart if prompted.
 2. **Sign & Run in Xcode:** Open [`OpenRing.xcodeproj`](../OpenRing.xcodeproj), select the **`OpenRing`** target → **Signing & Capabilities**, check **Automatically manage signing**, and select your Apple ID / Personal Team *(keep personal `DEVELOPMENT_TEAM` changes uncommitted)*.
-3. Connect your physical iPhone (`ios-arm64`) via USB, select it as the run destination, and press **`Cmd+R`**. **No `.gguf` download is required** to build or launch `v0.5` (automatic `MockInferenceBackend` fallback is active until you opt in to downloading a Qwen3 model). *(If prompted on first launch, trust your developer certificate under iPhone **Settings → General → VPN & Device Management**.)*
+3. Connect your physical iPhone (`ios-arm64`) via USB, select it as the run destination, and press **`Cmd+R`**. **No `.gguf` download is required** to build or launch `v0.5.5` (automatic `MockInferenceBackend` fallback is active until you opt in to downloading a Qwen3 model). *(If prompted on first launch, trust your developer certificate under iPhone **Settings → General → VPN & Device Management**.)*
 
 ### 5.2 Re-Pairing a Ring Previously Used with the Official Oura App
 If your Gen 3 ring is still bonded to the official Oura app, iOS CoreBluetooth can reject reads/writes with **`CBError 14` (`peerRemovedPairingInformation`)** or auth failures (`inFactoryReset`):
@@ -172,4 +172,4 @@ Open **Settings → Advanced Options → Diagnostics → View Local Diagnostic L
 ### 5.5 Optional On-Device Qwen3 Edge AI & Performance Verification (`v0.4` – `v0.5`)
 1. Open **Settings → Edge AI Engine** (`EdgeAIManagerView`) to inspect your device's physical RAM, live memory footprint (`Now: XXX MB`), and recommended Apache 2.0 tier (**Qwen3 4B Standard ~2.50 GB** for 8 GB+ RAM, or **Qwen3 1.7B Compact ~1.11 GB** for 4–6 GB RAM).
 2. Tap **Download** to stream the pinned `.gguf` over HTTPS into `Application Support/openring/models/` (`isExcludedFromBackup = true`) with automatic streaming `CryptoKit.SHA256` verification — confirm the model card updates to green **`SHA-256 Verified`** with the copyable 64-character pinned digest.
-3. Swipe or tap to **Tab 3: Recovery** (no app restart needed) — confirm the coaching card displays the emerald **`Metal GPU · Offline`** badge and tap **Generate** to verify streamed synthesis rendered into 3 icon-headed sections (`Autonomic Load`, `Sleep Architecture`, `Actionable Recovery Protocol`) plus the live performance indicator strip (`< 5 s` badge, TTFT, tok/s, peak memory, and live `Now XXX MB` footprint). You can inspect detailed metrics, switch back to **Simulated Fallback**, or **Delete** the model anytime in **Settings → Edge AI Engine**.
+3. Swipe or tap to **Tab 3: Recovery** (no app restart needed) — confirm the coaching card displays the emerald **`Metal GPU · Offline`** badge and tap **Generate** to verify streamed synthesis rendered into 3 icon-headed sections (`Autonomic Load`, `Sleep Architecture`, `Actionable Recovery Protocol`) plus the live performance indicator strip (`< 5 s` badge, TTFT, tok/s, peak memory, and live `Now XXX MB` footprint). You can switch between downloaded models or **Simulated AI (Fallback)** anytime via the **Active Model** dropdown (or **Delete** a model) in **Settings → Edge AI Engine**.
