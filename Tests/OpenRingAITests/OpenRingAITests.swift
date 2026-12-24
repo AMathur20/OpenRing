@@ -1588,4 +1588,155 @@ struct OpenRingAITests {
         #expect(reusablePrefixTokenCount(cached: [1], prompt: [1]) == 0)
         #expect(reusablePrefixTokenCount(cached: [Int](), prompt: [1, 2, 3]) == 0)
     }
+
+    // MARK: - v0.8 Workout Tracking AI Prompt & Preload Guard Tests
+
+    @Test("PromptBuilder formats compact completed workout lines without altering DEC-031 systemPromptPrefix")
+    func testPromptBuilderWorkoutContextAndUnchangedSystemPrefix() {
+        let eval = DailyEvaluationRecord(
+            evaluationDate: "2026-12-24",
+            readinessScore: 82,
+            sleepScore: 79,
+            rhrBaseline: 54.0,
+            hrvBaseline: 58.0,
+            generatedAt: 1_000
+        )
+
+        let runningWorkout = WorkoutSessionRecord(
+            sessionId: "workout_1",
+            activityType: .running,
+            status: .completed,
+            startTime: 1_766_500_000_000,
+            endTime: 1_766_502_520_000,
+            activeDurationSeconds: 2_520, // 42m
+            averageHeartRate: 154.0,
+            maxHeartRate: 176,
+            minHeartRate: 118,
+            sampleCount: 420,
+            zoneBreakdown: HRZoneBreakdown(zone2Seconds: 300, zone3Seconds: 780, zone4Seconds: 1_080, zone5Seconds: 360), // 24m Z4-5
+            estimatedCalories: 410.0
+        )
+        let shortWorkout = WorkoutSessionRecord(
+            sessionId: "workout_short",
+            activityType: .walking,
+            status: .completed,
+            startTime: 1_766_510_000_000,
+            endTime: 1_766_510_180_000,
+            activeDurationSeconds: 180, // < 5m -> excluded
+            averageHeartRate: 100.0,
+            estimatedCalories: 15.0
+        )
+        let activeWorkout = WorkoutSessionRecord(
+            sessionId: "workout_active",
+            activityType: .hiit,
+            status: .active, // incomplete -> excluded
+            startTime: 1_766_520_000_000,
+            activeDurationSeconds: 1_200,
+            averageHeartRate: 168.0,
+            estimatedCalories: 240.0
+        )
+        let todayCycle = WorkoutSessionRecord(
+            sessionId: "workout_today_1",
+            activityType: .cycling,
+            status: .completed,
+            startTime: 1_766_580_000_000,
+            endTime: 1_766_582_400_000,
+            activeDurationSeconds: 2_400, // 40m
+            averageHeartRate: 142.0,
+            zoneBreakdown: HRZoneBreakdown(zone3Seconds: 1_500, zone4Seconds: 900), // 15m Z4-5
+            estimatedCalories: 350.0
+        )
+        let todayRowing = WorkoutSessionRecord(
+            sessionId: "workout_today_2",
+            activityType: .rowing,
+            status: .completed,
+            startTime: 1_766_590_000_000,
+            endTime: 1_766_591_500_000,
+            activeDurationSeconds: 1_500, // 25m
+            averageHeartRate: 125.0,
+            zoneBreakdown: HRZoneBreakdown(zone2Seconds: 1_320, zone4Seconds: 180), // 3m Z4-5
+            estimatedCalories: 160.0
+        )
+
+        let prompt = PromptBuilder.buildPrompt(
+            evaluation: eval,
+            episode: nil,
+            priorDayWorkouts: [runningWorkout, shortWorkout, activeWorkout],
+            todayWorkouts: [todayCycle, todayRowing],
+            format: .qwen3NoThink
+        )
+
+        // DEC-031 KV-cache prefix invariant MUST remain byte-identical
+        #expect(prompt.hasPrefix(PromptBuilder.systemPromptPrefix(format: .qwen3NoThink)))
+        #expect(prompt.contains("Yesterday Workouts: Running 42m (avg 154 bpm, 24m Z4-5, 410 kcal)"))
+        #expect(prompt.contains("Today Workouts: 2 sessions, 65m total (18m Z4-5, 510 kcal)"))
+        #expect(!prompt.contains("Walking"))
+        #expect(!prompt.contains("HIIT"))
+    }
+
+    @Test("LLMInferenceService.setWorkoutActive(true) blocks morning model preload and synthesizeDailyRecovery feeds persisted workouts into prompt")
+    func testLLMInferenceServiceWorkoutActiveGuardAndContextInjection() async throws {
+        let db = try DatabaseService(inMemory: true)
+        let modelURL = URL(fileURLWithPath: "/tmp/test-workout-preload-guard.gguf")
+        let timedBackend = TimedRealLikeBackend(isLoadedInitially: false, loadDelayNanos: 10_000_000)
+        let preloadService = LLMInferenceService(
+            backend: timedBackend,
+            database: db,
+            isForeground: true,
+            configuredModelFileURL: modelURL
+        )
+
+        // 1. Active workout MUST block morning preload immediately for Jetsam safety
+        await preloadService.setWorkoutActive(true)
+        #expect(await preloadService.isWorkoutActive == true)
+        let blockedResult = await preloadService.preloadModelIfAwaitingOvernightData(forDate: "2026-12-24")
+        #expect(blockedResult == false)
+        #expect(await timedBackend.loadCallCount == 0)
+
+        // 2. Once workout ends, preload proceeds normally
+        await preloadService.setWorkoutActive(false)
+        #expect(await preloadService.isWorkoutActive == false)
+        let allowedResult = await preloadService.preloadModelIfAwaitingOvernightData(forDate: "2026-12-24")
+        #expect(allowedResult == true)
+        #expect(await timedBackend.loadCallCount == 1)
+
+        // 3. synthesizeDailyRecovery fetches completed workouts for prevDate and injects into PromptBuilder
+        let evalDate = "2026-12-24"
+        try await db.saveDailyEvaluation(DailyEvaluationRecord(
+            evaluationDate: evalDate,
+            readinessScore: 84,
+            sleepScore: 80,
+            rhrBaseline: 54.0,
+            hrvBaseline: 60.0,
+            generatedAt: 1_000
+        ))
+
+        var localCal = Calendar(identifier: .gregorian)
+        localCal.timeZone = .current
+        let prevNoonDate = try #require(localCal.date(from: DateComponents(year: 2026, month: 12, day: 23, hour: 12, minute: 0)))
+        let prevNoonMs = Int64(prevNoonDate.timeIntervalSince1970 * 1000.0)
+        try await db.saveWorkoutSession(WorkoutSessionRecord(
+            sessionId: "workout_prev_day",
+            activityType: .running,
+            status: .completed,
+            startTime: prevNoonMs,
+            endTime: prevNoonMs + 2_520_000,
+            activeDurationSeconds: 2_520,
+            averageHeartRate: 154.0,
+            maxHeartRate: 175,
+            minHeartRate: 118,
+            sampleCount: 400,
+            zoneBreakdown: HRZoneBreakdown(zone3Seconds: 1_080, zone4Seconds: 1_440),
+            estimatedCalories: 410.0
+        ))
+
+        let capturing = CapturingBackend()
+        let synthesisService = LLMInferenceService(backend: capturing, database: db, isForeground: true)
+        let stream = try await synthesisService.synthesizeDailyRecovery(for: evalDate)
+        for await _ in stream {}
+
+        let captured = await capturing.capturedPrompts
+        #expect(captured.count == 1)
+        #expect(captured[0].contains("Yesterday Workouts: Running 42m (avg 154 bpm, 24m Z4-5, 410 kcal)"))
+    }
 }

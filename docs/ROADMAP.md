@@ -1,10 +1,10 @@
-# OpenRing Roadmap: `v0.7.6` → `v0.8` / `v0.9` → `v1.0` (and `v2.0` / `v3.0`)
+# OpenRing Roadmap: `v0.8` → `v0.9` → `v1.0` (and `v2.0` / `v3.0`)
 
-This roadmap synthesizes every requirement, bug, architectural gap, and release gate across `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`/`OpenRingApp`, `OpenRing.xcodeproj`, and the project docs ([`Implementation Plan.md`](Implementation%20Plan.md), [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md), [`Decisions Log.md`](Decisions%20Log.md), [`RELEASE_v0.7.6.md`](releases/RELEASE_v0.7.6.md), [`RELEASE_v0.7.5.md`](releases/RELEASE_v0.7.5.md), [`RELEASE_v0.7.md`](releases/RELEASE_v0.7.md), [`RELEASE_v0.6.md`](releases/RELEASE_v0.6.md)).
+This roadmap synthesizes every requirement, bug, architectural gap, and release gate across `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`/`OpenRingApp`, `OpenRing.xcodeproj`, and the project docs ([`Implementation Plan.md`](Implementation%20Plan.md), [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md), [`Decisions Log.md`](Decisions%20Log.md), [`RELEASE_v0.8.md`](releases/RELEASE_v0.8.md), [`RELEASE_v0.7.6.md`](releases/RELEASE_v0.7.6.md), [`RELEASE_v0.7.5.md`](releases/RELEASE_v0.7.5.md), [`RELEASE_v0.7.md`](releases/RELEASE_v0.7.md)).
 
 > [!TIP]
-> **Current Release (`v0.7.6` / `0.7.6`, build `15`) & Next Up (`v0.8` Workouts → `v0.9` SpO2/Stress/Gen 3 Decoders → `v1.0` Production Sideload Release):**
-> **[`v0.7.6`](releases/RELEASE_v0.7.6.md)** (`DEC-031`, built on shipped [`v0.7.5`](releases/RELEASE_v0.7.5.md) `1432140`) delivers **Edge AI Latency Optimization & Step-by-Step Telemetry**: conditional morning launch/sync model preload + system-prompt KV-cache pre-warm (only when today has no overnight data yet, foreground-only with memory-warning & background guards), token-level KV prefix reuse (`llama_memory_seq_rm`), compact `PromptBuilder` format + explicit Metal Flash Attention (`LLAMA_FLASH_ATTN_TYPE_ENABLED`) & `n_ctx = 1024` (cutting `Qwen3-4B` latency **`13.14s` → `6.48s`** and Peak RAM **`474.7 MB` → `329.1 MB`**), and a 3-step **Load · Prefill · Decode** telemetry strip with `KV X/Y` & `Warm` badge — with **202 Swift Testing tests across 9 suites (`78/10/52/24/38`)** + **58 `TestRunner` tests** (0 errors, 0 warnings on Swift `6.1.2` & `6.4.4`). **Next up:** **`v0.8`** (5th Tab — Workout Tracking via `0x22`) → **`v0.9`** (Remaining Gen 3 `.raw` Decoders, Overnight SpO2 & Daytime Stress) → **`v1.0`** (Production Sideload Release).
+> **Current Release (`v0.8` / `0.8.0`, build `16`) & Next Up (`v0.9` SpO2/Stress/Gen 3 Decoders → `v1.0` Production Sideload Release):**
+> **[`v0.8`](releases/RELEASE_v0.8.md)** (`DEC-032`, built on shipped [`v0.7.6`](releases/RELEASE_v0.7.6.md) `d75b1fe`) delivers the **5th Tab — Workout Tracking**: hardware-verified Gen 3 Exercise HR streaming (`2f 03 22 03 02` start / `2f 03 22 03 00` guaranteed LED-off stop, paired `0x73` PPG+ACM FFT peak decoder with motion-artifact & harmonic rejection, `0x74` ACM intensity, 6s cursor-isolated micro-poll & mid-workout reconnect re-arming), crash-safe SQLite `v9_workout_sessions` persistence, 5-tab bar (`Readiness | Sleep | Workouts | Recovery | Settings`) with swipe-safe dropdown activity picker (8 ring-safe types), opt-in Keep Screen Awake toggle, `WorkoutDetailSheet` timeline & 5-zone breakdown, inline **Age** + **Heart Rate Zones** view in Settings (Tanaka Max HR + manual override + 5 standard zones), compact Recovery AI workout context (`DEC-031` KV cache preserved), and Workouts CSV/JSON exports — with **219 Swift Testing tests across 9 suites (`86/11/53/26/43`)** + **58 `TestRunner` tests** (0 errors, 0 warnings on Swift `6.1.2` & `6.4.4`). **Next up:** **`v0.9`** (Remaining Gen 3 `.raw` Decoders, Overnight SpO2 & Daytime Stress) → **`v1.0`** (Production Sideload Release).
 
 ---
 
@@ -12,10 +12,9 @@ This roadmap synthesizes every requirement, bug, architectural gap, and release 
 
 ```mermaid
 flowchart LR
-    V07["v0.7 Daily Steps Counter (43d538e)"] --> V075["v0.7.5 Sleep Calibration & Mini Calendar (1432140)"]
-    V075 --> V076["v0.7.6 Edge AI Preload, KV Cache & Flash Attn (Current)"]
-    V076 --> V08["v0.8 5th Tab: Workout Tracking (Next)"]
-    V08 --> V09["v0.9 Gen 3 Decoders, SpO2 & Stress"]
+    V075["v0.7.5 Sleep Calibration & Mini Calendar (1432140)"] --> V076["v0.7.6 Edge AI Preload, KV Cache & Flash Attn (d75b1fe)"]
+    V076 --> V08["v0.8 5th Tab: Workout Tracking (Current)"]
+    V08 --> V09["v0.9 Gen 3 Decoders, SpO2 & Stress (Next)"]
     V09 --> V10["v1.0 Production Sideload Release"]
     V10 --> V20["v2.0 Model Updater & Platforms"]
     V20 --> V30["v3.0 Apple Health & Gen 4/5 Support"]
@@ -199,16 +198,16 @@ flowchart LR
 
 ---
 
-## Phase C.5 — `v0.8`: 5th Tab — Workout Tracking (PLANNED — NEXT UP, `DEC-018`, `DEC-027`)
-*Pulled forward from `v2.0` to unlock live exercise sessions before `v1.0` sideload hardening. Future reference blueprint: [`Th0rgal/open_oura`](https://github.com/Th0rgal/open_oura) (`0x22` real-time feature streaming & `tools/oura_realtime_listener.py`).*
+## Phase C.5 — `v0.8`: 5th Tab — Workout Tracking (COMPLETED — `0.8.0`, build `16`, `DEC-018`, `DEC-027`, `DEC-032`)
+*Hardware-verified on physical Oura Ring Gen 3 (`fw 2.10.4` / `api 1.18.0`) via Gate 0 `0x22` diagnostic probe and live walking workouts.*
 
-- [ ] **Live HR Streaming (`0x22` Feature Mode, `OpenRingCore`):** Implement BLE `0x22` feature-mode activation/teardown to stream real-time heart rate during active workouts with clean disconnect/stop recovery.
-- [ ] **Workout Session Persistence (`OpenRingStorage`):** Persist workout sessions (start/end timestamps, activity type, duration, average/max HR, HR zone breakdown) locally in SQLite WAL with CSV/JSON export support.
-- [ ] **Dedicated 5th Tab UI (`OpenRingUI`):** Add a dedicated **Workouts** 5th tab in `MainTabView` with live HR zone visualization, start/pause/finish session controls, workout history, and the shared tappable `DateNavigationHeader` date-picker component (matching Readiness, Sleep, and Recovery).
+- [x] **Live Exercise HR Streaming (`0x22` / `0x73` / `0x74`, `OpenRingCore`, `OpenRingMock`):** Verified `2f 03 22 03 02` start / `2f 03 22 03 00` guaranteed LED-off stop, decoded paired `0x73` PPG+ACM FFT peaks & `0x74` motion intensity, added motion- & harmonic-canceling `EhrSpectralTracker`, 5-zone Tanaka HR & Karvonen kcal DSP, 6s cursor-isolated micro-polling with `0x10` mutual exclusion & reconnect re-arming, 4h LED safety cap, and `OuraRingMock` live `0x73` simulation.
+- [x] **Workout Session Persistence & AI Context (`OpenRingStorage`, `OpenRingAI`):** Shipped additive SQLite WAL migration `v9_workout_sessions` (`workout_sessions` + `workout_hr_samples` `ON DELETE CASCADE`, non-cascading 15s checkpoints, relaunch recovery, reprocess isolation, `DatabaseStats.workoutCount`, `0x73`/`0x74` promoted to Recognized), compact 1-line `PromptBuilder` workout context preserving `DEC-031` KV cache, active-workout Metal preload suppression, and `openring-workouts.csv`/`.json` exports.
+- [x] **Dedicated 5th Tab UI & Age / 5-Zone Preferences (`OpenRingUI`, `OpenRingApp`):** Shipped 5-tab bar (`Readiness | Sleep | Workouts | Recovery | Settings`), hoisted `WorkoutViewModel` with live return banner, swipe-safe dropdown activity selector (8 ring-safe types), opt-in Keep Screen Awake toggle, `WorkoutLiveCard`, `WorkoutDetailSheet`, reusable graphical mini-calendar `DateNavigationHeader`, and inline **Age** + **Heart Rate Zones** view (Tanaka Max HR + manual override + 5 standard zones) in **Settings → Preferences**.
 
 ---
 
-## Phase C.6 — `v0.9`: Remaining Gen 3 `.raw` Decoders, Overnight SpO2 & Daytime Stress (PLANNED, `DEC-028`)
+## Phase C.6 — `v0.9`: Remaining Gen 3 `.raw` Decoders, Overnight SpO2 & Daytime Stress (PLANNED — NEXT UP, `DEC-028`)
 *Unlocks additional Gen 3 hardware telemetry already captured in OpenRing's lossless `raw_ingestion_log` (reference: [`Th0rgal/open_oura`](https://github.com/Th0rgal/open_oura)).*
 
 - [ ] **Remaining Gen 3 `.raw` Tags & Capabilities (`OpenRingCore`):** Implement Gen 3 capability/feature queries (e.g., `CAP_CVA_PPG_SAMPLER`) and decode remaining archived Gen 3 `.raw` tags (`0x4A`, `0x5C`, `0x6C`, `0x6D`).

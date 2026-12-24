@@ -9,6 +9,235 @@ public enum ActivityIntensityZone: String, Codable, Sendable, Equatable {
     case high
 }
 
+/// Five-zone workout heart rate intensity classification (% of Max HR, `v0.8`).
+public enum HeartRateZone: Int, CaseIterable, Codable, Sendable, Equatable {
+    case zone1 = 1
+    case zone2 = 2
+    case zone3 = 3
+    case zone4 = 4
+    case zone5 = 5
+
+    public var displayName: String {
+        switch self {
+        case .zone1: return "Warm-Up"
+        case .zone2: return "Fat Burn"
+        case .zone3: return "Aerobic"
+        case .zone4: return "Threshold"
+        case .zone5: return "Peak"
+        }
+    }
+
+    public var shortLabel: String {
+        "Z\(rawValue)"
+    }
+
+    public var percentRangeLabel: String {
+        switch self {
+        case .zone1: return "50–59%"
+        case .zone2: return "60–69%"
+        case .zone3: return "70–79%"
+        case .zone4: return "80–89%"
+        case .zone5: return "90–100%"
+        }
+    }
+
+    public func bpmRange(maxHeartRate: Int) -> ClosedRange<Int> {
+        let m = max(100, maxHeartRate)
+        let z1Lo = Int(floor(Double(m) * 0.50))
+        let z2Lo = Int(ceil(Double(m) * 0.60))
+        let z3Lo = Int(ceil(Double(m) * 0.70))
+        let z4Lo = Int(ceil(Double(m) * 0.80))
+        let z5Lo = Int(ceil(Double(m) * 0.90))
+        switch self {
+        case .zone1: return z1Lo...max(z1Lo, z2Lo - 1)
+        case .zone2: return z2Lo...max(z2Lo, z3Lo - 1)
+        case .zone3: return z3Lo...max(z3Lo, z4Lo - 1)
+        case .zone4: return z4Lo...max(z4Lo, z5Lo - 1)
+        case .zone5: return z5Lo...m
+        }
+    }
+}
+
+/// Accumulated duration spent in each of the 5 heart rate zones (`v0.8`).
+public struct HRZoneDistribution: Sendable, Codable, Equatable {
+    public let zone1Seconds: Int
+    public let zone2Seconds: Int
+    public let zone3Seconds: Int
+    public let zone4Seconds: Int
+    public let zone5Seconds: Int
+
+    public init(
+        zone1Seconds: Int = 0,
+        zone2Seconds: Int = 0,
+        zone3Seconds: Int = 0,
+        zone4Seconds: Int = 0,
+        zone5Seconds: Int = 0
+    ) {
+        self.zone1Seconds = max(0, zone1Seconds)
+        self.zone2Seconds = max(0, zone2Seconds)
+        self.zone3Seconds = max(0, zone3Seconds)
+        self.zone4Seconds = max(0, zone4Seconds)
+        self.zone5Seconds = max(0, zone5Seconds)
+    }
+
+    public var totalSeconds: Int {
+        zone1Seconds + zone2Seconds + zone3Seconds + zone4Seconds + zone5Seconds
+    }
+
+    public func seconds(for zone: HeartRateZone) -> Int {
+        switch zone {
+        case .zone1: return zone1Seconds
+        case .zone2: return zone2Seconds
+        case .zone3: return zone3Seconds
+        case .zone4: return zone4Seconds
+        case .zone5: return zone5Seconds
+        }
+    }
+
+    public func fraction(for zone: HeartRateZone) -> Double {
+        let total = totalSeconds
+        guard total > 0 else { return 0.0 }
+        return Double(seconds(for: zone)) / Double(total)
+    }
+}
+
+/// Motion-compensated spectral tracker for Gen 3 `0x73` (`ehr_trace_event`) PPG & ACM FFT peaks (`v0.8`).
+public struct EhrSpectralTracker: Sendable {
+    private struct AcmPeakEntry: Sendable {
+        let timestampSeconds: Double
+        let bpm: Double
+        let amplitude: UInt8
+    }
+
+    public private(set) var lastTrackedBpm: Double? = nil
+    public private(set) var lastTrackedTimestampSeconds: Double? = nil
+    private var recentAcmPeaks: [AcmPeakEntry] = []
+
+    public init() {}
+
+    public mutating func reset() {
+        lastTrackedBpm = nil
+        lastTrackedTimestampSeconds = nil
+        recentAcmPeaks.removeAll()
+    }
+
+    /// Ingests a decoded `0x73` (`EhrTraceEvent`) packet at `timestampSeconds`.
+    /// - `.accelerometer`: caches dominant cadence peaks (`±12s`) for motion-artifact cancellation and returns `nil`.
+    /// - `.ppg`: scores physiological `40...210 bpm` peaks with ACM cadence penalty (`×0.25`) and continuity weighting,
+    ///   returning `(bpm, confidence)` when a valid peak is found.
+    public mutating func ingest(_ event: EhrTraceEvent, timestampSeconds: Double) -> (bpm: Int, confidence: Double)? {
+        // Prune stale ACM entries outside ±12s
+        recentAcmPeaks.removeAll { abs($0.timestampSeconds - timestampSeconds) > 12.0 }
+
+        switch event.channel {
+        case .accelerometer:
+            let nonZero = event.peaks.filter { $0.amplitude > 0 }
+            guard let maxAmp = nonZero.map(\.amplitude).max() else { return nil }
+            let threshold = max(UInt8(20), maxAmp / 2)
+            let dominant = nonZero
+                .filter { $0.amplitude >= threshold }
+                .sorted { $0.amplitude > $1.amplitude }
+                .prefix(2)
+            for peak in dominant {
+                recentAcmPeaks.append(AcmPeakEntry(
+                    timestampSeconds: timestampSeconds,
+                    bpm: peak.midpointBpm,
+                    amplitude: peak.amplitude
+                ))
+            }
+            return nil
+
+        case .ppg:
+            let activeAcm = recentAcmPeaks.filter { abs($0.timestampSeconds - timestampSeconds) <= 12.0 }
+            // Ignore weak noise peaks (< 3 spectral power) and non-physiological BPMs
+            let candidates = event.peaks.filter { peak in
+                peak.amplitude >= 3 && (40.0...210.0).contains(peak.midpointBpm)
+            }
+            guard !candidates.isEmpty else { return nil }
+
+            let hasFreshPrev: Bool
+            let dtFromPrev: Double
+            if let prevTs = lastTrackedTimestampSeconds, lastTrackedBpm != nil {
+                dtFromPrev = max(1.0, timestampSeconds - prevTs)
+                hasFreshPrev = dtFromPrev <= 60.0
+            } else {
+                dtFromPrev = 0.0
+                hasFreshPrev = false
+            }
+
+            let hasPlausibleColdStart = candidates.contains { (45.0...155.0).contains($0.midpointBpm) }
+
+            var scored: [(peak: EhrSpectralPeak, score: Double)] = []
+            scored.reserveCapacity(candidates.count)
+
+            for peak in candidates {
+                let bpm = peak.midpointBpm
+                var score = Double(peak.amplitude)
+
+                // Penalize peaks coinciding with accelerometer cadence fundamental, 2x harmonic, or 0.5x sub-harmonic
+                let matchesMotion = activeAcm.contains { acm in
+                    abs(bpm - acm.bpm) <= 6.0
+                        || abs(bpm - (2.0 * acm.bpm)) <= 8.0
+                        || abs(bpm - (0.5 * acm.bpm)) <= 5.0
+                }
+                if matchesMotion {
+                    score *= 0.25
+                }
+
+                // Continuity weighting toward lastTrackedBpm & strict rejection of 2x/3x harmonic spikes
+                if hasFreshPrev, let prev = lastTrackedBpm {
+                    let delta = abs(bpm - prev)
+                    let maxPlausibleDelta = min(45.0, max(22.0, dtFromPrev * 3.0))
+                    let isHarmonicJump = abs(bpm - (2.0 * prev)) <= 14.0
+                        || abs(bpm - (3.0 * prev)) <= 16.0
+                        || (bpm >= 165.0 && prev < 120.0)
+                    if delta <= 15.0 {
+                        score *= 1.50
+                    } else if isHarmonicJump {
+                        score *= 0.10
+                    } else if delta <= maxPlausibleDelta {
+                        score *= 0.85
+                    } else if delta <= 40.0 {
+                        score *= 0.30
+                    } else {
+                        score *= 0.12
+                    }
+                } else if hasPlausibleColdStart {
+                    // Cold-start physiological prior: workouts rarely begin at >165 bpm in the first 6s window
+                    if bpm > 180.0 {
+                        score *= 0.08
+                    } else if bpm > 160.0 {
+                        score *= 0.18
+                    }
+                }
+
+                scored.append((peak, score))
+            }
+
+            scored.sort { $0.score > $1.score }
+            guard let best = scored.first else { return nil }
+
+            // Hard physiological spike suppressor: reject sudden >40 bpm jumps on weak/moderate single-window peaks
+            if hasFreshPrev, let prev = lastTrackedBpm {
+                let jump = abs(best.peak.midpointBpm - prev)
+                let maxInstantJump = min(50.0, max(28.0, dtFromPrev * 3.5))
+                if jump > maxInstantJump && best.peak.amplitude < 14 {
+                    return nil
+                }
+            }
+
+            let secondScore = scored.count > 1 ? scored[1].score : 0.0
+            let separation = best.score / max(1.0, best.score + secondScore)
+            let ampFactor = min(1.0, Double(best.peak.amplitude) / 8.0)
+            let confidence = round(min(1.0, max(0.15, separation * ampFactor)) * 100.0) / 100.0
+
+            lastTrackedBpm = best.peak.midpointBpm
+            lastTrackedTimestampSeconds = timestampSeconds
+            return (bpm: Int(round(best.peak.midpointBpm)), confidence: confidence)
+        }
+    }
+}
+
 /// Qualitative score tier shared across Sleep and Readiness (v0.3.2 / DEC-024).
 public enum ScoreTier: String, Sendable, Codable, Equatable {
     case optimal
@@ -766,6 +995,95 @@ public enum SignalProcessor {
         guard durationSeconds > 0, met >= 1.5, bodyWeightKg > 0 else { return 0.0 }
         let kcal = (((met - 1.0) * 3.5 * bodyWeightKg) / 200.0) * (Double(durationSeconds) / 60.0)
         return round(kcal * 100.0) / 100.0
+    }
+
+    // MARK: - v0.8 Workout Heart Rate Zones & Expenditure DSP
+
+    /// Estimates maximum heart rate from age using the Tanaka equation (`208 - 0.7 * age`, age clamped `13...100`).
+    public static func defaultMaxHeartRate(ageYears: Int) -> Int {
+        let clampedAge = min(100, max(13, ageYears))
+        return Int(round(208.0 - 0.7 * Double(clampedAge)))
+    }
+
+    /// Classifies an instantaneous BPM reading into one of 5 heart rate zones (`<60%`, `60-69%`, `70-79%`, `80-89%`, `>=90%`).
+    public static func classifyHeartRateZone(bpm: Int, maxHeartRate: Int) -> HeartRateZone {
+        let safeMax = max(100, maxHeartRate)
+        let pct = Double(max(0, bpm)) / Double(safeMax)
+        if pct < 0.60 {
+            return .zone1
+        } else if pct < 0.70 {
+            return .zone2
+        } else if pct < 0.80 {
+            return .zone3
+        } else if pct < 0.90 {
+            return .zone4
+        } else {
+            return .zone5
+        }
+    }
+
+    /// Accumulates time spent in each heart rate zone from timestamped BPM samples,
+    /// clamping inter-sample gaps at `maxGapSeconds` so BLE dropouts or pauses never inflate zones.
+    public static func accumulateHRZones(
+        samples: [(timestampMs: Int64, bpm: Int)],
+        maxHeartRate: Int,
+        maxGapSeconds: Double = 30.0
+    ) -> HRZoneDistribution {
+        let valid = samples.filter { $0.bpm > 0 }.sorted { $0.timestampMs < $1.timestampMs }
+        guard valid.count >= 2 else { return HRZoneDistribution() }
+
+        let cap = max(0.0, maxGapSeconds)
+        var z1 = 0.0, z2 = 0.0, z3 = 0.0, z4 = 0.0, z5 = 0.0
+
+        for i in 0..<(valid.count - 1) {
+            let dtSec = Double(valid[i + 1].timestampMs - valid[i].timestampMs) / 1000.0
+            guard dtSec > 0 else { continue }
+            let credited = min(cap, dtSec)
+            switch classifyHeartRateZone(bpm: valid[i].bpm, maxHeartRate: maxHeartRate) {
+            case .zone1: z1 += credited
+            case .zone2: z2 += credited
+            case .zone3: z3 += credited
+            case .zone4: z4 += credited
+            case .zone5: z5 += credited
+            }
+        }
+
+        return HRZoneDistribution(
+            zone1Seconds: Int(round(z1)),
+            zone2Seconds: Int(round(z2)),
+            zone3Seconds: Int(round(z3)),
+            zone4Seconds: Int(round(z4)),
+            zone5Seconds: Int(round(z5))
+        )
+    }
+
+    /// Estimates workout active calories (kcal) by mapping Karvonen Heart Rate Reserve (`%HRR`) into MET
+    /// and feeding into `estimateActiveCalories(...)` (falling back to `activityFallbackMet` when HR is unavailable).
+    public static func estimateWorkoutActiveCalories(
+        averageBpm: Double,
+        durationSeconds: Int,
+        restingHeartRate: Double = 60.0,
+        maxHeartRate: Int = 190,
+        bodyWeightKg: Double = 70.0,
+        activityFallbackMet: Double = 4.0
+    ) -> Double {
+        guard durationSeconds > 0, bodyWeightKg > 0 else { return 0.0 }
+        let safeMax = Double(max(100, maxHeartRate))
+        let resolvedMet: Double
+        if averageBpm >= 40.0 {
+            let safeRhr = min(safeMax - 20.0, max(35.0, restingHeartRate))
+            let reserve = max(20.0, safeMax - safeRhr)
+            let pctHrr = min(1.0, max(0.0, (averageBpm - safeRhr) / reserve))
+            // Map 0...100% HRR to 1.0...10.5 MET (preserving active >= 1.5 MET gate)
+            resolvedMet = 1.0 + (pctHrr * 9.5)
+        } else {
+            resolvedMet = max(1.5, activityFallbackMet)
+        }
+        return estimateActiveCalories(
+            met: resolvedMet,
+            durationSeconds: durationSeconds,
+            bodyWeightKg: bodyWeightKg
+        )
     }
 }
 

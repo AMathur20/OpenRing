@@ -78,6 +78,8 @@ public enum PromptBuilder {
         priorEvaluation: DailyEvaluationRecord? = nil,
         priorDayActivity: DailyActivitySummary? = nil,
         todayActivity: DailyActivitySummary? = nil,
+        priorDayWorkouts: [WorkoutSessionRecord] = [],
+        todayWorkouts: [WorkoutSessionRecord] = [],
         useMetricDistance: Bool = false,
         format: PromptFormat = .qwen3NoThink
     ) -> String {
@@ -87,6 +89,8 @@ public enum PromptBuilder {
             priorEvaluation: priorEvaluation,
             priorDayActivity: priorDayActivity,
             todayActivity: todayActivity,
+            priorDayWorkouts: priorDayWorkouts,
+            todayWorkouts: todayWorkouts,
             useMetricDistance: useMetricDistance
         )
         
@@ -132,6 +136,8 @@ public enum PromptBuilder {
         priorEvaluation: DailyEvaluationRecord? = nil,
         priorDayActivity: DailyActivitySummary? = nil,
         todayActivity: DailyActivitySummary? = nil,
+        priorDayWorkouts: [WorkoutSessionRecord] = [],
+        todayWorkouts: [WorkoutSessionRecord] = [],
         useMetricDistance: Bool = false
     ) -> String {
         let baselineSource = priorEvaluation ?? evaluation
@@ -292,7 +298,51 @@ public enum PromptBuilder {
             )
         }
 
+        // 9. Optional Completed Workouts Context (compact <= 1 line/day for sessions >= 5m; zero Readiness penalty per DEC-024)
+        if let priorWorkoutLine = Self.formatWorkoutsLine(label: "Yesterday Workouts", workouts: priorDayWorkouts) {
+            lines.append(priorWorkoutLine)
+        }
+        if let todayWorkoutLine = Self.formatWorkoutsLine(label: "Today Workouts", workouts: todayWorkouts) {
+            lines.append(todayWorkoutLine)
+        }
+
         return lines.joined(separator: "\n")
+    }
+
+    private static func formatWorkoutsLine(label: String, workouts: [WorkoutSessionRecord]) -> String? {
+        let completed = workouts.filter { $0.status == .completed && $0.activeDurationSeconds >= 300 }
+        guard !completed.isEmpty else { return nil }
+
+        if completed.count == 1, let w = completed.first {
+            let mins = max(1, Int(round(Double(w.activeDurationSeconds) / 60.0)))
+            let z45Mins = Int(round(Double(w.zoneBreakdown.zone4Seconds + w.zoneBreakdown.zone5Seconds) / 60.0))
+            let kcal = Int(round(w.estimatedCalories))
+            var parts: [String] = []
+            if w.averageHeartRate > 0 {
+                parts.append("avg \(Int(round(w.averageHeartRate))) bpm")
+            }
+            if z45Mins > 0 {
+                parts.append("\(z45Mins)m Z4-5")
+            }
+            if kcal > 0 {
+                parts.append("\(kcal) kcal")
+            }
+            let detail = parts.isEmpty ? "" : " (\(parts.joined(separator: ", ")))"
+            return "\(label): \(w.activityType.displayName) \(mins)m\(detail)"
+        }
+
+        let totalMins = max(1, Int(round(Double(completed.reduce(0) { $0 + $1.activeDurationSeconds }) / 60.0)))
+        let totalZ45Mins = Int(round(Double(completed.reduce(0) { $0 + $1.zoneBreakdown.zone4Seconds + $1.zoneBreakdown.zone5Seconds }) / 60.0))
+        let totalKcal = Int(round(completed.reduce(0.0) { $0 + $1.estimatedCalories }))
+        var parts: [String] = []
+        if totalZ45Mins > 0 {
+            parts.append("\(totalZ45Mins)m Z4-5")
+        }
+        if totalKcal > 0 {
+            parts.append("\(totalKcal) kcal")
+        }
+        let detail = parts.isEmpty ? "" : " (\(parts.joined(separator: ", ")))"
+        return "\(label): \(completed.count) sessions, \(totalMins)m total\(detail)"
     }
 
     private static func formatGroupedSteps(_ steps: Int) -> String {

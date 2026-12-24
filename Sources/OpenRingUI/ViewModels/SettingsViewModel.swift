@@ -40,6 +40,14 @@ public final class SettingsViewModel: ObservableObject {
         return false
     }
 
+    /// Whether the ring currently has an authenticated BLE connection ready for protected GATT commands.
+    public var isConnectedAndAuthenticated: Bool {
+        if case .connected(let authenticated) = bleState {
+            return authenticated
+        }
+        return false
+    }
+
     // Cryptography & Pairing Key
     @Published public private(set) var currentKeyHex: String = "••••••••••••••••••••••••••••••••"
     @Published public var importKeyInput: String = ""
@@ -52,6 +60,7 @@ public final class SettingsViewModel: ObservableObject {
     @Published public private(set) var totalSleepEpisodes: Int = 0
     @Published public private(set) var totalDailyEvaluations: Int = 0
     @Published public private(set) var totalActivityIntervals: Int = 0
+    @Published public private(set) var totalWorkouts: Int = 0
     @Published public var totalRawPackets: Int = 0
     @Published public var isReprocessingRawData: Bool = false
     @Published public private(set) var databaseSizeKB: Int = 0
@@ -96,6 +105,9 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var selectedLogSubsystem: DiagnosticLogger.Subsystem? = nil
     @Published public private(set) var diagnosticExportText: String = ""
     @Published public private(set) var rawTagReportFileURL: URL? = nil
+    @Published public var isRunningWorkoutProbe: Bool = false
+    @Published public var workoutProbeStatus: String? = nil
+    @Published public private(set) var workoutProbeFileURL: URL? = nil
 
     // Export Status & Sheet Controls
     @Published public var showingKeyImportSheet: Bool = false
@@ -109,6 +121,7 @@ public final class SettingsViewModel: ObservableObject {
     @Published public private(set) var exportIsTruncated: Bool = false
     @Published public private(set) var isExporting: Bool = false
     @Published public private(set) var exportFormat: String = "CSV"
+    @Published public var exportErrorMessage: String? = nil
 
     // Alerts & Messages
     @Published public var alertMessage: String?
@@ -125,6 +138,7 @@ public final class SettingsViewModel: ObservableObject {
     private let diagnosticLogger: DiagnosticLogger
     private var bleObservationTasks: [Task<Void, Never>] = []
     private var runtimeSnapshotTask: Task<Void, Never>?
+    private var lastWorkoutProbeReportText: String?
 
     // MARK: - Initialization
 
@@ -169,6 +183,7 @@ public final class SettingsViewModel: ObservableObject {
             self.totalSleepEpisodes = stats.sleepCount
             self.totalDailyEvaluations = stats.evalCount
             self.totalActivityIntervals = stats.activityCount
+            self.totalWorkouts = stats.workoutCount
             self.totalRawPackets = stats.rawPacketCount
             self.databaseSizeKB = stats.sizeKB
             self.lastDatabaseError = nil
@@ -946,6 +961,109 @@ public final class SettingsViewModel: ObservableObject {
         }
     }
 
+    @discardableResult
+    public func exportWorkoutsToCSV() async -> String {
+        isExporting = true
+        defer { isExporting = false }
+
+        let header = "sessionId,activityType,status,startTime,endTime,activeDurationSeconds,pausedDurationSeconds,maxHrUsed,averageHeartRate,maxHeartRate,minHeartRate,sampleCount,zone1Seconds,zone2Seconds,zone3Seconds,zone4Seconds,zone5Seconds,estimatedCalories,source,notes\n"
+        do {
+            let sessions = try await database.fetchAllWorkoutSessions(includeIncomplete: false)
+            var csv = header
+            for s in sessions {
+                let endTimeStr = s.endTime.map(String.init) ?? ""
+                let fields: [String] = [
+                    Self.escapeCSVField(s.sessionId),
+                    Self.escapeCSVField(s.activityType.rawValue),
+                    Self.escapeCSVField(s.status.rawValue),
+                    String(s.startTime),
+                    endTimeStr,
+                    String(s.activeDurationSeconds),
+                    String(s.pausedDurationSeconds),
+                    String(s.maxHrUsed),
+                    String(format: "%.1f", s.averageHeartRate),
+                    String(s.maxHeartRate),
+                    String(s.minHeartRate),
+                    String(s.sampleCount),
+                    String(s.zoneBreakdown.zone1Seconds),
+                    String(s.zoneBreakdown.zone2Seconds),
+                    String(s.zoneBreakdown.zone3Seconds),
+                    String(s.zoneBreakdown.zone4Seconds),
+                    String(s.zoneBreakdown.zone5Seconds),
+                    String(format: "%.1f", s.estimatedCalories),
+                    Self.escapeCSVField(s.source),
+                    Self.escapeCSVField(s.notes ?? "")
+                ]
+                csv.append(fields.joined(separator: ",") + "\n")
+            }
+            await finalizeExport(
+                content: csv,
+                filename: "openring-workouts.csv",
+                format: "CSV",
+                title: "Workouts (CSV)"
+            )
+            return csv
+        } catch {
+            let message = "Failed to export workouts CSV: \(error.localizedDescription)"
+            await diagnosticLogger.log(.database, level: .error, message)
+            await finalizeExport(
+                content: header,
+                filename: "openring-workouts.csv",
+                format: "CSV",
+                title: "Workouts (CSV)"
+            )
+            return header
+        }
+    }
+
+    @discardableResult
+    public func exportWorkoutsToJSON() async -> String {
+        isExporting = true
+        defer { isExporting = false }
+
+        do {
+            let sessions = try await database.fetchAllWorkoutSessions(includeIncomplete: false)
+            var bundles: [WorkoutExportBundle] = []
+            bundles.reserveCapacity(sessions.count)
+            for session in sessions {
+                let samples = try await database.fetchWorkoutHRSamples(sessionId: session.sessionId)
+                bundles.append(WorkoutExportBundle(session: session, samples: samples))
+            }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let jsonString: String
+            if let data = try? encoder.encode(bundles), let encoded = String(data: data, encoding: .utf8) {
+                jsonString = encoded
+            } else {
+                jsonString = "[]"
+            }
+            await finalizeExport(
+                content: jsonString,
+                filename: "openring-workouts.json",
+                format: "JSON",
+                title: "Workouts (JSON)"
+            )
+            return jsonString
+        } catch {
+            let message = "Failed to export workouts JSON: \(error.localizedDescription)"
+            await diagnosticLogger.log(.database, level: .error, message)
+            await finalizeExport(
+                content: "[]",
+                filename: "openring-workouts.json",
+                format: "JSON",
+                title: "Workouts (JSON)"
+            )
+            return "[]"
+        }
+    }
+
+    private static func escapeCSVField(_ value: String) -> String {
+        if value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r") {
+            return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        }
+        return value
+    }
+
     /// Generates a read-only Sleep Firmware Audit `.txt` comparing OpenRing computed nights against
     /// Gen 3 firmware summaries (`0x49`/`0x4C`/`0x4F`/`0x58`/`0x76`) and raw 30-second `0x5A` bursts.
     @discardableResult
@@ -974,6 +1092,67 @@ public final class SettingsViewModel: ObservableObject {
             presentAlert(message)
             return ""
         }
+    }
+
+    /// Runs the Gate 0 Gen 3 Workout HR (`0x22` / `0x2F 0x22`) diagnostic probe without mutating sync state,
+    /// writes `openring-workout-probe.txt` for 1-tap sharing, and guarantees Exercise HR LED teardown.
+    @discardableResult
+    public func runWorkoutFeatureModeProbe(listenSeconds: Double = 45.0) async -> WorkoutFeatureProbeResult? {
+        guard !isRunningWorkoutProbe else { return nil }
+        isRunningWorkoutProbe = true
+        exportErrorMessage = nil
+        workoutProbeStatus = "Probing Gen 3 Exercise HR (0x22)..."
+        defer { isRunningWorkoutProbe = false }
+
+        guard let engine = bleEngine else {
+            let message = "Cannot run Workout HR (0x22) probe: BLE engine is unavailable."
+            self.workoutProbeStatus = nil
+            self.exportErrorMessage = message
+            await diagnosticLogger.log(.ble, level: .warning, message)
+            presentAlert(message)
+            return nil
+        }
+
+        do {
+            let result = try await engine.runWorkoutFeatureModeProbe(listenSeconds: listenSeconds)
+            await finalizeExport(
+                content: result.reportText,
+                filename: "openring-workout-probe.txt",
+                format: "TXT",
+                title: "Workout HR (0x22) Probe"
+            )
+            self.lastWorkoutProbeReportText = result.reportText
+            self.workoutProbeFileURL = self.exportFileURL
+            self.workoutProbeStatus = "Probe complete: \(result.rxCount) RX (\(result.unsolicitedPacketCount) unsolicited, \(result.polledPacketCount) polled)"
+            self.showingExportSheet = true
+            await diagnosticLogger.log(
+                .ble,
+                level: .info,
+                "Workout HR (0x22) probe complete (tx=\(result.txCount), rx=\(result.rxCount), unsolicited=\(result.unsolicitedPacketCount), polled=\(result.polledPacketCount))"
+            )
+            return result
+        } catch {
+            let message = "Workout HR (0x22) probe failed: \(error.localizedDescription)"
+            self.workoutProbeStatus = nil
+            self.exportErrorMessage = message
+            await diagnosticLogger.log(.ble, level: .error, message)
+            presentAlert(message)
+            return nil
+        }
+    }
+
+    /// Re-opens the export preview sheet specifically for the most recent Workout HR (`0x22`) probe report.
+    public func openWorkoutProbePreview() {
+        if let reportText = lastWorkoutProbeReportText {
+            self.exportedDataString = reportText
+            self.exportFormat = "TXT"
+            self.exportTitle = "Workout HR (0x22) Probe"
+            self.exportFileURL = workoutProbeFileURL
+            let (preview, truncated) = Self.cappedPreview(for: reportText, format: "TXT")
+            self.exportPreviewText = preview
+            self.exportIsTruncated = truncated
+        }
+        self.showingExportSheet = true
     }
 
     private func finalizeExport(content: String, filename: String, format: String, title: String) async {

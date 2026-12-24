@@ -193,4 +193,68 @@ public final class MockDataGenerator: Sendable {
         
         return streamData
     }
+
+    /// Generates a synthetic Gen 3 Exercise HR spectral trace packet (Tag `0x73`).
+    public func generateEhrTracePacket(
+        timestampDeciseconds: UInt32,
+        sequence: UInt8,
+        channel: EhrTraceChannel = .ppg,
+        peaks: [EhrSpectralPeak]
+    ) -> Packet {
+        var payload = Data(capacity: 6 + peaks.count * 3)
+        var leTs = timestampDeciseconds.littleEndian
+        withUnsafeBytes(of: &leTs) { payload.append(contentsOf: $0) }
+        payload.append(sequence)
+        payload.append(channel.rawValue)
+        for peak in peaks {
+            payload.append(peak.bpmStart)
+            payload.append(peak.bpmEnd)
+            payload.append(peak.amplitude)
+        }
+        return Packet(tag: 0x73, payload: payload)
+    }
+
+    /// Generates a realistic Gen 3 Exercise HR `0x73` PPG trace pair (plus optional ACM cadence packet)
+    /// centered on `targetBpm` for live workout micro-poll simulation.
+    public func generateWorkoutEhrTracePair(
+        timestampDeciseconds: UInt32,
+        baseSequence: UInt8,
+        targetBpm: UInt8,
+        includeMotionArtifact: Bool = false
+    ) -> [Packet] {
+        let clampedBpm = min(200, max(45, targetBpm))
+        let harmonicBpm = UInt8(min(220, Int(clampedBpm) * 2))
+        let lowNoise = UInt8(max(45, Int(clampedBpm) - 22))
+        let ppg1 = generateEhrTracePacket(
+            timestampDeciseconds: timestampDeciseconds,
+            sequence: baseSequence,
+            channel: .ppg,
+            peaks: [
+                EhrSpectralPeak(bpmStart: clampedBpm, bpmEnd: clampedBpm, amplitude: 14),
+                EhrSpectralPeak(bpmStart: harmonicBpm, bpmEnd: harmonicBpm, amplitude: 4),
+                EhrSpectralPeak(bpmStart: lowNoise, bpmEnd: lowNoise, amplitude: 3),
+                EhrSpectralPeak(bpmStart: min(210, clampedBpm &+ 18), bpmEnd: min(210, clampedBpm &+ 18), amplitude: 1)
+            ]
+        )
+        let ppg2 = generateEhrTracePacket(
+            timestampDeciseconds: timestampDeciseconds &+ 1,
+            sequence: baseSequence &+ 1,
+            channel: .ppg,
+            peaks: [
+                EhrSpectralPeak(bpmStart: min(220, clampedBpm &+ 35), bpmEnd: min(220, clampedBpm &+ 35), amplitude: 0)
+            ]
+        )
+        if includeMotionArtifact {
+            let acm = generateEhrTracePacket(
+                timestampDeciseconds: timestampDeciseconds &+ 2,
+                sequence: baseSequence &+ 2,
+                channel: .accelerometer,
+                peaks: [
+                    EhrSpectralPeak(bpmStart: lowNoise, bpmEnd: lowNoise, amplitude: 55)
+                ]
+            )
+            return [ppg1, ppg2, acm]
+        }
+        return [ppg1, ppg2]
+    }
 }

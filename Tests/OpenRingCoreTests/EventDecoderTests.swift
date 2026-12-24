@@ -664,5 +664,81 @@ struct EventDecoderTests {
         #expect(shortName == "motion_period")
         #expect(shortPayload == .motion(intensityValues: [58.0]))
     }
+
+    @Test("Decode Exercise HR Spectral Trace (Tag 0x73) and ACM Intensity (Tag 0x74) from real Gen 3 fw 2.10.4 captures")
+    func testDecodeEhrTrace0x73AndAcmIntensity0x74() {
+        // 1. Real captured 0x73 PPG pair:
+        //    2b4d5800 16 00 4c4c0c caca04 3a3a03 7b7b01 + 2c4d5800 17 00 989800
+        let ppg1Packet = Packet(tag: 0x73, payload: Data([
+            0x2B, 0x4D, 0x58, 0x00,
+            0x16, 0x00,
+            0x4C, 0x4C, 0x0C,
+            0xCA, 0xCA, 0x04,
+            0x3A, 0x3A, 0x03,
+            0x7B, 0x7B, 0x01
+        ]))
+        let ppg1Event = RingEvent.from(packet: ppg1Packet)
+        #expect(ppg1Event.name == "ehr_trace_event")
+        #expect(ppg1Event.timestampDeciseconds == 0x00584D2B)
+        #expect(ppg1Event.payload == .ehrTrace(EhrTraceEvent(
+            sequence: 0x16,
+            channel: .ppg,
+            peaks: [
+                EhrSpectralPeak(bpmStart: 76, bpmEnd: 76, amplitude: 12),
+                EhrSpectralPeak(bpmStart: 202, bpmEnd: 202, amplitude: 4),
+                EhrSpectralPeak(bpmStart: 58, bpmEnd: 58, amplitude: 3),
+                EhrSpectralPeak(bpmStart: 123, bpmEnd: 123, amplitude: 1)
+            ]
+        )))
+
+        // Non-zero Data slice safety check on pair 2 (17 00 98 98 00)
+        let prefixedPpg2 = Data([0xDE, 0xAD, 0x17, 0x00, 0x98, 0x98, 0x00])
+        let slicePpg2 = prefixedPpg2[2...]
+        #expect(slicePpg2.startIndex == 2)
+        let (n2, p2) = RingEvent.decodeEventBody(tag: 0x73, body: slicePpg2)
+        #expect(n2 == "ehr_trace_event")
+        #expect(p2 == .ehrTrace(EhrTraceEvent(
+            sequence: 0x17,
+            channel: .ppg,
+            peaks: [EhrSpectralPeak(bpmStart: 152, bpmEnd: 152, amplitude: 0)]
+        )))
+
+        // 2. Real captured 0x73 ACM channel: a74d5800 1c 01 34343c 546023 43431a 6c8015
+        let acmPacket = Packet(tag: 0x73, payload: Data([
+            0xA7, 0x4D, 0x58, 0x00,
+            0x1C, 0x01,
+            0x34, 0x34, 0x3C,
+            0x54, 0x60, 0x23,
+            0x43, 0x43, 0x1A,
+            0x6C, 0x80, 0x15
+        ]))
+        let acmEvent = RingEvent.from(packet: acmPacket)
+        #expect(acmEvent.payload == .ehrTrace(EhrTraceEvent(
+            sequence: 0x1C,
+            channel: .accelerometer,
+            peaks: [
+                EhrSpectralPeak(bpmStart: 52, bpmEnd: 52, amplitude: 60),
+                EhrSpectralPeak(bpmStart: 84, bpmEnd: 96, amplitude: 35),
+                EhrSpectralPeak(bpmStart: 67, bpmEnd: 67, amplitude: 26),
+                EhrSpectralPeak(bpmStart: 108, bpmEnd: 128, amplitude: 21)
+            ]
+        )))
+        #expect(EhrSpectralPeak(bpmStart: 84, bpmEnd: 96, amplitude: 35).midpointBpm == 90.0)
+
+        // Short / unknown-channel 0x73 falls back to .raw
+        #expect(RingEvent.decodeEventBody(tag: 0x73, body: Data([0x16])).1 == .raw(bytes: Data([0x16])))
+        #expect(RingEvent.decodeEventBody(tag: 0x73, body: Data([0x16, 0x05, 0x4C, 0x4C, 0x0C])).1 == .raw(bytes: Data([0x16, 0x05, 0x4C, 0x4C, 0x0C])))
+
+        // 3. Real captured 0x74 ACM intensity: 7c4d5800 0300 0700 1900 1d00 2b00 3b00 3200
+        let acmIntPrefixed = Data([0xAA, 0xBB, 0x03, 0x00, 0x07, 0x00, 0x19, 0x00, 0x1D, 0x00, 0x2B, 0x00, 0x3B, 0x00, 0x32, 0x00])
+        let acmIntSlice = acmIntPrefixed[2...]
+        #expect(acmIntSlice.startIndex == 2)
+        let (n74, p74) = RingEvent.decodeEventBody(tag: 0x74, body: acmIntSlice)
+        #expect(n74 == "ehr_acm_intensity_event")
+        #expect(p74 == .ehrAcmIntensity(EhrAcmIntensityEvent(intensities: [3, 7, 25, 29, 43, 59, 50])))
+
+        // Short (< 2B) 0x74 falls back to .raw
+        #expect(RingEvent.decodeEventBody(tag: 0x74, body: Data([0x03])).1 == .raw(bytes: Data([0x03])))
+    }
 }
 

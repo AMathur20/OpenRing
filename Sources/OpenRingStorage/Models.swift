@@ -118,6 +118,8 @@ public struct RawTagSummary: Sendable, Identifiable, Equatable {
         case 0x6A: return ("sleep_period_info", true)
         case 0x6F: return ("spo2_event", true)
         case 0x70: return ("spo2_event_alt", true)
+        case 0x73: return ("ehr_trace_event", true)
+        case 0x74: return ("ehr_acm_intensity_event", true)
         case 0x76: return ("bedtime_period", true)
         case 0x80: return ("green_ibi_quality", true)
 
@@ -512,5 +514,241 @@ public struct RawReprocessSummary: Sendable, Equatable {
         self.sleepEpisodesSynthesized = sleepEpisodesSynthesized
         self.dailyEvaluationsUpdated = dailyEvaluationsUpdated
         self.activityIntervalsUpdated = activityIntervalsUpdated
+    }
+}
+
+// MARK: - v0.8 Workout Tracking Models (v9_workout_sessions)
+
+/// Supported workout activity types for live Gen 3 `0x22` Exercise HR tracking (`v9_workout_sessions`).
+public enum WorkoutActivityType: String, CaseIterable, Codable, Sendable, Identifiable {
+    case running
+    case walking
+    case cycling
+    case hiit
+    case yoga
+    case hiking
+    case rowing
+    case other
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .running: return "Running"
+        case .walking: return "Walking"
+        case .cycling: return "Cycling"
+        case .hiit: return "HIIT"
+        case .yoga: return "Yoga"
+        case .hiking: return "Hiking"
+        case .rowing: return "Rowing"
+        case .other: return "Other"
+        }
+    }
+
+    public var sfSymbol: String {
+        switch self {
+        case .running: return "figure.run"
+        case .walking: return "figure.walk"
+        case .cycling: return "figure.outdoor.cycle"
+        case .hiit: return "flame.fill"
+        case .yoga: return "figure.mind.and.body"
+        case .hiking: return "figure.hiking"
+        case .rowing: return "figure.rower"
+        case .other: return "figure.mixed.cardio"
+        }
+    }
+
+    /// Fallback metabolic equivalent (MET) used for calorie estimation when HR samples are sparse.
+    public var fallbackMet: Double {
+        switch self {
+        case .running: return 8.0
+        case .walking: return 3.5
+        case .cycling: return 7.0
+        case .hiit: return 8.5
+        case .yoga: return 2.8
+        case .hiking: return 6.0
+        case .rowing: return 7.0
+        case .other: return 4.5
+        }
+    }
+}
+
+/// Lifecycle state of a persisted workout session, enabling crash-safe recovery on app relaunch.
+public enum WorkoutSessionStatus: String, Codable, Sendable, Equatable {
+    case active
+    case paused
+    case completed
+}
+
+/// Persisted pause window within a workout session for deterministic active/paused duration math.
+public struct WorkoutPauseInterval: Codable, Sendable, Equatable {
+    public let pausedAtMs: Int64
+    public let resumedAtMs: Int64?
+
+    public init(pausedAtMs: Int64, resumedAtMs: Int64? = nil) {
+        self.pausedAtMs = pausedAtMs
+        self.resumedAtMs = resumedAtMs
+    }
+}
+
+/// Accumulated seconds spent in Heart Rate Zones 1 through 5 during a workout session.
+public struct HRZoneBreakdown: Codable, Sendable, Equatable {
+    public let zone1Seconds: Int
+    public let zone2Seconds: Int
+    public let zone3Seconds: Int
+    public let zone4Seconds: Int
+    public let zone5Seconds: Int
+
+    public static let zero = HRZoneBreakdown()
+
+    public init(
+        zone1Seconds: Int = 0,
+        zone2Seconds: Int = 0,
+        zone3Seconds: Int = 0,
+        zone4Seconds: Int = 0,
+        zone5Seconds: Int = 0
+    ) {
+        self.zone1Seconds = max(0, zone1Seconds)
+        self.zone2Seconds = max(0, zone2Seconds)
+        self.zone3Seconds = max(0, zone3Seconds)
+        self.zone4Seconds = max(0, zone4Seconds)
+        self.zone5Seconds = max(0, zone5Seconds)
+    }
+
+    public var totalSeconds: Int {
+        zone1Seconds + zone2Seconds + zone3Seconds + zone4Seconds + zone5Seconds
+    }
+
+    public func seconds(forZone zone: Int) -> Int {
+        switch zone {
+        case 1: return zone1Seconds
+        case 2: return zone2Seconds
+        case 3: return zone3Seconds
+        case 4: return zone4Seconds
+        case 5: return zone5Seconds
+        default: return 0
+        }
+    }
+
+    public func fraction(forZone zone: Int) -> Double {
+        let total = totalSeconds
+        guard total > 0 else { return 0.0 }
+        return Double(seconds(forZone: zone)) / Double(total)
+    }
+
+    /// Returns the HR zone (`1...5`) with the largest accumulated duration, or `nil` when empty.
+    public var dominantZone: Int? {
+        guard totalSeconds > 0 else { return nil }
+        let pairs = [(1, zone1Seconds), (2, zone2Seconds), (3, zone3Seconds), (4, zone4Seconds), (5, zone5Seconds)]
+        return pairs.max { lhs, rhs in
+            if lhs.1 != rhs.1 { return lhs.1 < rhs.1 }
+            return lhs.0 < rhs.0
+        }?.0
+    }
+}
+
+/// Individual live heart rate sample captured during an active workout (`workout_hr_samples`).
+public struct WorkoutHRSampleRecord: Codable, Sendable, Equatable, Identifiable {
+    public static let databaseTableName = "workout_hr_samples"
+
+    public var id: String { "\(sessionId)_\(timestampMs)" }
+    public let sessionId: String
+    public let timestampMs: Int64
+    public let heartRateBpm: Double
+    public let ibiMs: Int?
+    public let signalQuality: Double
+    public let hrZone: Int
+
+    public init(
+        sessionId: String,
+        timestampMs: Int64,
+        heartRateBpm: Double,
+        ibiMs: Int? = nil,
+        signalQuality: Double = 1.0,
+        hrZone: Int = 1
+    ) {
+        self.sessionId = sessionId
+        self.timestampMs = timestampMs
+        self.heartRateBpm = heartRateBpm
+        self.ibiMs = ibiMs
+        self.signalQuality = signalQuality
+        self.hrZone = hrZone
+    }
+}
+
+/// Persisted workout session summary stored in `workout_sessions` (`v9_workout_sessions`).
+public struct WorkoutSessionRecord: Codable, Sendable, Equatable, Identifiable {
+    public static let databaseTableName = "workout_sessions"
+
+    public var id: String { sessionId }
+    public let sessionId: String
+    public let activityType: WorkoutActivityType
+    public let status: WorkoutSessionStatus
+    public let startTime: Int64
+    public let endTime: Int64?
+    public let activeDurationSeconds: Int
+    public let pausedDurationSeconds: Int
+    public let pauseIntervals: [WorkoutPauseInterval]
+    public let maxHrUsed: Int
+    public let averageHeartRate: Double
+    public let maxHeartRate: Int
+    public let minHeartRate: Int
+    public let sampleCount: Int
+    public let zoneBreakdown: HRZoneBreakdown
+    public let estimatedCalories: Double
+    /// Telemetry origin tag (`"live_0x22"` or `"mock_0x22"`).
+    public let source: String
+    public let notes: String?
+    public let lastCheckpointedAt: Int64
+
+    public init(
+        sessionId: String,
+        activityType: WorkoutActivityType,
+        status: WorkoutSessionStatus,
+        startTime: Int64,
+        endTime: Int64? = nil,
+        activeDurationSeconds: Int = 0,
+        pausedDurationSeconds: Int = 0,
+        pauseIntervals: [WorkoutPauseInterval] = [],
+        maxHrUsed: Int = 190,
+        averageHeartRate: Double = 0.0,
+        maxHeartRate: Int = 0,
+        minHeartRate: Int = 0,
+        sampleCount: Int = 0,
+        zoneBreakdown: HRZoneBreakdown = .zero,
+        estimatedCalories: Double = 0.0,
+        source: String = "live_0x22",
+        notes: String? = nil,
+        lastCheckpointedAt: Int64? = nil
+    ) {
+        self.sessionId = sessionId
+        self.activityType = activityType
+        self.status = status
+        self.startTime = startTime
+        self.endTime = endTime
+        self.activeDurationSeconds = max(0, activeDurationSeconds)
+        self.pausedDurationSeconds = max(0, pausedDurationSeconds)
+        self.pauseIntervals = pauseIntervals
+        self.maxHrUsed = maxHrUsed
+        self.averageHeartRate = averageHeartRate
+        self.maxHeartRate = maxHeartRate
+        self.minHeartRate = minHeartRate
+        self.sampleCount = max(0, sampleCount)
+        self.zoneBreakdown = zoneBreakdown
+        self.estimatedCalories = max(0.0, estimatedCalories)
+        self.source = source
+        self.notes = notes
+        self.lastCheckpointedAt = lastCheckpointedAt ?? endTime ?? startTime
+    }
+}
+
+/// Lossless JSON export bundle combining a `WorkoutSessionRecord` with its full chronological HR sample series.
+public struct WorkoutExportBundle: Codable, Sendable, Equatable {
+    public let session: WorkoutSessionRecord
+    public let samples: [WorkoutHRSampleRecord]
+
+    public init(session: WorkoutSessionRecord, samples: [WorkoutHRSampleRecord]) {
+        self.session = session
+        self.samples = samples
     }
 }

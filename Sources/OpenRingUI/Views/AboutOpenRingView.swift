@@ -138,9 +138,10 @@ public struct AboutOpenRingView: View {
                 roadmapMilestoneRow(
                     icon: "checkmark.seal.fill",
                     color: Theme.optimal,
-                    title: "v0.7.6 — Current Release",
+                    title: "v0.8 — Current Release",
                     badge: "Shipped",
                     items: [
+                        "5th Tab — Workout Tracking & Hardware-Verified Exercise HR (v0.8, DEC-032): live Gen 3 Exercise HR streaming (2f 03 22 03 02 start / 2f 03 22 03 00 guaranteed LED-off stop, paired 0x73 PPG+ACM FFT peak decoder with motion-artifact & harmonic rejection, 0x74 ACM intensity, 6s cursor-isolated micro-poll & mid-workout reconnect re-arming), SQLite v9_workout_sessions crash-safe 15s WAL checkpointing & relaunch recovery, 5-tab bar (Readiness | Sleep | Workouts | Recovery | Settings) with swipe-safe dropdown activity picker (8 ring-safe types), opt-in Keep Screen Awake toggle, WorkoutDetailSheet timeline & 5-zone breakdown, inline Age + Heart Rate Zones view in Settings (Tanaka Max HR + manual override + 5 standard zones), compact Recovery AI workout context (preserving DEC-031 KV cache & active-workout preload suppression), and Workouts CSV/JSON exports.",
                         "Edge AI Latency Optimization & Step-by-Step Telemetry (v0.7.6, DEC-031): conditional morning launch/sync model preload + system-prompt KV-cache pre-warm (only when today has no overnight data yet, foreground-only with memory-warning & background guards), token-level KV prefix reuse via llama_memory_seq_rm, compact PromptBuilder format + Metal Flash Attention (LLAMA_FLASH_ATTN_TYPE_ENABLED) & n_ctx=1024 (-31% Peak RAM, 2× faster Qwen3-4B synthesis), and 3-step Load/Prefill/Decode telemetry strip with KV hit counter & Warm badge.",
                         "Sleep & Readiness Firmware Calibration & UI Polish (v0.7.5, DEC-030): exact Gen 3 Ring Burst 0x58/0x4C Sleep Score & 7-contributor parity, recalibrated morning Raw Sensors fallback curves & 35/10/10/10/10/15/10 weights, raw 30-second 0x5A latency/wake & 0x72/0x6A motion fidelity (v8 schema), 0x80 nocturnal HR isolation, Sleep Firmware Audit (.txt) export, reusable graphical mini-calendar DateNavigationHeader across Readiness/Sleep/Recovery, and aligned X-axis padding across all 4 Readiness trend charts.",
                         "Daily Steps Counter & Activity Telemetry (v0.7): calibrated 0x50 active-pair & 0x47/0x6B motion decoders, v7_activity_steps SQLite storage with day-level 0x50 > 0x47 precedence, Readiness DailyStepsCard with 24-hour hourly bar chart & multi-day steps trend, independent Distance Units (mi/km) & Daily Step Goal preferences, Recovery AI activity-load prompt context, and CSV/JSON Activity & Steps export.",
@@ -158,22 +159,10 @@ public struct AboutOpenRingView: View {
 
             Section {
                 roadmapMilestoneRow(
-                    icon: "figure.run.circle.fill",
-                    color: Theme.remSleep,
-                    title: "v0.8 — 5th Tab: Workout Tracking",
-                    badge: "Up Next",
-                    items: [
-                        "Live heart rate zone streaming via BLE 0x22 feature mode during active workouts (ref. open_oura).",
-                        "Local SQLite workout session history (duration, avg/max HR, HR zones) with CSV/JSON export.",
-                        "Dedicated 5th Workouts tab with start, pause, and finish session controls."
-                    ]
-                )
-
-                roadmapMilestoneRow(
                     icon: "waveform.path.ecg.rectangle",
                     color: Theme.optimal,
                     title: "v0.9 — SpO2, Daytime Stress & Gen 3 Decoders",
-                    badge: "Planned",
+                    badge: "Up Next",
                     items: [
                         "Surface overnight SpO2 from already-decoded 0x6F/0x70 packets and add daytime autonomic stress telemetry.",
                         "Decode remaining archived Gen 3 .raw tags (0x4A, 0x5C, 0x6C, 0x6D) and capability queries (CAP_CVA_PPG_SAMPLER)."

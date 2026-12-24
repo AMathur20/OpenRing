@@ -608,5 +608,130 @@ struct DspMathTests {
         #expect(SignalProcessor.estimateActiveCalories(met: 6.0, durationSeconds: 30, bodyWeightKg: 70.0) == 3.06)
         #expect(SignalProcessor.estimateActiveCalories(met: 1.5, durationSeconds: 60, bodyWeightKg: 80.0) == 0.7)
     }
+
+    // MARK: - v0.8 Workout HR Zones, Calories & EhrSpectralTracker Tests
+
+    @Test("v0.8 HeartRateZone 5-zone Tanaka math, gap-clamped accumulation, and Karvonen workout active calories")
+    func testWorkoutHeartRateZonesTanakaAccumulationAndCalories() {
+        // 1. Tanaka Max HR (208 - 0.7 * age, clamped 13...100)
+        #expect(SignalProcessor.defaultMaxHeartRate(ageYears: 30) == 187)
+        #expect(SignalProcessor.defaultMaxHeartRate(ageYears: 40) == 180)
+        #expect(SignalProcessor.defaultMaxHeartRate(ageYears: 10) == 199) // clamped to age 13
+        #expect(SignalProcessor.defaultMaxHeartRate(ageYears: 120) == 138) // clamped to age 100
+
+        // 2. 5-zone classification boundaries (maxHR = 200)
+        #expect(SignalProcessor.classifyHeartRateZone(bpm: 119, maxHeartRate: 200) == .zone1)
+        #expect(SignalProcessor.classifyHeartRateZone(bpm: 120, maxHeartRate: 200) == .zone2)
+        #expect(SignalProcessor.classifyHeartRateZone(bpm: 139, maxHeartRate: 200) == .zone2)
+        #expect(SignalProcessor.classifyHeartRateZone(bpm: 140, maxHeartRate: 200) == .zone3)
+        #expect(SignalProcessor.classifyHeartRateZone(bpm: 159, maxHeartRate: 200) == .zone3)
+        #expect(SignalProcessor.classifyHeartRateZone(bpm: 160, maxHeartRate: 200) == .zone4)
+        #expect(SignalProcessor.classifyHeartRateZone(bpm: 179, maxHeartRate: 200) == .zone4)
+        #expect(SignalProcessor.classifyHeartRateZone(bpm: 180, maxHeartRate: 200) == .zone5)
+        #expect(HeartRateZone.zone1.shortLabel == "Z1")
+        #expect(HeartRateZone.zone3.displayName == "Aerobic")
+        #expect(HeartRateZone.zone5.percentRangeLabel == "90–100%")
+        #expect(HeartRateZone.zone2.bpmRange(maxHeartRate: 200) == 120...139)
+        #expect(HeartRateZone.zone5.bpmRange(maxHeartRate: 200) == 180...200)
+
+        // 3. Gap-clamped zone accumulation (180s BLE dropout clamped to maxGapSeconds=30s)
+        let samples: [(timestampMs: Int64, bpm: Int)] = [
+            (0, 110),        // Z1 for 10s
+            (10_000, 130),   // Z2 for 20s
+            (30_000, 150),   // Z3 followed by 180s dropout -> clamped to 30s!
+            (210_000, 170),  // Z4 for 15s
+            (225_000, 185),  // Z5 for 10s
+            (235_000, 185)
+        ]
+        let dist = SignalProcessor.accumulateHRZones(samples: samples, maxHeartRate: 200, maxGapSeconds: 30.0)
+        #expect(dist.zone1Seconds == 10)
+        #expect(dist.zone2Seconds == 20)
+        #expect(dist.zone3Seconds == 30)
+        #expect(dist.zone4Seconds == 15)
+        #expect(dist.zone5Seconds == 10)
+        #expect(dist.totalSeconds == 85)
+        #expect(dist.seconds(for: .zone3) == 30)
+        #expect(abs(dist.fraction(for: .zone3) - (30.0 / 85.0)) < 1e-6)
+
+        // 4. Workout active calories: HR-based Karvonen %HRR vs activity MET fallback
+        let hrKcal = SignalProcessor.estimateWorkoutActiveCalories(
+            averageBpm: 155.0, durationSeconds: 1_800, restingHeartRate: 60.0, maxHeartRate: 190, bodyWeightKg: 70.0
+        )
+        #expect(hrKcal > 200.0 && hrKcal < 350.0)
+        let fallbackKcal = SignalProcessor.estimateWorkoutActiveCalories(
+            averageBpm: 0.0, durationSeconds: 1_800, bodyWeightKg: 70.0, activityFallbackMet: 5.0
+        )
+        #expect(fallbackKcal == SignalProcessor.estimateActiveCalories(met: 5.0, durationSeconds: 1_800, bodyWeightKg: 70.0))
+    }
+
+    @Test("v0.8 EhrSpectralTracker rejects ACM cadence artifacts and 2x/3x harmonics on real Gen 3 fw 2.10.4 captures")
+    func testEhrSpectralTrackerMotionArtifactRejectionOnRealGen3Captures() throws {
+        var tracker = EhrSpectralTracker()
+
+        // 1. Real captured PPG trace 1 (2b4d5800): top peak 76 bpm (amp=12), harmonic 202 (amp=4)
+        let ppg1 = EhrTraceEvent(sequence: 0x16, channel: .ppg, peaks: [
+            EhrSpectralPeak(bpmStart: 76, bpmEnd: 76, amplitude: 12),
+            EhrSpectralPeak(bpmStart: 202, bpmEnd: 202, amplitude: 4),
+            EhrSpectralPeak(bpmStart: 58, bpmEnd: 58, amplitude: 3),
+            EhrSpectralPeak(bpmStart: 123, bpmEnd: 123, amplitude: 1)
+        ])
+        let raw1 = tracker.ingest(ppg1, timestampSeconds: 100.0)
+        let r1 = try #require(raw1)
+        #expect(r1.bpm == 76)
+        #expect(r1.confidence > 0.5)
+
+        // 2. Real captured motion window (a54d5800 PPG + a74d5800 ACM):
+        //    ACM has strong cadence at 52 bpm (amp=60); PPG has motion peak 58->55 (amp=11) vs true HR 73->70 (amp=8)
+        let acm = EhrTraceEvent(sequence: 0x1C, channel: .accelerometer, peaks: [
+            EhrSpectralPeak(bpmStart: 52, bpmEnd: 52, amplitude: 60),
+            EhrSpectralPeak(bpmStart: 84, bpmEnd: 96, amplitude: 35),
+            EhrSpectralPeak(bpmStart: 67, bpmEnd: 67, amplitude: 26),
+            EhrSpectralPeak(bpmStart: 108, bpmEnd: 128, amplitude: 21)
+        ])
+        let ppg2 = EhrTraceEvent(sequence: 0x1A, channel: .ppg, peaks: [
+            EhrSpectralPeak(bpmStart: 58, bpmEnd: 55, amplitude: 11),
+            EhrSpectralPeak(bpmStart: 73, bpmEnd: 70, amplitude: 8),
+            EhrSpectralPeak(bpmStart: 199, bpmEnd: 199, amplitude: 4),
+            EhrSpectralPeak(bpmStart: 123, bpmEnd: 123, amplitude: 3)
+        ])
+        let acmOut = tracker.ingest(acm, timestampSeconds: 112.4)
+        #expect(acmOut == nil)
+        let raw2 = tracker.ingest(ppg2, timestampSeconds: 112.2)
+        let r2 = try #require(raw2)
+        #expect((70...73).contains(r2.bpm)) // stays near 73->70 (72 bpm) instead of jumping to 56 or 199!
+
+        // 3. Cold-start check (fresh tracker with zero prior lastTrackedBpm) still rejects 58->55 ACM artifact
+        var coldTracker = EhrSpectralTracker()
+        _ = coldTracker.ingest(acm, timestampSeconds: 112.4)
+        let rawCold = coldTracker.ingest(ppg2, timestampSeconds: 112.2)
+        let coldResult = try #require(rawCold)
+        #expect((70...73).contains(coldResult.bpm))
+
+        // 4. Cold-start guard prefers plausible 45-155 bpm over >180 bpm harmonic
+        var harmonicTracker = EhrSpectralTracker()
+        let harmonicTrace = EhrTraceEvent(
+            sequence: 0,
+            channel: .ppg,
+            peaks: [
+                EhrSpectralPeak(bpmStart: 196, bpmEnd: 196, amplitude: 8),
+                EhrSpectralPeak(bpmStart: 96, bpmEnd: 98, amplitude: 6)
+            ]
+        )
+        let rawHarmonic = harmonicTracker.ingest(harmonicTrace, timestampSeconds: 200.0)
+        let harmonicRes = try #require(rawHarmonic)
+        #expect((95...99).contains(harmonicRes.bpm))
+
+        // 5. Sudden weak harmonic spike (+100 bpm in 6s) is suppressed instead of spiking Zone 5
+        let spikeTrace = EhrTraceEvent(
+            sequence: 2,
+            channel: .ppg,
+            peaks: [
+                EhrSpectralPeak(bpmStart: 196, bpmEnd: 196, amplitude: 4)
+            ]
+        )
+        let spikeRes = harmonicTracker.ingest(spikeTrace, timestampSeconds: 206.0)
+        #expect(spikeRes == nil)
+        #expect((95.0...99.0).contains(try #require(harmonicTracker.lastTrackedBpm)))
+    }
 }
 

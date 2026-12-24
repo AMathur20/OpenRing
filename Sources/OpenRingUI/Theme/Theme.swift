@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import OpenRingCore
 #if canImport(UIKit)
 import UIKit
 #elseif canImport(AppKit)
@@ -8,10 +9,10 @@ import AppKit
 
 /// Canonical OpenRing app version, release tag, and GitHub links.
 public enum OpenRingVersion: Sendable {
-    public static let appVersion = "0.7.6"
-    public static let releaseTag = "v0.7.6"
+    public static let appVersion = "0.8.0"
+    public static let releaseTag = "v0.8"
     public static let githubRepoURL = URL(string: "https://github.com/AMathur20/OpenRing")!
-    public static let githubReleaseURL = URL(string: "https://github.com/AMathur20/OpenRing/releases/tag/v0.7.6")!
+    public static let githubReleaseURL = URL(string: "https://github.com/AMathur20/OpenRing/releases/tag/v0.8")!
 }
 
 /// User-selectable daily step goal preference persisted in `UserDefaults` (DEC-022, v0.7).
@@ -31,6 +32,35 @@ public enum DailyStepGoalPreference: Sendable {
         formatter.locale = Locale(identifier: "en_US")
         formatter.usesGroupingSeparator = true
         return formatter.string(from: NSNumber(value: steps)) ?? "\(steps)"
+    }
+}
+
+/// User-configurable age and optional manual Max HR override driving 5-zone workout heart rate bands (`v0.8`).
+public enum HeartRateZonePreference: Sendable {
+    public static let ageDefaultsKey = "org.openring.preferences.userAgeYears"
+    public static let manualMaxHrOverrideDefaultsKey = "org.openring.preferences.maxHeartRateOverrideBpm"
+    public static let defaultAge: Int = 30
+    public static let validAgeRange: ClosedRange<Int> = 13...100
+    public static let validMaxHrRange: ClosedRange<Int> = 120...220
+
+    public static var currentAge: Int {
+        let stored = UserDefaults.standard.integer(forKey: ageDefaultsKey)
+        guard stored > 0 else { return defaultAge }
+        return min(validAgeRange.upperBound, max(validAgeRange.lowerBound, stored))
+    }
+
+    public static var manualMaxHeartRateOverride: Int? {
+        let stored = UserDefaults.standard.integer(forKey: manualMaxHrOverrideDefaultsKey)
+        guard stored > 0 else { return nil }
+        return min(validMaxHrRange.upperBound, max(validMaxHrRange.lowerBound, stored))
+    }
+
+    public static var tanakaMaxHeartRate: Int {
+        SignalProcessor.defaultMaxHeartRate(ageYears: currentAge)
+    }
+
+    public static var effectiveMaxHeartRate: Int {
+        manualMaxHeartRateOverride ?? tanakaMaxHeartRate
     }
 }
 
@@ -204,6 +234,22 @@ public enum Theme {
         case 55...69: return "Fair Rest"
         default: return "Fragmented Sleep"
         }
+    }
+
+    // MARK: - Workout Heart Rate Zone Palette (v0.8)
+
+    public static func hrZoneColor(for zone: HeartRateZone) -> Color {
+        switch zone {
+        case .zone1: return awake
+        case .zone2: return nominal
+        case .zone3: return optimal
+        case .zone4: return strain
+        case .zone5: return critical
+        }
+    }
+
+    public static func hrZoneColor(forZoneNumber zoneNumber: Int) -> Color {
+        HeartRateZone(rawValue: zoneNumber).map { hrZoneColor(for: $0) } ?? awake
     }
 }
 

@@ -3503,4 +3503,160 @@ struct DatabaseServiceTests {
         let contributors = try #require(eval.sleepContributors)
         #expect(contributors.restfulness == 84)
     }
+
+    // MARK: - v0.8 / v9_workout_sessions: Migration, Crash-Safe Checkpointing, Cascade Delete & Reprocess Isolation
+
+    @Test("v9_workout_sessions migrates idempotently, checkpoints incrementally without cascading HR samples, supports crash recovery, isolates raw reprocessing, and cascade-deletes cleanly")
+    func testV9WorkoutSessionsLifecycleAndReprocessIsolation() async throws {
+        // 1. Verify 0x73 & 0x74 promoted to Recognized in RawTagSummary
+        let meta73 = RawTagSummary.tagMetadata(for: 0x73)
+        #expect(meta73.name == "ehr_trace_event")
+        #expect(meta73.isRecognized == true)
+        let meta74 = RawTagSummary.tagMetadata(for: 0x74)
+        #expect(meta74.name == "ehr_acm_intensity_event")
+        #expect(meta74.isRecognized == true)
+
+        // Verify all 8 ring-safe WorkoutActivityType cases
+        #expect(WorkoutActivityType.allCases.count == 8)
+
+        let tempDir = FileManager.default.temporaryDirectory
+        let dbPath = tempDir.appendingPathComponent("openring-v9-workouts-\(UUID().uuidString).sqlite").path
+        defer {
+            try? FileManager.default.removeItem(atPath: dbPath)
+            try? FileManager.default.removeItem(atPath: "\(dbPath)-wal")
+            try? FileManager.default.removeItem(atPath: "\(dbPath)-shm")
+        }
+
+        let utc = TimeZone(secondsFromGMT: 0)!
+        let db = try DatabaseService(customPath: dbPath)
+
+        // 2. Start active workout and incrementally checkpoint 2 HR sample batches (proves ON CONFLICT DO UPDATE preserves batch 1!)
+        let day1Start = Self.utcTimestampMs(year: 2026, month: 12, day: 23, hour: 17, minute: 0)
+        let sessionId = "workout_\(day1Start)"
+        let initialSession = WorkoutSessionRecord(
+            sessionId: sessionId,
+            activityType: .running,
+            status: .active,
+            startTime: day1Start,
+            maxHrUsed: 188,
+            source: "live_0x22",
+            lastCheckpointedAt: day1Start
+        )
+        try await db.saveWorkoutSession(initialSession)
+
+        let batch1Samples = [
+            WorkoutHRSampleRecord(sessionId: sessionId, timestampMs: day1Start + 6_000, heartRateBpm: 128, ibiMs: 468, signalQuality: 0.95, hrZone: 2),
+            WorkoutHRSampleRecord(sessionId: sessionId, timestampMs: day1Start + 12_000, heartRateBpm: 145, ibiMs: nil, signalQuality: 0.90, hrZone: 3)
+        ]
+        let checkpoint1 = WorkoutSessionRecord(
+            sessionId: sessionId,
+            activityType: .running,
+            status: .paused,
+            startTime: day1Start,
+            activeDurationSeconds: 12,
+            pausedDurationSeconds: 0,
+            pauseIntervals: [WorkoutPauseInterval(pausedAtMs: day1Start + 12_000, resumedAtMs: nil)],
+            maxHrUsed: 188,
+            averageHeartRate: 136.5,
+            maxHeartRate: 145,
+            minHeartRate: 128,
+            sampleCount: 2,
+            zoneBreakdown: HRZoneBreakdown(zone2Seconds: 6, zone3Seconds: 6),
+            estimatedCalories: 3.0,
+            source: "live_0x22",
+            lastCheckpointedAt: day1Start + 12_000
+        )
+        try await db.checkpointWorkoutSession(checkpoint1, newSamples: batch1Samples)
+
+        // Simulate app relaunch crash recovery on reopened on-disk database
+        let reopened = try DatabaseService(customPath: dbPath)
+        let recovered = try #require(try await reopened.fetchActiveWorkoutSession())
+        #expect(recovered.sessionId == sessionId)
+        #expect(recovered.status == .paused)
+        #expect(recovered.pauseIntervals.count == 1)
+        #expect(recovered.pauseIntervals[0].resumedAtMs == nil)
+        #expect(recovered.maxHrUsed == 188)
+
+        // Checkpoint batch 2 and mark completed -> batch 1 samples MUST still be present!
+        let day1End = day1Start + 2_580_000 // 43m elapsed (42m active, 1m paused)
+        let batch2Samples = [
+            WorkoutHRSampleRecord(sessionId: sessionId, timestampMs: day1Start + 120_000, heartRateBpm: 162, ibiMs: nil, signalQuality: 0.92, hrZone: 4),
+            WorkoutHRSampleRecord(sessionId: sessionId, timestampMs: day1Start + 180_000, heartRateBpm: 174, ibiMs: nil, signalQuality: 0.88, hrZone: 5)
+        ]
+        let completedSession = WorkoutSessionRecord(
+            sessionId: sessionId,
+            activityType: .running,
+            status: .completed,
+            startTime: day1Start,
+            endTime: day1End,
+            activeDurationSeconds: 2_520,
+            pausedDurationSeconds: 60,
+            pauseIntervals: [WorkoutPauseInterval(pausedAtMs: day1Start + 12_000, resumedAtMs: day1Start + 72_000)],
+            maxHrUsed: 188,
+            averageHeartRate: 154.0,
+            maxHeartRate: 174,
+            minHeartRate: 128,
+            sampleCount: 4,
+            zoneBreakdown: HRZoneBreakdown(zone1Seconds: 120, zone2Seconds: 360, zone3Seconds: 600, zone4Seconds: 1_080, zone5Seconds: 360),
+            estimatedCalories: 410.0,
+            source: "live_0x22",
+            notes: "Tempo intervals, crisp air",
+            lastCheckpointedAt: day1End
+        )
+        try await reopened.checkpointWorkoutSession(completedSession, newSamples: batch2Samples)
+
+        #expect(try await reopened.fetchActiveWorkoutSession() == nil)
+        let allSamples = try await reopened.fetchWorkoutHRSamples(sessionId: sessionId)
+        #expect(allSamples.count == 4)
+        #expect(allSamples.map(\.heartRateBpm) == [128, 145, 162, 174])
+        #expect(allSamples[0].ibiMs == 468)
+        #expect(allSamples[3].hrZone == 5)
+
+        // Add a second completed workout on Dec 24 and verify date filtering + availableDates + DatabaseStats.workoutCount
+        let day2Start = Self.utcTimestampMs(year: 2026, month: 12, day: 24, hour: 8, minute: 30)
+        let session2 = WorkoutSessionRecord(
+            sessionId: "workout_\(day2Start)",
+            activityType: .cycling,
+            status: .completed,
+            startTime: day2Start,
+            endTime: day2Start + 1_800_000,
+            activeDurationSeconds: 1_800,
+            maxHrUsed: 188,
+            averageHeartRate: 141.0,
+            maxHeartRate: 164,
+            minHeartRate: 108,
+            sampleCount: 1,
+            zoneBreakdown: HRZoneBreakdown(zone2Seconds: 600, zone3Seconds: 900, zone4Seconds: 300),
+            estimatedCalories: 280.0,
+            source: "mock_0x22"
+        )
+        try await reopened.saveWorkoutSession(session2)
+
+        #expect(try await reopened.fetchWorkoutAvailableDates(timeZone: utc) == ["2026-12-23", "2026-12-24"])
+        let dec23Workouts = try await reopened.fetchWorkoutSessions(forDate: "2026-12-23", timeZone: utc)
+        #expect(dec23Workouts.count == 1)
+        #expect(dec23Workouts[0].notes == "Tempo intervals, crisp air")
+        #expect(dec23Workouts[0].zoneBreakdown.totalSeconds == 2_520)
+        #expect(dec23Workouts[0].zoneBreakdown.seconds(forZone: 4) == 1_080)
+        #expect(abs(dec23Workouts[0].zoneBreakdown.fraction(forZone: 4) - (1080.0 / 2520.0)) < 1e-6)
+        #expect((try await reopened.fetchDatabaseStats()).workoutCount == 2)
+
+        // 3. Reprocess stored raw packets -> MUST NEVER touch workout_sessions or workout_hr_samples!
+        let coordinator = SyncCoordinator(database: reopened)
+        var unixLE = UInt32(day2Start / 1000).littleEndian
+        let tsBody = Data(bytes: &unixLE, count: 4)
+        try await reopened.saveRawPackets([
+            RawIngestionRecord(receivedTimestamp: day2Start, packetType: 0x42, sequenceId: 0, framePayload: tsBody, ringTimestampDecisec: 1_000_000),
+            RawIngestionRecord(receivedTimestamp: day2Start + 1000, packetType: 0x46, sequenceId: 1, framePayload: Data([0x14, 0x0D]), ringTimestampDecisec: 1_000_000)
+        ])
+        _ = try await coordinator.reprocessStoredRawPackets(recomputeEvaluations: false)
+        #expect((try await reopened.fetchAllWorkoutSessions(includeIncomplete: true)).count == 2)
+        #expect((try await reopened.fetchWorkoutHRSamples(sessionId: sessionId)).count == 4)
+
+        // 4. Delete session 1 -> MUST cascade-delete its 4 HR samples while keeping session 2 intact!
+        try await reopened.deleteWorkoutSession(sessionId: sessionId)
+        #expect((try await reopened.fetchWorkoutHRSamples(sessionId: sessionId)).isEmpty)
+        #expect((try await reopened.fetchAllWorkoutSessions()).count == 1)
+        #expect((try await reopened.fetchDatabaseStats()).workoutCount == 1)
+    }
 }

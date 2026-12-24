@@ -60,6 +60,15 @@ public final class OuraRingMock: NSObject, CBPeripheralManagerDelegate, @uncheck
     private var _cachedHistoryEntries: [MockHistoryEntry] = []
     private var _nextHistoryIndex: Int = 0
     private var _lastPageEndTimestamp: UInt32? = nil
+    private var _featureModes: [UInt8: UInt8] = [
+        OuraFeatureId.daytimeHR.rawValue: OuraFeatureMode.automatic.rawValue,
+        OuraFeatureId.exerciseHR.rawValue: OuraFeatureMode.off.rawValue
+    ]
+    private var _realtimeMeasurementsEnabled: Bool = false
+    private var _workoutTraceSequence: UInt8 = 1
+    private var _workoutPollStep: Int = 0
+    private var _lastWorkoutTraceTimestamp: UInt32 = MockDataGenerator.defaultBaseDeciseconds + 500_000
+    private static let simulatedWorkoutBpmCurve: [UInt8] = [96, 114, 132, 146, 158, 166, 162, 148, 128, 112]
     
     /// Whether the virtual peripheral is currently advertising over BLE.
     public var isAdvertising: Bool {
@@ -169,6 +178,13 @@ public final class OuraRingMock: NSObject, CBPeripheralManagerDelegate, @uncheck
             self._cachedHistoryEntries.removeAll()
             self._nextHistoryIndex = 0
             self._lastPageEndTimestamp = nil
+            self._featureModes = [
+                OuraFeatureId.daytimeHR.rawValue: OuraFeatureMode.automatic.rawValue,
+                OuraFeatureId.exerciseHR.rawValue: OuraFeatureMode.off.rawValue
+            ]
+            self._realtimeMeasurementsEnabled = false
+            self._workoutTraceSequence = 1
+            self._workoutPollStep = 0
             self.lock.unlock()
         }
     }
@@ -183,6 +199,13 @@ public final class OuraRingMock: NSObject, CBPeripheralManagerDelegate, @uncheck
         _cachedHistoryEntries.removeAll()
         _nextHistoryIndex = 0
         _lastPageEndTimestamp = nil
+        _featureModes = [
+            OuraFeatureId.daytimeHR.rawValue: OuraFeatureMode.automatic.rawValue,
+            OuraFeatureId.exerciseHR.rawValue: OuraFeatureMode.off.rawValue
+        ]
+        _realtimeMeasurementsEnabled = false
+        _workoutTraceSequence = 1
+        _workoutPollStep = 0
         lock.unlock()
     }
     
@@ -350,6 +373,40 @@ public final class OuraRingMock: NSObject, CBPeripheralManagerDelegate, @uncheck
             } else {
                 maxEvents = 16
             }
+
+            // When Exercise HR (.requested = 0x02) is active, emit live 0x73 workout HR trace pairs!
+            lock.lock()
+            let exerciseActive = _featureModes[OuraFeatureId.exerciseHR.rawValue] == OuraFeatureMode.requested.rawValue
+            if exerciseActive {
+                let step = _workoutPollStep
+                let targetBpm = Self.simulatedWorkoutBpmCurve[step % Self.simulatedWorkoutBpmCurve.count]
+                let traceTs = max(requestedStart, _lastWorkoutTraceTimestamp &+ 60)
+                let seq = _workoutTraceSequence
+                _workoutPollStep += 1
+                _workoutTraceSequence &+= 3
+                _lastWorkoutTraceTimestamp = traceTs &+ 2
+                lock.unlock()
+
+                let tracePackets = generator.generateWorkoutEhrTracePair(
+                    timestampDeciseconds: traceTs,
+                    baseSequence: seq,
+                    targetBpm: targetBpm,
+                    includeMotionArtifact: true
+                )
+                var stream = Data()
+                for pkt in tracePackets {
+                    stream.append(pkt.encode())
+                }
+                var summaryPayload = Data(capacity: 6)
+                summaryPayload.append(UInt8(clamping: tracePackets.count))
+                summaryPayload.append(0x00)
+                var zeroBytesLeft: UInt32 = 0
+                withUnsafeBytes(of: &zeroBytesLeft) { summaryPayload.append(contentsOf: $0) }
+                stream.append(Packet(tag: 0x11, payload: summaryPayload).encode())
+                log("Exercise HR micro-poll (0x10): emitting \(tracePackets.count)x 0x73 trace packets (targetBpm=\(targetBpm), ts=\(traceTs))")
+                return stream
+            }
+            lock.unlock()
             
             lock.lock()
             if _cachedHistoryEntries.isEmpty {
@@ -404,6 +461,77 @@ public final class OuraRingMock: NSObject, CBPeripheralManagerDelegate, @uncheck
             return stream
         }
         
+        // 7b. Extended Feature Status (0x2F / 0x20) & SetFeatureModeExtended (0x2F / 0x22) — gated on authentication
+        if packet.tag == 0x2F, let extTag = packet.extendedTag, (extTag == 0x20 || extTag == 0x22) {
+            lock.lock()
+            let authed = _isAuthenticated
+            lock.unlock()
+            guard authed else {
+                log("WARNING: Rejected 0x2F/0x\(String(format: "%02X", extTag)) — central is not authenticated.")
+                return nil
+            }
+            let b = Array(packet.payload)
+            guard b.count >= 2 else { return nil }
+            let featureId = b[1]
+            let mode: UInt8
+            lock.lock()
+            if extTag == 0x22, b.count >= 3 {
+                mode = b[2]
+                _featureModes[featureId] = mode
+                if featureId == OuraFeatureId.exerciseHR.rawValue && mode == OuraFeatureMode.requested.rawValue {
+                    _workoutPollStep = 0
+                    _workoutTraceSequence = 1
+                }
+                lock.unlock()
+                log(String(format: "Feature 0x2F/0x22 (fid=0x%02X mode=0x%02X): replying 0x2F/0x23 status=0x00", featureId, mode))
+                return Packet(tag: 0x2F, payload: Data([0x23, featureId, 0x00])).encode()
+            } else {
+                mode = _featureModes[featureId] ?? (featureId == OuraFeatureId.exerciseHR.rawValue ? OuraFeatureMode.off.rawValue : OuraFeatureMode.automatic.rawValue)
+            }
+            lock.unlock()
+            let activeState: UInt8 = (mode == OuraFeatureMode.requested.rawValue) ? 0x02 : (mode == OuraFeatureMode.automatic.rawValue ? 0x01 : 0x00)
+            let subFlag: UInt8 = (mode == OuraFeatureMode.requestedSubscription.rawValue) ? 0x01 : 0x00
+            log(String(format: "Feature 0x2F/0x20 (fid=0x%02X): replying 0x2F/0x21 mode=0x%02X state=0x%02X sub=0x%02X", featureId, mode, activeState, subFlag))
+            return Packet(tag: 0x2F, payload: Data([0x21, featureId, mode, 0x01, activeState, subFlag])).encode()
+        }
+
+        // 7c. Top-level SetFeatureMode (0x22) -> 0x23 ACK — gated on authentication
+        if packet.tag == 0x22 {
+            lock.lock()
+            let authed = _isAuthenticated
+            lock.unlock()
+            guard authed else {
+                log("WARNING: Rejected SetFeatureMode (0x22) — central is not authenticated.")
+                return nil
+            }
+            let b = Array(packet.payload)
+            guard b.count >= 2 else { return nil }
+            let featureId = b[0]
+            let mode = b[1]
+            lock.lock()
+            _featureModes[featureId] = mode
+            lock.unlock()
+            log(String(format: "SetFeatureMode (0x22 -> 0x23): fid=0x%02X mode=0x%02X", featureId, mode))
+            return Packet(tag: 0x23, payload: Data([0x00, featureId, mode])).encode()
+        }
+
+        // 7d. SetRealtimeMeasurements (0x06) -> 0x07 [0x00] ACK — gated on authentication
+        if packet.tag == 0x06 {
+            lock.lock()
+            let authed = _isAuthenticated
+            lock.unlock()
+            guard authed else {
+                log("WARNING: Rejected SetRealtimeMeasurements (0x06) — central is not authenticated.")
+                return nil
+            }
+            let enabled = (packet.payload.first ?? 0x00) != 0x00
+            lock.lock()
+            _realtimeMeasurementsEnabled = enabled
+            lock.unlock()
+            log("SetRealtimeMeasurements (0x06 -> 0x07): enabled=\(enabled)")
+            return Packet(tag: 0x07, payload: Data([0x00])).encode()
+        }
+
         log("Unhandled opcode 0x\(String(format: "%02X", packet.tag)) (\(packet.payload.count) payload bytes)")
         return nil
     }
@@ -504,6 +632,13 @@ public final class OuraRingMock: NSObject, CBPeripheralManagerDelegate, @uncheck
             _cachedHistoryEntries.removeAll()
             _nextHistoryIndex = 0
             _lastPageEndTimestamp = nil
+            _featureModes = [
+                OuraFeatureId.daytimeHR.rawValue: OuraFeatureMode.automatic.rawValue,
+                OuraFeatureId.exerciseHR.rawValue: OuraFeatureMode.off.rawValue
+            ]
+            _realtimeMeasurementsEnabled = false
+            _workoutTraceSequence = 1
+            _workoutPollStep = 0
         }
         lock.unlock()
         

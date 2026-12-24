@@ -6,12 +6,13 @@ import OpenRingAI
 import UIKit
 #endif
 
-/// Top-level tab destinations in OpenRing's 4-tab shell (DEC-018).
+/// Top-level tab destinations in OpenRing's 5-tab shell (DEC-018, v0.8).
 public enum OpenRingTab: Int, CaseIterable, Hashable, Sendable {
     case readiness = 0
     case sleep = 1
-    case recovery = 2
-    case settings = 3
+    case workouts = 2
+    case recovery = 3
+    case settings = 4
 }
 
 @MainActor
@@ -22,12 +23,14 @@ public final class TabNavigationModel: ObservableObject {
     }
 }
 
-/// Root 4-tab navigation shell for OpenRing (DEC-018).
+/// Root 5-tab navigation shell for OpenRing (DEC-018, v0.8).
 public struct MainTabView: View {
     private static let onboardingCompletedKey = "org.openring.hasCompletedOnboarding"
 
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var dashboardVM: DashboardViewModel
     @StateObject private var sleepVM: SleepViewModel
+    @StateObject private var workoutVM: WorkoutViewModel
     @StateObject private var coachVM: CoachViewModel
     @StateObject private var settingsVM: SettingsViewModel
     @StateObject private var navigationModel = TabNavigationModel()
@@ -60,6 +63,14 @@ public struct MainTabView: View {
         _sleepVM = StateObject(
             wrappedValue: SleepViewModel(
                 database: database,
+                diagnosticLogger: diagnosticLogger
+            )
+        )
+        _workoutVM = StateObject(
+            wrappedValue: WorkoutViewModel(
+                database: database,
+                bleEngine: bleEngine,
+                inferenceService: inferenceService,
                 diagnosticLogger: diagnosticLogger
             )
         )
@@ -103,6 +114,15 @@ public struct MainTabView: View {
             }
             .tag(OpenRingTab.sleep)
 
+            WorkoutsView(
+                viewModel: workoutVM,
+                onNavigateToSettings: navigateToSettings
+            )
+            .tabItem {
+                Label("Workouts", systemImage: "figure.run")
+            }
+            .tag(OpenRingTab.workouts)
+
             RecoveryCoachView(
                 viewModel: coachVM,
                 onNavigateToSettings: navigateToSettings
@@ -119,10 +139,20 @@ public struct MainTabView: View {
                 .tag(OpenRingTab.settings)
         }
         .tint(Theme.nominal)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if workoutVM.isWorkoutActive && navigationModel.selectedTab != .workouts {
+                activeWorkoutReturnBanner
+            }
+        }
         .simultaneousGesture(tabSwipeGesture)
         .onChange(of: isScrubbingHypnogram) { wasScrubbing, nowScrubbing in
             if wasScrubbing && !nowScrubbing {
                 lastHypnogramScrubEndedAt = Date()
+            }
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            Task {
+                await workoutVM.handleScenePhaseChanged(isForeground: newPhase == .active)
             }
         }
         .sheet(isPresented: $showingOnboarding) {
@@ -140,6 +170,56 @@ public struct MainTabView: View {
         .task {
             await observeSyncCompletions()
         }
+    }
+
+    // MARK: - Active Workout Return Banner
+
+    private var activeWorkoutReturnBanner: some View {
+        let accent: Color = workoutVM.isPaused || workoutVM.isReconnecting
+            ? Theme.strain
+            : (workoutVM.currentZone.map { Theme.hrZoneColor(for: $0) } ?? Theme.optimal)
+        let statusLabel: String = workoutVM.isReconnecting
+            ? "RECONNECTING"
+            : (workoutVM.isPaused ? "PAUSED" : "LIVE")
+        let bpmLabel: String = workoutVM.currentBpm.map { "\($0) bpm" } ?? "-- bpm"
+
+        return Button {
+            navigationModel.selectedTab = .workouts
+        } label: {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(accent)
+                    .frame(width: 8, height: 8)
+                Text("\(statusLabel) · \(bpmLabel)")
+                    .font(.caption)
+                    .fontWeight(.bold)
+                    .monospacedDigit()
+                    .foregroundColor(accent)
+                Text("· \(WorkoutViewModel.formatElapsed(workoutVM.elapsedActiveSeconds))")
+                    .font(.caption)
+                    .monospacedDigit()
+                    .foregroundColor(.primary)
+                Spacer(minLength: 4)
+                Text("Return")
+                    .font(.caption2)
+                    .fontWeight(.semibold)
+                    .foregroundColor(.secondary)
+                Image(systemName: "chevron.right")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(Theme.secondaryBackground)
+            .overlay(
+                Rectangle()
+                    .fill(accent.opacity(0.28))
+                    .frame(height: 1),
+                alignment: .bottom
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Active workout running, \(bpmLabel). Tap to return to Workouts tab.")
     }
 
     // MARK: - Horizontal Tab Swipe Navigation
@@ -181,7 +261,7 @@ public struct MainTabView: View {
     // MARK: - Reactive Fan-Out
 
     /// Consumes single-consumer `BLEEngine` AsyncStreams once and fans updates out to
-    /// both `DashboardViewModel` and `SettingsViewModel` without stream contention.
+    /// `DashboardViewModel`, `WorkoutViewModel`, and `SettingsViewModel` without stream contention.
     private func observeSharedBLEStreams() async {
         guard let engine = bleEngine else { return }
 
@@ -189,29 +269,35 @@ public struct MainTabView: View {
         let initialTelemetry = await engine.currentTelemetry()
         let initialSyncStatus = await engine.currentSyncStatus()
         let initialCharging = await engine.isRingCharging
+        let initialWorkoutStreamState = await engine.workoutStreamState
         dashboardVM.updateBLEState(initialState, battery: initialTelemetry.batteryPercent)
         dashboardVM.updateSyncStatus(initialSyncStatus)
         dashboardVM.updateChargingState(initialCharging)
+        workoutVM.updateBLEState(initialState, battery: initialTelemetry.batteryPercent)
+        workoutVM.updateChargingState(initialCharging)
+        workoutVM.updateWorkoutStreamState(initialWorkoutStreamState)
         settingsVM.updateBLEState(initialState)
         settingsVM.updateTelemetry(initialTelemetry)
         settingsVM.updateSyncStatus(initialSyncStatus)
         settingsVM.updateChargingState(initialCharging)
 
         await withTaskGroup(of: Void.self) { group in
-            group.addTask { [dashboardVM, settingsVM] in
+            group.addTask { [dashboardVM, workoutVM, settingsVM] in
                 for await state in engine.states {
                     guard !Task.isCancelled else { break }
                     await MainActor.run {
                         dashboardVM.updateBLEState(state)
+                        workoutVM.updateBLEState(state)
                         settingsVM.updateBLEState(state)
                     }
                 }
             }
-            group.addTask { [dashboardVM, settingsVM] in
+            group.addTask { [dashboardVM, workoutVM, settingsVM] in
                 for await telemetry in engine.telemetry {
                     guard !Task.isCancelled else { break }
                     await MainActor.run {
                         dashboardVM.updateTelemetry(telemetry)
+                        workoutVM.updateTelemetry(telemetry)
                         settingsVM.updateTelemetry(telemetry)
                     }
                 }
@@ -233,12 +319,29 @@ public struct MainTabView: View {
                     }
                 }
             }
-            group.addTask { [dashboardVM, settingsVM] in
+            group.addTask { [dashboardVM, workoutVM, settingsVM] in
                 for await isCharging in engine.chargingStates {
                     guard !Task.isCancelled else { break }
                     await MainActor.run {
                         dashboardVM.updateChargingState(isCharging)
+                        workoutVM.updateChargingState(isCharging)
                         settingsVM.updateChargingState(isCharging)
+                    }
+                }
+            }
+            group.addTask { [workoutVM] in
+                for await streamState in engine.workoutStreamStates {
+                    guard !Task.isCancelled else { break }
+                    await MainActor.run {
+                        workoutVM.updateWorkoutStreamState(streamState)
+                    }
+                }
+            }
+            group.addTask { [workoutVM] in
+                for await sample in engine.liveHeartRateSamples {
+                    guard !Task.isCancelled else { break }
+                    await MainActor.run {
+                        workoutVM.ingestLiveSample(sample)
                     }
                 }
             }

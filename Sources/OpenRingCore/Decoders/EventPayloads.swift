@@ -398,6 +398,52 @@ public struct MotionPeriod: Sendable, Codable, Equatable {
     }
 }
 
+/// Single spectral frequency peak inside a Gen 3 Exercise HR trace packet (Tag 0x73).
+public struct EhrSpectralPeak: Sendable, Codable, Equatable {
+    public let bpmStart: UInt8
+    public let bpmEnd: UInt8
+    public let amplitude: UInt8
+
+    public init(bpmStart: UInt8, bpmEnd: UInt8, amplitude: UInt8) {
+        self.bpmStart = bpmStart
+        self.bpmEnd = bpmEnd
+        self.amplitude = amplitude
+    }
+
+    /// Midpoint frequency of this spectral peak in BPM.
+    public var midpointBpm: Double {
+        (Double(bpmStart) + Double(bpmEnd)) / 2.0
+    }
+}
+
+/// Sensor channel carried by a Gen 3 Exercise HR trace packet (Tag 0x73).
+public enum EhrTraceChannel: UInt8, Sendable, Codable, Equatable {
+    case ppg = 0x00
+    case accelerometer = 0x01
+}
+
+/// Gen 3 Exercise HR 512-point FFT spectral peak trace (Tag 0x73).
+public struct EhrTraceEvent: Sendable, Codable, Equatable {
+    public let sequence: UInt8
+    public let channel: EhrTraceChannel
+    public let peaks: [EhrSpectralPeak]
+
+    public init(sequence: UInt8, channel: EhrTraceChannel, peaks: [EhrSpectralPeak]) {
+        self.sequence = sequence
+        self.channel = channel
+        self.peaks = peaks
+    }
+}
+
+/// Gen 3 Exercise HR 2-second accelerometer intensity bins (Tag 0x74).
+public struct EhrAcmIntensityEvent: Sendable, Codable, Equatable {
+    public let intensities: [UInt16]
+
+    public init(intensities: [UInt16]) {
+        self.intensities = intensities
+    }
+}
+
 /// Typed representations of decoded Oura history event payloads.
 public enum EventPayload: Sendable, Codable, Equatable {
     /// 5-minute rolling HRV and resting heart rate averages (Tag 0x5D).
@@ -447,6 +493,12 @@ public enum EventPayload: Sendable, Codable, Equatable {
 
     /// Compact motion period summary with 2-bit activity symbols (Tag 0x6B).
     case motionPeriod(MotionPeriod)
+
+    /// Gen 3 Exercise HR spectral peak trace (Tag 0x73).
+    case ehrTrace(EhrTraceEvent)
+
+    /// Gen 3 Exercise HR 2-second accelerometer intensity bins (Tag 0x74).
+    case ehrAcmIntensity(EhrAcmIntensityEvent)
 
     /// 30-second nocturnal sleep period telemetry (Tag 0x6A).
     case sleepPeriodInfo(SleepPeriodInfo)

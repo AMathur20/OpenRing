@@ -321,6 +321,48 @@ public struct RingEvent: Sendable, Equatable {
             )
             return ("sleep_acm_period", .sleepAcmPeriod(acm))
 
+        case 0x73:
+            // Exercise HR spectral trace (>= 2 bytes): [seq:1B][channel:1B][N x 3B (bpmStart, bpmEnd, amplitude)]
+            guard body.count >= 2 else {
+                return ("ehr_trace_event", .raw(bytes: body))
+            }
+            let b = Array(body)
+            let seq = b[0]
+            guard let channel = EhrTraceChannel(rawValue: b[1]) else {
+                return ("ehr_trace_event", .raw(bytes: body))
+            }
+            let peakCount = (b.count - 2) / 3
+            var peaks: [EhrSpectralPeak] = []
+            peaks.reserveCapacity(peakCount)
+            for i in 0..<peakCount {
+                let offset = 2 + (i * 3)
+                peaks.append(EhrSpectralPeak(
+                    bpmStart: b[offset],
+                    bpmEnd: b[offset + 1],
+                    amplitude: b[offset + 2]
+                ))
+            }
+            return ("ehr_trace_event", .ehrTrace(EhrTraceEvent(
+                sequence: seq,
+                channel: channel,
+                peaks: peaks
+            )))
+
+        case 0x74:
+            // Exercise HR 2-second ACM intensity bins (>= 2 bytes): N x UInt16 LE
+            guard body.count >= 2 else {
+                return ("ehr_acm_intensity_event", .raw(bytes: body))
+            }
+            let b = Array(body)
+            let count = b.count / 2
+            var intensities: [UInt16] = []
+            intensities.reserveCapacity(count)
+            for i in 0..<count {
+                let value = UInt16(b[i * 2]) | (UInt16(b[i * 2 + 1]) << 8)
+                intensities.append(value)
+            }
+            return ("ehr_acm_intensity_event", .ehrAcmIntensity(EhrAcmIntensityEvent(intensities: intensities)))
+
         case 0x80:
             // Green IBI + quality: pairs of bytes (ibi_ms = (b1 & 7) | (b0 << 3), q = (b1 >> 3) & 3)
             var ibis: [UInt16] = []

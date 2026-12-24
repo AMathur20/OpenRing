@@ -90,12 +90,12 @@ struct OpenRingUITests {
         #expect(TemperatureUnit.current == .celsius)
     }
 
-    @Test("OpenRingVersion exposes canonical v0.7.6 app version, release tag, and GitHub release URL")
+    @Test("OpenRingVersion exposes canonical v0.8 app version, release tag, and GitHub release URL")
     func testOpenRingVersionMetadata() {
-        #expect(OpenRingVersion.appVersion == "0.7.6")
-        #expect(OpenRingVersion.releaseTag == "v0.7.6")
+        #expect(OpenRingVersion.appVersion == "0.8.0")
+        #expect(OpenRingVersion.releaseTag == "v0.8")
         #expect(OpenRingVersion.githubRepoURL.absoluteString == "https://github.com/AMathur20/OpenRing")
-        #expect(OpenRingVersion.githubReleaseURL.absoluteString == "https://github.com/AMathur20/OpenRing/releases/tag/v0.7.6")
+        #expect(OpenRingVersion.githubReleaseURL.absoluteString == "https://github.com/AMathur20/OpenRing/releases/tag/v0.8")
     }
 
     @Test("SettingsViewModel observes live LLMInferenceService runtime snapshots without app restart")
@@ -1139,7 +1139,7 @@ struct OpenRingUITests {
 
         let report = vm.formattedRawTagInspectorReport()
         #expect(report.contains("OpenRing Raw Event Tag Inspector Report"))
-        #expect(report.contains("Release Tag: v0.7.6"))
+        #expect(report.contains("Release Tag: v0.8"))
         #expect(report.contains("Ring Firmware: 3.0.1 | Battery: 84%"))
         #expect(report.contains("=== Observed Packet Tags (2) ==="))
         #expect(report.contains("0x80 green_ibi_quality [Recognized] | 2x"))
@@ -1926,5 +1926,287 @@ struct OpenRingUITests {
 
         // Empty available dates
         #expect(DateNavigationHeader.resolveSelection(for: exactPick, availableDates: [], calendar: calendar) == nil)
+    }
+
+    @Test("SettingsViewModel.runWorkoutFeatureModeProbe fails gracefully when ring is disconnected or BLE engine is absent")
+    @MainActor
+    func testSettingsWorkoutFeatureProbeFailsGracefullyWhenDisconnected() async throws {
+        let logger = DiagnosticLogger(capacity: 50)
+        let db = try DatabaseService(inMemory: true, logger: logger)
+
+        // 1. Disconnected real BLEEngine
+        let bleEngine = BLEEngine(authKey: Data(repeating: 0xAB, count: 16), logger: logger)
+        let vm = SettingsViewModel(
+            database: db,
+            bleEngine: bleEngine,
+            keyStore: InMemoryAuthKeyStore(),
+            diagnosticLogger: logger
+        )
+
+        #expect(vm.isConnectedAndAuthenticated == false)
+        vm.updateBLEState(.connected(authenticated: false))
+        #expect(vm.isConnected == true)
+        #expect(vm.isConnectedAndAuthenticated == false)
+        vm.updateBLEState(.connected(authenticated: true))
+        #expect(vm.isConnectedAndAuthenticated == true)
+        vm.updateBLEState(.disconnected)
+        #expect(vm.isConnectedAndAuthenticated == false)
+
+        let disconnectedResult = await vm.runWorkoutFeatureModeProbe(listenSeconds: 0.1)
+        #expect(disconnectedResult == nil)
+        #expect(vm.isRunningWorkoutProbe == false)
+        #expect(vm.workoutProbeStatus == nil)
+        #expect(vm.showingExportSheet == false)
+        #expect(vm.workoutProbeFileURL == nil)
+        let disconnectedError = try #require(vm.exportErrorMessage)
+        #expect(disconnectedError.contains("Workout HR (0x22) probe failed"))
+
+        // 2. Nil BLEEngine fallback
+        let nilEngineVM = SettingsViewModel(
+            database: db,
+            bleEngine: nil,
+            keyStore: InMemoryAuthKeyStore(),
+            diagnosticLogger: logger
+        )
+        let nilResult = await nilEngineVM.runWorkoutFeatureModeProbe(listenSeconds: 0.1)
+        #expect(nilResult == nil)
+        #expect(nilEngineVM.isRunningWorkoutProbe == false)
+        #expect(nilEngineVM.workoutProbeStatus == nil)
+        let nilError = try #require(nilEngineVM.exportErrorMessage)
+        #expect(nilError.contains("BLE engine is unavailable"))
+    }
+
+    // MARK: - v0.8 Workout Tracking, 5-Tab Shell & Heart Rate Zone Preferences Tests
+
+    @Test("OpenRingTab exposes 5-tab order and HeartRateZonePreference computes Tanaka + manual Max HR override cleanly")
+    func testFiveTabOrderAndHeartRateZonePreferences() {
+        #expect(OpenRingTab.allCases == [.readiness, .sleep, .workouts, .recovery, .settings])
+        #expect(OpenRingTab.readiness.rawValue == 0)
+        #expect(OpenRingTab.sleep.rawValue == 1)
+        #expect(OpenRingTab.workouts.rawValue == 2)
+        #expect(OpenRingTab.recovery.rawValue == 3)
+        #expect(OpenRingTab.settings.rawValue == 4)
+
+        let prevAge = UserDefaults.standard.object(forKey: HeartRateZonePreference.ageDefaultsKey)
+        let prevOverride = UserDefaults.standard.object(forKey: HeartRateZonePreference.manualMaxHrOverrideDefaultsKey)
+        defer {
+            if let prevAge {
+                UserDefaults.standard.set(prevAge, forKey: HeartRateZonePreference.ageDefaultsKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: HeartRateZonePreference.ageDefaultsKey)
+            }
+            if let prevOverride {
+                UserDefaults.standard.set(prevOverride, forKey: HeartRateZonePreference.manualMaxHrOverrideDefaultsKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: HeartRateZonePreference.manualMaxHrOverrideDefaultsKey)
+            }
+        }
+
+        // Default age 30 -> Tanaka 208 - 0.7 * 30 = 187 bpm
+        UserDefaults.standard.removeObject(forKey: HeartRateZonePreference.ageDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: HeartRateZonePreference.manualMaxHrOverrideDefaultsKey)
+        #expect(HeartRateZonePreference.currentAge == 30)
+        #expect(HeartRateZonePreference.tanakaMaxHeartRate == 187)
+        #expect(HeartRateZonePreference.manualMaxHeartRateOverride == nil)
+        #expect(HeartRateZonePreference.effectiveMaxHeartRate == 187)
+
+        // Custom age 40 -> Tanaka 208 - 28 = 180 bpm
+        UserDefaults.standard.set(40, forKey: HeartRateZonePreference.ageDefaultsKey)
+        #expect(HeartRateZonePreference.currentAge == 40)
+        #expect(HeartRateZonePreference.tanakaMaxHeartRate == 180)
+        #expect(HeartRateZonePreference.effectiveMaxHeartRate == 180)
+
+        // Age clamping boundaries
+        UserDefaults.standard.set(5, forKey: HeartRateZonePreference.ageDefaultsKey)
+        #expect(HeartRateZonePreference.currentAge == HeartRateZonePreference.validAgeRange.lowerBound)
+        UserDefaults.standard.set(140, forKey: HeartRateZonePreference.ageDefaultsKey)
+        #expect(HeartRateZonePreference.currentAge == HeartRateZonePreference.validAgeRange.upperBound)
+
+        // Manual Max HR override supersedes Tanaka and clamps to valid range
+        UserDefaults.standard.set(40, forKey: HeartRateZonePreference.ageDefaultsKey)
+        UserDefaults.standard.set(195, forKey: HeartRateZonePreference.manualMaxHrOverrideDefaultsKey)
+        #expect(HeartRateZonePreference.manualMaxHeartRateOverride == 195)
+        #expect(HeartRateZonePreference.effectiveMaxHeartRate == 195)
+
+        // Clearing override (0) reverts cleanly to Tanaka
+        UserDefaults.standard.set(0, forKey: HeartRateZonePreference.manualMaxHrOverrideDefaultsKey)
+        #expect(HeartRateZonePreference.manualMaxHeartRateOverride == nil)
+        #expect(HeartRateZonePreference.effectiveMaxHeartRate == 180)
+
+        // Verify all 5 standard HR zones produce monotonically increasing BPM bands
+        let ranges = HeartRateZone.allCases.map { $0.bpmRange(maxHeartRate: 190) }
+        #expect(ranges.count == 5)
+        for i in 1..<ranges.count {
+            #expect(ranges[i].lowerBound > ranges[i - 1].lowerBound)
+            #expect(ranges[i].upperBound >= ranges[i - 1].upperBound)
+        }
+    }
+
+    @Test("WorkoutViewModel runs live start -> sample -> pause -> resume -> finish lifecycle, gates AI preload, and deletes history")
+    @MainActor
+    func testWorkoutViewModelLifecyclePauseResumeAndHistoryDelete() async throws {
+        let logger = DiagnosticLogger(capacity: 50)
+        let db = try DatabaseService(inMemory: true, logger: logger)
+        let backend = MockInferenceBackend(isLoadedInitially: true)
+        let inferenceService = LLMInferenceService(backend: backend, database: db, isForeground: true, logger: logger)
+        let vm = WorkoutViewModel(
+            database: db,
+            bleEngine: nil,
+            inferenceService: inferenceService,
+            diagnosticLogger: logger
+        )
+
+        await vm.startWorkout(activityType: .running, maxHeartRate: 190)
+        #expect(vm.isWorkoutActive == true)
+        #expect(vm.isPaused == false)
+        #expect(vm.activeMaxHeartRateUsed == 190)
+        #expect(await inferenceService.isWorkoutActive == true)
+
+        let baseDate = Date()
+        vm.ingestLiveSample(LiveHeartRateSample(timestamp: baseDate, bpm: 120, ibiMs: 500, signalQuality: 0.95, source: .simulated))
+        vm.ingestLiveSample(LiveHeartRateSample(timestamp: baseDate.addingTimeInterval(6), bpm: 145, ibiMs: 414, signalQuality: 0.96, source: .simulated))
+        vm.ingestLiveSample(LiveHeartRateSample(timestamp: baseDate.addingTimeInterval(12), bpm: 165, ibiMs: 364, signalQuality: 0.94, source: .simulated))
+
+        #expect(vm.liveSamples.count == 3)
+        #expect(vm.currentBpm == 165)
+        #expect(vm.currentZone == .zone4)
+        #expect(vm.liveMaxHeartRate == 165)
+        #expect(vm.liveMinHeartRate == 120)
+
+        // Pause must ignore incoming samples
+        await vm.pauseWorkout()
+        #expect(vm.isPaused == true)
+        vm.ingestLiveSample(LiveHeartRateSample(timestamp: baseDate.addingTimeInterval(18), bpm: 175, ibiMs: 343, signalQuality: 0.95, source: .simulated))
+        #expect(vm.liveSamples.count == 3)
+
+        // Resume accepts samples again
+        await vm.resumeWorkout()
+        #expect(vm.isPaused == false)
+        vm.ingestLiveSample(LiveHeartRateSample(timestamp: baseDate.addingTimeInterval(24), bpm: 150, ibiMs: 400, signalQuality: 0.97, source: .simulated))
+        #expect(vm.liveSamples.count == 4)
+
+        // Finish persists completed workout and clears AI preload suppression
+        let completed = try #require(await vm.finishWorkout(discard: false))
+        #expect(vm.isWorkoutActive == false)
+        #expect(await inferenceService.isWorkoutActive == false)
+        #expect(completed.status == .completed)
+        #expect(completed.activityType == .running)
+        #expect(completed.maxHrUsed == 190)
+        #expect(completed.sampleCount == 4)
+        #expect(vm.recentWorkouts.contains(where: { $0.sessionId == completed.sessionId }))
+
+        // Delete removes workout and cascades child samples
+        await vm.deleteWorkout(sessionId: completed.sessionId)
+        #expect(vm.recentWorkouts.isEmpty)
+        #expect(await vm.fetchSamples(for: completed.sessionId).isEmpty)
+    }
+
+    @Test("WorkoutViewModel surfaces unfinished crash recovery banner and caps completed duration at last checkpoint")
+    @MainActor
+    func testWorkoutViewModelCrashRecoveryBannerAndSave() async throws {
+        let logger = DiagnosticLogger(capacity: 50)
+        let db = try DatabaseService(inMemory: true, logger: logger)
+
+        let startMs: Int64 = 1_751_200_000_000
+        let lastCheckpointMs = startMs + 600_000 // 10 minutes
+        let orphaned = WorkoutSessionRecord(
+            sessionId: "workout_crashed_1",
+            activityType: .cycling,
+            status: .active,
+            startTime: startMs,
+            endTime: nil,
+            activeDurationSeconds: 600,
+            pausedDurationSeconds: 0,
+            pauseIntervals: [],
+            maxHrUsed: 185,
+            averageHeartRate: 142.0,
+            maxHeartRate: 152,
+            minHeartRate: 132,
+            sampleCount: 2,
+            zoneBreakdown: HRZoneBreakdown(zone3Seconds: 600),
+            estimatedCalories: 95.0,
+            source: "live_0x22",
+            notes: nil,
+            lastCheckpointedAt: lastCheckpointMs
+        )
+        try await db.checkpointWorkoutSession(orphaned, newSamples: [
+            WorkoutHRSampleRecord(sessionId: orphaned.sessionId, timestampMs: startMs + 60_000, heartRateBpm: 132.0, hrZone: 3),
+            WorkoutHRSampleRecord(sessionId: orphaned.sessionId, timestampMs: lastCheckpointMs, heartRateBpm: 152.0, hrZone: 4)
+        ])
+
+        let vm = WorkoutViewModel(database: db, bleEngine: nil, diagnosticLogger: logger)
+        await vm.checkForRecoverableSession()
+        #expect(vm.recoverableSession?.sessionId == "workout_crashed_1")
+
+        await vm.saveRecoveredSessionAsCompleted()
+        #expect(vm.recoverableSession == nil)
+        #expect(vm.recentWorkouts.count == 1)
+        let saved = try #require(vm.recentWorkouts.first)
+        #expect(saved.status == .completed)
+        #expect(saved.endTime == lastCheckpointMs)
+        #expect(saved.activeDurationSeconds == 600)
+        #expect(saved.sampleCount == 2)
+    }
+
+    @Test("SettingsViewModel refreshes totalWorkouts and exports RFC 4180 CSV + lossless JSON WorkoutExportBundles")
+    @MainActor
+    func testSettingsWorkoutsStatsAndCSVJSONExports() async throws {
+        let logger = DiagnosticLogger(capacity: 50)
+        let db = try DatabaseService(inMemory: true, logger: logger)
+        let vm = SettingsViewModel(database: db, keyStore: InMemoryAuthKeyStore(), diagnosticLogger: logger)
+
+        let startMs: Int64 = 1_751_300_000_000
+        let endMs = startMs + 1_800_000
+        let workout = WorkoutSessionRecord(
+            sessionId: "workout_export_1",
+            activityType: .hiit,
+            status: .completed,
+            startTime: startMs,
+            endTime: endMs,
+            activeDurationSeconds: 1_800,
+            pausedDurationSeconds: 60,
+            pauseIntervals: [WorkoutPauseInterval(pausedAtMs: startMs + 900_000, resumedAtMs: startMs + 960_000)],
+            maxHrUsed: 187,
+            averageHeartRate: 156.5,
+            maxHeartRate: 179,
+            minHeartRate: 112,
+            sampleCount: 2,
+            zoneBreakdown: HRZoneBreakdown(zone2Seconds: 300, zone3Seconds: 600, zone4Seconds: 700, zone5Seconds: 200),
+            estimatedCalories: 342.5,
+            source: "live_0x22",
+            notes: "Track intervals, \"strong\" finish",
+            lastCheckpointedAt: endMs
+        )
+        try await db.checkpointWorkoutSession(workout, newSamples: [
+            WorkoutHRSampleRecord(sessionId: workout.sessionId, timestampMs: startMs + 60_000, heartRateBpm: 140.0, ibiMs: 428, signalQuality: 0.95, hrZone: 3),
+            WorkoutHRSampleRecord(sessionId: workout.sessionId, timestampMs: startMs + 600_000, heartRateBpm: 179.0, ibiMs: 335, signalQuality: 0.92, hrZone: 5)
+        ])
+
+        await vm.refreshDatabaseStats()
+        #expect(vm.totalWorkouts == 1)
+
+        // CSV export with RFC 4180 escaping on notes
+        let csv = await vm.exportWorkoutsToCSV()
+        #expect(csv.contains("sessionId,activityType,status,startTime,endTime,activeDurationSeconds"))
+        #expect(csv.contains("workout_export_1,hiit,completed,\(startMs),\(endMs),1800,60,187,156.5,179,112,2,0,300,600,700,200,342.5,live_0x22,\"Track intervals, \"\"strong\"\" finish\""))
+        #expect(vm.exportFormat == "CSV")
+        #expect(vm.exportTitle == "Workouts (CSV)")
+        let csvURL = try #require(vm.exportFileURL)
+        #expect(csvURL.lastPathComponent == "openring-workouts.csv")
+        #expect(try String(contentsOf: csvURL, encoding: .utf8) == csv)
+
+        // Lossless JSON export (WorkoutExportBundle array)
+        let json = await vm.exportWorkoutsToJSON()
+        #expect(vm.exportFormat == "JSON")
+        #expect(vm.exportTitle == "Workouts (JSON)")
+        let jsonURL = try #require(vm.exportFileURL)
+        #expect(jsonURL.lastPathComponent == "openring-workouts.json")
+        #expect(try String(contentsOf: jsonURL, encoding: .utf8) == json)
+
+        let decodedBundles = try JSONDecoder().decode([WorkoutExportBundle].self, from: Data(json.utf8))
+        #expect(decodedBundles.count == 1)
+        #expect(decodedBundles[0].session.sessionId == "workout_export_1")
+        #expect(decodedBundles[0].samples.count == 2)
+        #expect(decodedBundles[0].samples[1].hrZone == 5)
     }
 }

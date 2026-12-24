@@ -394,10 +394,60 @@ struct MockGeneratorTests {
         #expect(fastStatus.eventsReceived == 190)
         #expect(fastStatus.bytesRemaining == 0)
     }
+
+    @Test("OuraRingMock simulates live Exercise HR (0x22 -> 0x73 micro-poll) end-to-end with BLEEngine")
+    func testOuraRingMockLiveWorkout0x73StreamWithBLEEngine() async throws {
+        let mock = OuraRingMock()
+        let engine = BLEEngine(authKey: OuraRingMock.defaultAuthKey)
+        await engine.setWorkoutPollIntervalForMockTest(nanoseconds: 25_000_000)
+
+        await engine.setTestWriteHandlerForMockTest { data in
+            if let resp = mock.processCommand(data) {
+                Task { await engine.handleIncomingNotification(data: resp) }
+            }
+        }
+
+        // Authenticate via 0x2F challenge-response
+        await engine.simulateAuthWithMock(mock: mock)
+        #expect(mock.isAuthenticated == true)
+        #expect(await engine.state == .connected(authenticated: true))
+
+        let collectedTask = Task<[LiveHeartRateSample], Never> {
+            var samples: [LiveHeartRateSample] = []
+            for await sample in engine.liveHeartRateSamples {
+                samples.append(sample)
+                if samples.count >= 3 { break }
+            }
+            return samples
+        }
+
+        try await engine.startWorkoutHRStream()
+        let samples = await collectedTask.value
+        await engine.stopWorkoutHRStream()
+
+        #expect(samples.count == 3)
+        #expect(samples.allSatisfy { $0.source == .exerciseHRTrace0x73 })
+        // Mock workout curve ramps warmup -> aerobic (96 -> 114 -> 132 bpm)
+        #expect(samples[0].bpm == 96)
+        #expect(samples[1].bpm == 114)
+        #expect(samples[2].bpm == 132)
+        #expect(await engine.workoutStreamState == .idle)
+    }
 }
 
 private extension BLEEngine {
     func setTestWriteHandlerForMockTest(_ handler: (@Sendable (Data) -> Void)?) {
         self.testWriteHandler = handler
+    }
+
+    func setWorkoutPollIntervalForMockTest(nanoseconds: UInt64) {
+        self.workoutPollIntervalNanos = nanoseconds
+    }
+
+    func simulateAuthWithMock(mock: OuraRingMock) async {
+        if let challenge = mock.processCommand(OuraProtocolRequests.authNonce()) {
+            await handleIncomingNotification(data: challenge)
+            try? await Task.sleep(nanoseconds: 30_000_000)
+        }
     }
 }

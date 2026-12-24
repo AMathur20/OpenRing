@@ -1111,6 +1111,423 @@ struct BLEEngineTests {
         let events = await streamTask.value
         #expect(events == [true, false, true, false, true])
     }
+
+    @Test("Workout HR (0x22) diagnostic probe requires connected + authenticated ring")
+    func testWorkoutFeatureModeProbeRequiresAuth() async {
+        let engine = BLEEngine(logger: DiagnosticLogger(capacity: 50))
+
+        // 1. Disconnected -> throws .notConnected
+        await #expect(throws: BLEEngineError.notConnected) {
+            _ = try await engine.runWorkoutFeatureModeProbe(listenSeconds: 0.1)
+        }
+
+        // 2. Write-capable but not yet authenticated -> throws .notAuthenticated
+        await engine.setTestWriteHandler { _ in }
+        await #expect(throws: BLEEngineError.notAuthenticated) {
+            _ = try await engine.runWorkoutFeatureModeProbe(listenSeconds: 0.1)
+        }
+    }
+
+    @Test("Workout HR (0x22) diagnostic probe v2 tests candidates sequentially, ignores 0x61 rejection logs, stops on Cand 3 activation, polls maxEvents=32 without advancing cursor, and restores baseline modes")
+    func testWorkoutFeatureModeProbeFullFlowCursorIsolationAndTeardown() async throws {
+        // Verify 0x06 SetRealtimeMeasurements wire framing
+        #expect(OuraProtocolRequests.setRealtimeMeasurements(enabled: true) == Data([0x06, 0x04, 0x01, 0x00, 0x00, 0x00]))
+        #expect(OuraProtocolRequests.setRealtimeMeasurements(enabled: false) == Data([0x06, 0x04, 0x00, 0x00, 0x00, 0x00]))
+
+        let engine = BLEEngine(logger: DiagnosticLogger(capacity: 200))
+        await engine.setProbeStepDelayScaleForTesting(0.01)
+
+        final class ProbeRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var writes: [Data] = []
+            var exerciseMode: UInt8 = OuraFeatureMode.off.rawValue
+            var daytimeMode: UInt8 = OuraFeatureMode.automatic.rawValue
+
+            func record(_ data: Data) {
+                lock.lock()
+                writes.append(data)
+                lock.unlock()
+            }
+
+            func allWrites() -> [Data] {
+                lock.lock()
+                defer { lock.unlock() }
+                return writes
+            }
+        }
+
+        let recorder = ProbeRecorder()
+        await engine.setTestWriteHandler { data in
+            recorder.record(data)
+            guard let pkt = Packet.parse(from: data) else { return }
+
+            if pkt.tag == 0x2F, pkt.extendedTag == 0x20, pkt.payload.count >= 2 {
+                let fid = pkt.payload[pkt.payload.startIndex + 1]
+                let mode: UInt8 = (fid == OuraFeatureId.exerciseHR.rawValue) ? recorder.exerciseMode : recorder.daytimeMode
+                let stateByte: UInt8 = (fid == OuraFeatureId.daytimeHR.rawValue) ? 0x01 : (mode == 0x00 ? 0x00 : 0x01)
+                let reply = Packet(tag: 0x2F, payload: Data([0x21, fid, mode, 0x00, stateByte, 0x00])).encode()
+                Task { await engine.handleIncomingNotification(data: reply) }
+            } else if pkt.tag == 0x2F, pkt.extendedTag == 0x22, pkt.payload.count >= 3 {
+                let fid = pkt.payload[pkt.payload.startIndex + 1]
+                let mode = pkt.payload[pkt.payload.startIndex + 2]
+                if fid == OuraFeatureId.exerciseHR.rawValue {
+                    // Simulate fw 2.10.4 rejecting Exercise HR mode changes with 2f/23 status=0x01 + 0x61 "EHR_NOK_MC"
+                    let ack = Packet(tag: 0x2F, payload: Data([0x23, fid, mode == 0x00 ? 0x20 : 0x01])).encode()
+                    var debugPayload = Data([0x10, 0x00, 0x00, 0x00])
+                    debugPayload.append(contentsOf: "EHR_NOK_MC".utf8)
+                    let dbg = Packet(tag: 0x61, payload: debugPayload).encode()
+                    Task { await engine.handleIncomingNotification(data: ack + dbg) }
+                } else if fid == OuraFeatureId.daytimeHR.rawValue {
+                    // Simulate Daytime HR accepting .requested (0x02) and restoring .automatic (0x01)
+                    recorder.daytimeMode = mode
+                    let ack = Packet(tag: 0x2F, payload: Data([0x23, fid, 0x00])).encode()
+                    Task { await engine.handleIncomingNotification(data: ack) }
+                }
+            } else if pkt.tag == 0x10 {
+                // Reply with a higher-timestamp 0x80 event + 0x11 summary; probe MUST NOT advance lastSyncedRingTimestamp!
+                var ibiPayload = Data([0x3F, 0x42, 0x0F, 0x00]) // ts = 999,999 > 123,456
+                ibiPayload.append(contentsOf: [0x6A, 0x0E, 0x67, 0x0D])
+                let evtPacket = Packet(tag: 0x80, payload: ibiPayload).encode()
+                let summaryPacket = Packet(tag: 0x11, payload: Data([1, 0, 0, 0, 0, 0])).encode()
+                Task {
+                    await engine.handleIncomingNotification(data: evtPacket + summaryPacket)
+                }
+            }
+        }
+
+        // Authenticate & populate telemetry + saved cursor + active pagination
+        await engine.handleIncomingNotification(data: Packet(tag: 0x2F, payload: Data([0x2E, 0x00])).encode())
+        await engine.handleIncomingNotification(data: Packet(tag: 0x0D, payload: Data([82, 0x00])).encode())
+        await engine.handleIncomingNotification(data: Packet(tag: 0x09, payload: Data([1, 18, 1, 2, 10, 4, 1, 0, 3, 5, 0, 4, 0, 0, 0, 0, 0, 0])).encode())
+        await engine.setLastSyncedTimestamp(123_456)
+        await engine.requestHistorySync()
+
+        // Short listenSeconds (0.3s) stays fast and runs 1 end-of-listen poll + 1 post-teardown poll
+        let result = try await engine.runWorkoutFeatureModeProbe(listenSeconds: 0.3)
+
+        #expect(result.firmwareVersion == "2.10.4")
+        #expect(result.batteryPercentage == 82)
+        #expect(result.polledPacketCount >= 4) // 2 from end-of-listen poll + 2 from post-teardown poll
+        #expect(result.reportText.contains("OpenRing Workout HR (0x22) Diagnostic Probe v2"))
+        #expect(result.reportText.contains("Activated Candidate: Cand 3: SetFeatureModeExt(daytimeHR=0x02, requested=0x02)"))
+        #expect(result.reportText.contains("ascii=\"EHR_NOK_MC\""))
+        #expect(result.reportText.contains("medianBpm=71"))
+        #expect(result.reportText.contains("[POST_TEARDOWN_POLL]"))
+        #expect(result.reportText.contains("Sync Cursor Preserved: 123456 -> 123456 (unchanged=true)"))
+        #expect(result.reportText.contains("green LED"))
+
+        // Sync cursor strictly untouched despite 0x80 packet with ts=999,999; post-teardown poll advanced probe-local cursor to 1_000_000
+        #expect(await engine.lastSyncedTimestamp() == 123_456)
+
+        // Verified Cand 1, Cand 2, Cand 3 ran; Cand 4 & Cand 5 skipped; maxEvents=32 poll + post-teardown poll sent; both features restored
+        let writes = recorder.allWrites()
+        #expect(writes.contains(OuraProtocolRequests.setFeatureModeExtended(.exerciseHR, mode: .requested)))
+        #expect(writes.contains(OuraProtocolRequests.setFeatureModeExtended(.exerciseHR, mode: .automatic)))
+        #expect(writes.contains(OuraProtocolRequests.setFeatureModeExtended(.daytimeHR, mode: .requested)))
+        #expect(!writes.contains(OuraProtocolRequests.setFeatureModeExtended(.daytimeHR, mode: .requestedSubscription)))
+        #expect(!writes.contains(OuraProtocolRequests.setRealtimeMeasurements(enabled: true)))
+        #expect(writes.contains(OuraProtocolRequests.getEvents(startTimestamp: 123_456, maxEvents: 32)))
+        #expect(writes.contains(OuraProtocolRequests.getEvents(startTimestamp: 1_000_000, maxEvents: 32)))
+        #expect(writes.contains(OuraProtocolRequests.setFeatureModeExtended(.exerciseHR, mode: .off)))
+        #expect(writes.contains(OuraProtocolRequests.setFeatureModeExtended(.daytimeHR, mode: .automatic)))
+        #expect(recorder.daytimeMode == OuraFeatureMode.automatic.rawValue)
+    }
+
+    @Test("Workout HR (0x22) 45s probe polls at 15s/30s/45s + post-teardown advancing probe-local cursor only, and formats 0x43/0x45/0x73/0x80 hints")
+    func testWorkoutFeatureModeProbe45sPeriodicPollingAndHints() async throws {
+        let engine = BLEEngine(logger: DiagnosticLogger(capacity: 200))
+        await engine.setProbeStepDelayScaleForTesting(0.002)
+
+        final class PeriodicPollMock: @unchecked Sendable {
+            private let lock = NSLock()
+            var pollStartTimestamps: [UInt32] = []
+            var exerciseMode: UInt8 = OuraFeatureMode.off.rawValue
+
+            func nextPoll(startTs: UInt32) -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                pollStartTimestamps.append(startTs)
+                return pollStartTimestamps.count
+            }
+
+            func allStarts() -> [UInt32] {
+                lock.lock()
+                defer { lock.unlock() }
+                return pollStartTimestamps
+            }
+        }
+
+        let mock = PeriodicPollMock()
+        await engine.setTestWriteHandler { data in
+            guard let pkt = Packet.parse(from: data) else { return }
+            if pkt.tag == 0x2F, pkt.extendedTag == 0x20, pkt.payload.count >= 2 {
+                let fid = pkt.payload[pkt.payload.startIndex + 1]
+                let mode = (fid == OuraFeatureId.exerciseHR.rawValue) ? mock.exerciseMode : OuraFeatureMode.automatic.rawValue
+                let reply = Packet(tag: 0x2F, payload: Data([0x21, fid, mode, 0x00, mode == 0x02 ? 0x01 : 0x00, 0x00])).encode()
+                Task { await engine.handleIncomingNotification(data: reply) }
+            } else if pkt.tag == 0x2F, pkt.extendedTag == 0x22, pkt.payload.count >= 3 {
+                let fid = pkt.payload[pkt.payload.startIndex + 1]
+                let mode = pkt.payload[pkt.payload.startIndex + 2]
+                if fid == OuraFeatureId.exerciseHR.rawValue {
+                    mock.exerciseMode = mode
+                }
+                let ack = Packet(tag: 0x2F, payload: Data([0x23, fid, 0x00])).encode()
+                Task { await engine.handleIncomingNotification(data: ack) }
+            } else if pkt.tag == 0x10, pkt.payload.count >= 4 {
+                let startTs = pkt.payload.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self).littleEndian }
+                let callIdx = mock.nextPoll(startTs: startTs)
+                let newTs = UInt32(200_000 + callIdx * 100)
+                var tsBytes = Data()
+                var le = newTs.littleEndian
+                withUnsafeBytes(of: &le) { tsBytes.append(contentsOf: $0) }
+
+                let replyPacket: Data
+                switch callIdx {
+                case 1:
+                    // 0x43 ASCII debug log ("hr enable")
+                    replyPacket = Packet(tag: 0x43, payload: tsBytes + Data("hr enable".utf8)).encode()
+                case 2:
+                    // 0x45 ASCII debug log ("PPG_cont;25")
+                    replyPacket = Packet(tag: 0x45, payload: tsBytes + Data("PPG_cont;25".utf8)).encode()
+                case 3:
+                    // 0x73 ehr_trace_event: seq=7, 4 records (8 bytes)
+                    replyPacket = Packet(tag: 0x73, payload: tsBytes + Data([7, 1, 2, 3, 4, 5, 6, 7, 8])).encode()
+                default:
+                    // Post-teardown 0x80 green_ibi_quality
+                    replyPacket = Packet(tag: 0x80, payload: tsBytes + Data([0x6A, 0x0E, 0x67, 0x0D])).encode()
+                }
+                let summary = Packet(tag: 0x11, payload: Data([1, 0, 0, 0, 0, 0])).encode()
+                Task { await engine.handleIncomingNotification(data: replyPacket + summary) }
+            }
+        }
+
+        await engine.handleIncomingNotification(data: Packet(tag: 0x2F, payload: Data([0x2E, 0x00])).encode())
+        await engine.setLastSyncedTimestamp(100_000)
+
+        let result = try await engine.runWorkoutFeatureModeProbe(listenSeconds: 45.0)
+
+        // 3 periodic polls at 15s, 30s, 45s + 1 POST_TEARDOWN_POLL = 4 total polls, advancing probe-local cursor only
+        #expect(mock.allStarts() == [100_000, 200_101, 200_201, 200_301])
+        #expect(await engine.lastSyncedTimestamp() == 100_000) // persisted cursor NEVER mutated
+        #expect(result.polledPacketCount == 8) // 4 polls x (1 event + 1 0x11 summary)
+        #expect(result.reportText.contains("ascii=\"hr enable\""))
+        #expect(result.reportText.contains("ascii=\"PPG_cont;25\""))
+        #expect(result.reportText.contains("event=ehr_trace_event"))
+        #expect(result.reportText.contains("seq=7, records=4"))
+        #expect(result.reportText.contains("medianBpm=71"))
+        #expect(result.reportText.contains("[POST_TEARDOWN_POLL]"))
+    }
+
+    @Test("Workout HR (0x22) probe v2 falls through to Cand 5 (0x06 realtime) and guarantees full teardown on cancellation")
+    func testWorkoutFeatureModeProbeAllFiveCandidatesAndCancelTeardown() async throws {
+        let engine = BLEEngine(logger: DiagnosticLogger(capacity: 200))
+        await engine.setProbeStepDelayScaleForTesting(0.01)
+
+        final class WriteCapture: @unchecked Sendable {
+            private let lock = NSLock()
+            var writes: [Data] = []
+            func append(_ d: Data) {
+                lock.lock()
+                writes.append(d)
+                lock.unlock()
+            }
+            func all() -> [Data] {
+                lock.lock()
+                defer { lock.unlock() }
+                return writes
+            }
+        }
+
+        let capture = WriteCapture()
+        await engine.setTestWriteHandler { data in
+            capture.append(data)
+            guard let pkt = Packet.parse(from: data) else { return }
+            if pkt.tag == 0x06 {
+                let ack = Packet(tag: 0x07, payload: Data([0x00])).encode()
+                Task { await engine.handleIncomingNotification(data: ack) }
+            }
+        }
+        await engine.handleIncomingNotification(data: Packet(tag: 0x2F, payload: Data([0x2E, 0x00])).encode())
+        await engine.setLastSyncedTimestamp(55_000)
+
+        let probeTask = Task {
+            try await engine.runWorkoutFeatureModeProbe(listenSeconds: 20.0)
+        }
+
+        // Wait until all 5 candidates (through 0x06) have been sent, then cancel mid-listen
+        try? await Task.sleep(nanoseconds: 140_000_000)
+        probeTask.cancel()
+
+        do {
+            _ = try await probeTask.value
+            Issue.record("Expected CancellationError when probe task is cancelled")
+        } catch is CancellationError {
+            // Expected
+        }
+
+        let writes = capture.all()
+        // All 5 activation candidates executed
+        #expect(writes.contains(OuraProtocolRequests.setFeatureModeExtended(.exerciseHR, mode: .requested)))
+        #expect(writes.contains(OuraProtocolRequests.setFeatureModeExtended(.exerciseHR, mode: .automatic)))
+        #expect(writes.contains(OuraProtocolRequests.setFeatureModeExtended(.daytimeHR, mode: .requested)))
+        #expect(writes.contains(OuraProtocolRequests.setFeatureModeExtended(.daytimeHR, mode: .requestedSubscription)))
+        #expect(writes.contains(OuraProtocolRequests.setRealtimeMeasurements(enabled: true)))
+        // Full guaranteed teardown transmitted even on cancellation!
+        #expect(writes.contains(OuraProtocolRequests.setFeatureModeExtended(.exerciseHR, mode: .off)))
+        #expect(writes.contains(OuraProtocolRequests.setFeatureModeExtended(.daytimeHR, mode: .automatic)))
+        #expect(writes.contains(OuraProtocolRequests.setRealtimeMeasurements(enabled: false)))
+        #expect(await engine.lastSyncedTimestamp() == 55_000)
+    }
+
+    @Test("Live Workout HR stream (0x22/0x73) enforces 0x10 mutual exclusion, preserves sync cursor, streams motion-filtered HR, auto-rearms on reconnect, and turns LED off on stop")
+    func testWorkoutHRStreamLifecycleMutualExclusionReconnectAndTeardown() async throws {
+        let engine = BLEEngine(logger: DiagnosticLogger(capacity: 200), autoSyncOnConnect: true)
+        await engine.setWorkoutStreamTimingForTesting(
+            pollIntervalNanos: 25_000_000,
+            ackTimeoutNanos: 200_000_000,
+            reconnectBackoffSeconds: [0.02, 0.04]
+        )
+
+        final class WorkoutRingResponder: @unchecked Sendable {
+            private let lock = NSLock()
+            var writes: [Data] = []
+            var pollCount: Int = 0
+            var reconnectAttempts: Int = 0
+
+            func recordWrite(_ d: Data) -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                writes.append(d)
+                return writes.count
+            }
+
+            func nextPollIndex() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                pollCount += 1
+                return pollCount
+            }
+
+            func recordReconnect() {
+                lock.lock()
+                reconnectAttempts += 1
+                lock.unlock()
+            }
+
+            func snapshot() -> (writes: [Data], reconnects: Int) {
+                lock.lock()
+                defer { lock.unlock() }
+                return (writes, reconnectAttempts)
+            }
+        }
+
+        let ring = WorkoutRingResponder()
+        let ringUUID = UUID()
+        await engine.saveLastRingUUID(ringUUID)
+        await engine.handleCentralStateChange(cbState: .poweredOn, authStatus: .allowedAlways)
+
+        await engine.setTestConnectHandler { _ in
+            ring.recordReconnect()
+            return true
+        }
+        await engine.setTestWriteHandler { data in
+            _ = ring.recordWrite(data)
+            guard let pkt = Packet.parse(from: data) else { return }
+
+            if pkt.tag == 0x2F, pkt.extendedTag == 0x22, pkt.payload.count >= 3 {
+                let fid = pkt.payload[pkt.payload.startIndex + 1]
+                let ack = Packet(tag: 0x2F, payload: Data([0x23, fid, 0x00])).encode()
+                Task { await engine.handleIncomingNotification(data: ack) }
+            } else if pkt.tag == 0x10 {
+                let idx = ring.nextPollIndex()
+                if idx == 1 {
+                    // Real captured 0x73 PPG frame -> 76 bpm
+                    let ppg1 = Packet(tag: 0x73, payload: Data([
+                        0x2B, 0x4D, 0x58, 0x00, 0x16, 0x00,
+                        0x4C, 0x4C, 0x0C, 0xCA, 0xCA, 0x04, 0x3A, 0x3A, 0x03, 0x7B, 0x7B, 0x01
+                    ])).encode()
+                    let summary = Packet(tag: 0x11, payload: Data([1, 0, 0, 0, 0, 0])).encode()
+                    Task { await engine.handleIncomingNotification(data: ppg1 + summary) }
+                } else if idx == 2 {
+                    // Real captured 0x73 PPG + ACM motion pair (PPG arrives BEFORE ACM -> BLEEngine must feed ACM first!)
+                    let ppg2 = Packet(tag: 0x73, payload: Data([
+                        0xA5, 0x4D, 0x58, 0x00, 0x1A, 0x00,
+                        0x3A, 0x37, 0x0B, 0x49, 0x46, 0x08, 0xC7, 0xC7, 0x04, 0x7B, 0x7B, 0x03
+                    ])).encode()
+                    let acm2 = Packet(tag: 0x73, payload: Data([
+                        0xA7, 0x4D, 0x58, 0x00, 0x1C, 0x01,
+                        0x34, 0x34, 0x3C, 0x54, 0x60, 0x23, 0x43, 0x43, 0x1A, 0x6C, 0x80, 0x15
+                    ])).encode()
+                    let summary = Packet(tag: 0x11, payload: Data([2, 0, 0, 0, 0, 0])).encode()
+                    Task { await engine.handleIncomingNotification(data: ppg2 + acm2 + summary) }
+                } else if idx == 3 {
+                    // 0x80 green IBI fallback (~71 bpm)
+                    let ibi = Packet(tag: 0x80, payload: Data([
+                        0xF0, 0x4D, 0x58, 0x00, 0x6A, 0x0E, 0x67, 0x0D
+                    ])).encode()
+                    let summary = Packet(tag: 0x11, payload: Data([1, 0, 0, 0, 0, 0])).encode()
+                    Task { await engine.handleIncomingNotification(data: ibi + summary) }
+                }
+            }
+        }
+
+        // Authenticate and set persisted cursor = 500_000
+        await engine.handleIncomingNotification(data: Packet(tag: 0x2F, payload: Data([0x2E, 0x00])).encode())
+        await engine.setLastSyncedTimestamp(500_000)
+
+        let sampleCollector = Task<[LiveHeartRateSample], Never> {
+            var collected: [LiveHeartRateSample] = []
+            for await sample in engine.liveHeartRateSamples {
+                collected.append(sample)
+                if collected.count >= 3 { break }
+            }
+            return collected
+        }
+
+        // Start live workout stream -> sends 2f 03 22 03 02 and streams 3 live samples
+        try await engine.startWorkoutHRStream()
+        #expect(await engine.workoutStreamState == .streaming)
+
+        // Manual history sync MUST be suppressed while workout stream is active
+        await engine.requestHistorySync()
+        await engine.syncDataAndTelemetry()
+        #expect(await engine.currentSyncStatus().isSyncing == false)
+
+        let samples = await sampleCollector.value
+        #expect(samples.count == 3)
+        #expect(samples[0].bpm == 76 && samples[0].source == .exerciseHRTrace0x73)
+        #expect((70...73).contains(samples[1].bpm) && samples[1].source == .exerciseHRTrace0x73)
+        #expect(samples[2].bpm == 71 && samples[2].source == .greenIBI0x80)
+        // Persisted sync cursor strictly preserved!
+        #expect(await engine.lastSyncedTimestamp() == 500_000)
+
+        // Simulate mid-workout disconnect -> enters .reconnecting, auto-reconnects, re-arms Exercise HR on re-auth without bulk autoSync!
+        await engine.handleDisconnected(error: CBError(.connectionTimeout))
+        #expect(await engine.workoutStreamState == .reconnecting)
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        #expect(ring.snapshot().reconnects >= 1)
+
+        // Simulate re-authentication completing -> re-arms 2f 03 22 03 02 and returns to .streaming
+        await engine.handleIncomingNotification(data: Packet(tag: 0x2F, payload: Data([0x2E, 0x00])).encode())
+        try? await Task.sleep(nanoseconds: 350_000_000)
+        #expect(await engine.workoutStreamState == .streaming)
+        #expect(await engine.currentSyncStatus().isSyncing == false)
+
+        // Stop workout stream -> turns green LED off (2f 03 22 03 00) and resets to .idle
+        await engine.stopWorkoutHRStream()
+        #expect(await engine.workoutStreamState == .idle)
+        // Idempotent second stop + defensive LED-off helper
+        await engine.stopWorkoutHRStream()
+        await engine.ensureExerciseHRStopped()
+        #expect(await engine.workoutStreamState == .idle)
+
+        let allWrites = ring.snapshot().writes
+        let activateCount = allWrites.filter { $0 == OuraProtocolRequests.setFeatureModeExtended(.exerciseHR, mode: .requested) }.count
+        let stopCount = allWrites.filter { $0 == OuraProtocolRequests.setFeatureModeExtended(.exerciseHR, mode: .off) }.count
+        #expect(activateCount >= 2) // initial start + reconnect re-arm
+        #expect(stopCount >= 2)     // stopWorkoutHRStream + ensureExerciseHRStopped
+        #expect(await engine.lastSyncedTimestamp() == 500_000)
+    }
 }
 
 private extension BLEEngine {
@@ -1128,5 +1545,19 @@ private extension BLEEngine {
 
     func setProvisioningTimeoutForTesting(nanoseconds: UInt64) {
         self.provisioningTimeoutNanos = nanoseconds
+    }
+
+    func setProbeStepDelayScaleForTesting(_ scale: Double) {
+        self.probeStepDelayScale = scale
+    }
+
+    func setWorkoutStreamTimingForTesting(
+        pollIntervalNanos: UInt64,
+        ackTimeoutNanos: UInt64,
+        reconnectBackoffSeconds: [Double]
+    ) {
+        self.workoutPollIntervalNanos = pollIntervalNanos
+        self.workoutActivationAckTimeoutNanos = ackTimeoutNanos
+        self.workoutReconnectBackoffSeconds = reconnectBackoffSeconds
     }
 }

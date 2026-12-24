@@ -67,6 +67,13 @@ struct ProtocolAndFramingTests {
         #expect(authReq[0] == 0x2F)
         #expect(authReq[1] == 17)
         #expect(authReq[2] == 0x2D)
+
+        // Workout / Feature Mode requests (Gate 0)
+        #expect(OuraProtocolRequests.getFeatureStatus(.daytimeHR) == Data([0x2F, 0x02, 0x20, 0x02]))
+        #expect(OuraProtocolRequests.getFeatureStatus(.exerciseHR) == Data([0x2F, 0x02, 0x20, 0x03]))
+        #expect(OuraProtocolRequests.setFeatureModeExtended(.exerciseHR, mode: .requestedSubscription) == Data([0x2F, 0x03, 0x22, 0x03, 0x03]))
+        #expect(OuraProtocolRequests.setFeatureModeExtended(.exerciseHR, mode: .automatic) == Data([0x2F, 0x03, 0x22, 0x03, 0x01]))
+        #expect(OuraProtocolRequests.setFeatureMode(featureId: OuraFeatureId.exerciseHR.rawValue, mode: OuraFeatureMode.requestedSubscription.rawValue) == Data([0x22, 0x02, 0x03, 0x03]))
     }
 
     @Test("PacketReassemblyEngine enforces maxBufferBytes cap and recovers cleanly from stream desync")

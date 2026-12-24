@@ -78,6 +78,23 @@ public struct Packet: Sendable, Equatable {
     }
 }
 
+// MARK: - Feature Mode Protocol Types
+
+/// Oura Ring Gen 3+ hardware feature identifiers used by `GetFeatureStatus` (`0x2F/0x20`)
+/// and `SetFeatureMode` (`0x2F/0x22` / `0x22`).
+public enum OuraFeatureId: UInt8, Sendable, Equatable {
+    case daytimeHR = 0x02
+    case exerciseHR = 0x03
+}
+
+/// Oura Ring Gen 3+ operational feature mode values.
+public enum OuraFeatureMode: UInt8, Sendable, Equatable {
+    case off = 0x00
+    case automatic = 0x01
+    case requested = 0x02
+    case requestedSubscription = 0x03
+}
+
 // MARK: - Protocol Request Builders
 
 public enum OuraProtocolRequests {
@@ -131,11 +148,30 @@ public enum OuraProtocolRequests {
         withUnsafeBytes(of: &leFlags) { payload.append(contentsOf: $0) }
         return Packet(tag: 0x10, payload: payload).encode()
     }
+
+    /// Query feature mode/state status (Extended Op `0x2F`, Sub-op `0x20`).
+    /// Wire format: `[0x2F, 0x02, 0x20, featureId]`.
+    public static func getFeatureStatus(_ feature: OuraFeatureId) -> Data {
+        return Packet(tag: 0x2F, payload: Data([0x20, feature.rawValue])).encode()
+    }
+
+    /// Set feature mode via Extended Op `0x2F`, Sub-op `0x22`.
+    /// Wire format: `[0x2F, 0x03, 0x22, featureId, mode]`.
+    public static func setFeatureModeExtended(_ feature: OuraFeatureId, mode: OuraFeatureMode) -> Data {
+        return Packet(tag: 0x2F, payload: Data([0x22, feature.rawValue, mode.rawValue])).encode()
+    }
     
-    /// Set feature mode (Command 0x22 / Sub-tag), e.g. for live daytime HR.
+    /// Set feature mode via top-level opcode `0x22`.
+    /// Wire format: `[0x22, 0x02, featureId, mode]`.
     public static func setFeatureMode(featureId: UInt8, mode: UInt8) -> Data {
         let payload = Data([featureId, mode])
         return Packet(tag: 0x22, payload: payload).encode()
+    }
+
+    /// Enable or disable real-time sensor measurements (Command `0x06` → ACK `0x07`).
+    /// Wire format: `[0x06, 0x04, enabled ? 0x01 : 0x00, 0x00, 0x00, 0x00]`.
+    public static func setRealtimeMeasurements(enabled: Bool) -> Data {
+        return Packet(tag: 0x06, payload: Data([enabled ? 0x01 : 0x00, 0x00, 0x00, 0x00])).encode()
     }
 }
 

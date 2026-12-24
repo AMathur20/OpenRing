@@ -135,6 +135,26 @@ public struct AdvancedSettingsView: View {
                     exportRowLabel(title: "Activity & Steps (JSON)", icon: "figure.walk.circle")
                 }
                 .disabled(viewModel.isExporting)
+
+                Button {
+                    Task {
+                        _ = await viewModel.exportWorkoutsToCSV()
+                        viewModel.showingExportSheet = true
+                    }
+                } label: {
+                    exportRowLabel(title: "Workouts (CSV)", icon: "figure.run")
+                }
+                .disabled(viewModel.isExporting)
+
+                Button {
+                    Task {
+                        _ = await viewModel.exportWorkoutsToJSON()
+                        viewModel.showingExportSheet = true
+                    }
+                } label: {
+                    exportRowLabel(title: "Workouts (JSON)", icon: "figure.run.circle")
+                }
+                .disabled(viewModel.isExporting)
             }
 
             // Section 3: Diagnostics & Hardware Triage
@@ -189,6 +209,69 @@ public struct AdvancedSettingsView: View {
                     }
                 }
                 .disabled(viewModel.isExporting)
+
+                Button {
+                    Task {
+                        await viewModel.runWorkoutFeatureModeProbe()
+                    }
+                } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Image(systemName: "waveform.path.ecg")
+                                .foregroundColor(Theme.nominal)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Workout HR (0x22) Probe (~45s)")
+                                    .foregroundColor(.primary)
+                                Text(viewModel.isRunningWorkoutProbe
+                                     ? "Probing Gen 3 Exercise HR (0x22)..."
+                                     : "Runs Exercise HR for 45s (polls at 15/30/45s + stop) & auto-stops LED")
+                                    .font(.caption2)
+                                    .foregroundColor(viewModel.isRunningWorkoutProbe ? Theme.nominal : .secondary)
+                            }
+                            Spacer()
+                            if viewModel.isRunningWorkoutProbe {
+                                ProgressView()
+                                    .scaleEffect(0.75)
+                            } else {
+                                Image(systemName: "play.circle")
+                                    .font(.subheadline)
+                                    .foregroundColor(viewModel.isConnectedAndAuthenticated ? Theme.nominal : .secondary)
+                            }
+                        }
+
+                        if let status = viewModel.workoutProbeStatus, !viewModel.isRunningWorkoutProbe {
+                            Text(status)
+                                .font(.caption2)
+                                .foregroundColor(Theme.optimal)
+                        }
+
+                        if let error = viewModel.exportErrorMessage, !viewModel.isRunningWorkoutProbe {
+                            Text(error)
+                                .font(.caption2)
+                                .foregroundColor(Theme.critical)
+                        }
+                    }
+                }
+                .disabled(viewModel.isRunningWorkoutProbe || !viewModel.isConnectedAndAuthenticated)
+
+                if let probeURL = viewModel.workoutProbeFileURL, !viewModel.isRunningWorkoutProbe {
+                    HStack(spacing: 12) {
+                        ShareLink(item: probeURL) {
+                            Label("Share Probe (.txt)", systemImage: "square.and.arrow.up")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+
+                        Button {
+                            viewModel.openWorkoutProbePreview()
+                        } label: {
+                            Label("Preview", systemImage: "doc.text.magnifyingglass")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .padding(.vertical, 2)
+                }
             }
 
             // Section 4: Sync Maintenance
@@ -265,6 +348,14 @@ public struct AdvancedSettingsView: View {
                     Text("Activity Intervals")
                     Spacer()
                     Text("\(viewModel.totalActivityIntervals)")
+                        .fontWeight(.medium)
+                        .foregroundColor(.secondary)
+                }
+
+                HStack {
+                    Text("Workouts")
+                    Spacer()
+                    Text("\(viewModel.totalWorkouts)")
                         .fontWeight(.medium)
                         .foregroundColor(.secondary)
                 }

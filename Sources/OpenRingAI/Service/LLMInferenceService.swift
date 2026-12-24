@@ -57,6 +57,8 @@ public actor LLMInferenceService {
     public let logger: DiagnosticLogger
     public private(set) var isForeground: Bool
     public private(set) var isBusy: Bool = false
+    /// `true` while a live `0x22` workout session is active; blocks morning Metal model preload for Jetsam safety.
+    public private(set) var isWorkoutActive: Bool = false
     public private(set) var modelPath: String?
     public private(set) var activeModelDescriptor: EdgeModelDescriptor?
     public private(set) var lastPerformanceMetrics: InferencePerformanceMetrics?
@@ -252,11 +254,29 @@ public actor LLMInferenceService {
         }
     }
 
+    /// Updates whether a live workout HR session is currently active.
+    /// While active, morning launch model preload is suppressed and any in-flight preload is cancelled
+    /// to preserve iOS Jetsam memory headroom during lock-screen/background workouts.
+    public func setWorkoutActive(_ active: Bool) {
+        let previous = self.isWorkoutActive
+        self.isWorkoutActive = active
+        if previous != active {
+            logger.logAsync(.ai, level: .info, "Workout active state transitioned: \(previous) -> \(active)")
+        }
+        if active, let pendingPreload = preloadTask {
+            pendingPreload.cancel()
+            preloadTask = nil
+            preloadTaskID = nil
+            logger.logAsync(.ai, level: .info, "Cancelled in-flight launch model preload while live workout is active")
+        }
+    }
+
     /// Preloads the configured on-device GGUF model onto Metal GPU in parallel with morning BLE sync
     /// ONLY when today's overnight sleep/readiness data has not yet been persisted.
     ///
     /// Guards:
     /// - Foreground-only (`DEC-007` Jetsam safety).
+    /// - Skips while a live workout is active (`isWorkoutActive == true`).
     /// - Skips once today already has a `DailyEvaluationRecord` or `SleepEpisodeRecord`, so routine
     ///   daytime app opens never incur multi-gigabyte model loads.
     /// - Skips after an iOS memory warning until the user switches models.
@@ -264,6 +284,7 @@ public actor LLMInferenceService {
     @discardableResult
     public func preloadModelIfAwaitingOvernightData(forDate date: String? = nil) async -> Bool {
         guard isForeground else { return false }
+        guard !isWorkoutActive else { return false }
         guard !preloadSuppressedByMemoryWarning else { return false }
         guard !isBusy else { return false }
         guard !backend.isSimulated, let targetURL = configuredModelFileURL else { return false }
@@ -291,7 +312,7 @@ public actor LLMInferenceService {
         }
 
         // Re-check actor state after database suspension points
-        guard isForeground, !preloadSuppressedByMemoryWarning, !isBusy else { return false }
+        guard isForeground, !isWorkoutActive, !preloadSuppressedByMemoryWarning, !isBusy else { return false }
         guard !backend.isSimulated, self.configuredModelFileURL == targetURL else { return false }
         if await backend.isLoaded { return false }
         if let existingPreload = preloadTask {
@@ -327,7 +348,7 @@ public actor LLMInferenceService {
                 self.preloadTaskID = nil
             }
 
-            guard isForeground, !Task.isCancelled, self.configuredModelFileURL == targetURL else {
+            guard isForeground, !isWorkoutActive, !Task.isCancelled, self.configuredModelFileURL == targetURL else {
                 await targetBackend.unloadModel()
                 if self.configuredModelFileURL == targetURL {
                     self.modelPath = nil
@@ -487,6 +508,8 @@ public actor LLMInferenceService {
         let episode: SleepEpisodeRecord?
         let priorDayActivity: DailyActivitySummary?
         let todayActivity: DailyActivitySummary?
+        let priorDayWorkouts: [WorkoutSessionRecord]
+        let todayWorkouts: [WorkoutSessionRecord]
         let modelLoadSeconds: Double
         let wasPreloaded: Bool
         let prefillStartTime: Date
@@ -523,6 +546,19 @@ public actor LLMInferenceService {
                 todayActivity = fetchedToday
             } else {
                 todayActivity = nil
+            }
+
+            if let prevDate = Self.previousCalendarDate(before: date),
+               let fetchedPriorWorkouts = try? await database.fetchWorkoutSessions(forDate: prevDate) {
+                priorDayWorkouts = fetchedPriorWorkouts
+            } else {
+                priorDayWorkouts = []
+            }
+
+            if let fetchedTodayWorkouts = try? await database.fetchWorkoutSessions(forDate: date) {
+                todayWorkouts = fetchedTodayWorkouts
+            } else {
+                todayWorkouts = []
             }
 
             // 4. Coalesce with any in-flight morning preload (weights + system-prompt KV pre-warm),
@@ -590,13 +626,15 @@ public actor LLMInferenceService {
                 "Starting synthesis for \(date) (backend=\(backendTag), simulated=\(backendIsSimulated), wasPreloaded=\(wasPreloaded), hasSleepEpisode=\(episode != nil), hasPriorBaseline=\(priorEvaluation != nil), hasPriorActivity=\(priorDayActivity != nil))"
             )
 
-            // 5. Construct Formatted Qwen3 ChatML Prompt (using pre-night EMA baselines & daily activity context when available) & Start Generation
+            // 5. Construct Formatted Qwen3 ChatML Prompt (using pre-night EMA baselines, daily activity, & completed workouts when available) & Start Generation
             let prompt = PromptBuilder.buildPrompt(
                 evaluation: evaluation,
                 episode: episode,
                 priorEvaluation: priorEvaluation,
                 priorDayActivity: priorDayActivity,
                 todayActivity: todayActivity,
+                priorDayWorkouts: priorDayWorkouts,
+                todayWorkouts: todayWorkouts,
                 useMetricDistance: useMetricDistance,
                 format: .qwen3NoThink
             )

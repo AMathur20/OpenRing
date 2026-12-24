@@ -69,13 +69,92 @@ public struct HistorySyncStatus: Sendable, Equatable {
     }
 }
 
+/// Result of a safe, read-only Gen 3 Exercise HR (`0x22` / `0x2F`) hardware diagnostic probe.
+public struct WorkoutFeatureProbeResult: Sendable, Equatable {
+    public let startedAt: Date
+    public let completedAt: Date
+    public let firmwareVersion: String?
+    public let batteryPercentage: Int?
+    public let txCount: Int
+    public let rxCount: Int
+    public let unsolicitedPacketCount: Int
+    public let polledPacketCount: Int
+    public let reportText: String
+
+    public init(
+        startedAt: Date,
+        completedAt: Date,
+        firmwareVersion: String?,
+        batteryPercentage: Int?,
+        txCount: Int,
+        rxCount: Int,
+        unsolicitedPacketCount: Int,
+        polledPacketCount: Int,
+        reportText: String
+    ) {
+        self.startedAt = startedAt
+        self.completedAt = completedAt
+        self.firmwareVersion = firmwareVersion
+        self.batteryPercentage = batteryPercentage
+        self.txCount = txCount
+        self.rxCount = rxCount
+        self.unsolicitedPacketCount = unsolicitedPacketCount
+        self.polledPacketCount = polledPacketCount
+        self.reportText = reportText
+    }
+}
+
+/// Connection lifecycle states for live Exercise HR (`0x22` / `0x73`) workout streaming (`v0.8`).
+public enum WorkoutStreamState: Sendable, Equatable {
+    case idle
+    case starting
+    case streaming
+    case reconnecting
+    case stopping
+    case failed(String)
+}
+
+/// Signal origin for a live workout heart rate reading (`v0.8`).
+public enum LiveHeartRateSource: String, Sendable, Codable, Equatable {
+    case exerciseHRTrace0x73
+    case greenIBI0x80
+    case simulated
+}
+
+/// Real-time heart rate reading emitted during an active workout session (`v0.8`).
+public struct LiveHeartRateSample: Sendable, Codable, Equatable {
+    public let timestamp: Date
+    public let bpm: Int
+    public let ibiMs: UInt16?
+    public let signalQuality: Double
+    public let source: LiveHeartRateSource
+
+    public init(
+        timestamp: Date = Date(),
+        bpm: Int,
+        ibiMs: UInt16? = nil,
+        signalQuality: Double = 1.0,
+        source: LiveHeartRateSource
+    ) {
+        self.timestamp = timestamp
+        self.bpm = bpm
+        self.ibiMs = ibiMs
+        self.signalQuality = min(1.0, max(0.0, signalQuality))
+        self.source = source
+    }
+}
+
 /// Errors thrown by `BLEEngine` control and key management APIs.
 public enum BLEEngineError: Error, Sendable, Equatable, LocalizedError {
     case invalidAuthKeyLength(Int)
     case notConnected
+    case notAuthenticated
     case provisioningFailed(status: UInt8)
     case provisioningTimedOut
     case provisioningAlreadyInProgress
+    case workoutProbeAlreadyInProgress
+    case workoutStreamAlreadyActive
+    case workoutStreamActivationFailed(String)
 
     public var errorDescription: String? {
         switch self {
@@ -83,12 +162,20 @@ public enum BLEEngineError: Error, Sendable, Equatable, LocalizedError {
             return "Invalid AES-128 auth key length: expected 16 bytes, got \(actual)."
         case .notConnected:
             return "Ring is not connected or write characteristic is unavailable."
+        case .notAuthenticated:
+            return "Ring is connected but has not completed authentication."
         case .provisioningFailed(let status):
             return String(format: "Ring rejected 0x24 key provisioning (0x25 status=0x%02X).", status)
         case .provisioningTimedOut:
             return "Timed out waiting for ring key provisioning acknowledgment (0x25)."
         case .provisioningAlreadyInProgress:
             return "A key provisioning request (0x24) is already in progress."
+        case .workoutProbeAlreadyInProgress:
+            return "A Workout HR (0x22) diagnostic probe is already in progress."
+        case .workoutStreamAlreadyActive:
+            return "A live Workout HR stream is already active."
+        case .workoutStreamActivationFailed(let reason):
+            return "Failed to activate Gen 3 Exercise HR mode: \(reason)"
         }
     }
 }
@@ -117,6 +204,53 @@ public actor BLEEngine {
         case notification(Data)
         case reset
         case barrier(CheckedContinuation<Void, Never>)
+    }
+
+    private enum WorkoutProbePhase: String {
+        case baseline = "BASELINE"
+        case activate = "ACTIVATE"
+        case unsolicitedListen = "LISTEN"
+        case flashMicroPoll = "POLL"
+        case teardown = "TEARDOWN"
+        case postTeardownPoll = "POST_TEARDOWN_POLL"
+    }
+
+    private struct FeatureStatusSnapshot: Equatable {
+        let mode: UInt8
+        let state: UInt8
+        let subscription: UInt8
+    }
+
+    private struct WorkoutProbeSession {
+        let startedAt: Date
+        let savedCursor: UInt32
+        var probePollCursorTs: UInt32
+        var phase: WorkoutProbePhase = .baseline
+        var baselineExerciseStatus: FeatureStatusSnapshot? = nil
+        var baselineDaytimeStatus: FeatureStatusSnapshot? = nil
+        var latestExerciseStatus: FeatureStatusSnapshot? = nil
+        var latestDaytimeStatus: FeatureStatusSnapshot? = nil
+        var origExerciseMode: OuraFeatureMode = .off
+        var origDaytimeMode: OuraFeatureMode = .automatic
+        var didRecordBaselineExerciseMode: Bool = false
+        var didRecordBaselineDaytimeMode: Bool = false
+        var didTestExercise: Bool = false
+        var didTestDaytime: Bool = false
+        var didTestRealtime: Bool = false
+        var realtimeAckStatus: UInt8? = nil
+        var candidateReceivedUnsolicited: Bool = false
+        var activatedCandidate: String? = nil
+        var disconnectedMidProbe: Bool = false
+        var lastTxDate: Date? = nil
+        var txCount: Int = 0
+        var rxCount: Int = 0
+        var unsolicitedPacketCount: Int = 0
+        var polledPacketCount: Int = 0
+        var transcriptLines: [String] = []
+
+        func offsetString(at now: Date = Date()) -> String {
+            String(format: "+%.2fs", max(0.0, now.timeIntervalSince(startedAt)))
+        }
     }
 
     // MARK: - State & Dependencies
@@ -158,6 +292,22 @@ public actor BLEEngine {
     private var pendingProvisioningContinuation: CheckedContinuation<Void, any Error>?
     private var isStartingUnifiedSync: Bool = false
     private var paginationState = HistoryPaginationState()
+    private var workoutProbeActive: Bool = false
+    private var workoutProbeSession: WorkoutProbeSession? = nil
+
+    // Live Workout HR Streaming State (v0.8 — 0x22/0x73 flash micro-poll)
+    public private(set) var workoutStreamState: WorkoutStreamState = .idle
+    private var wantsWorkoutStream: Bool = false
+    private var workoutStreamStartedAt: Date? = nil
+    private var workoutPollCursorTs: UInt32 = 0
+    private var workoutPollTask: Task<Void, Never>? = nil
+    private var workoutReconnectTask: Task<Void, Never>? = nil
+    private var workoutResumeTask: Task<Void, Never>? = nil
+    private var workoutActivationTimeoutTask: Task<Void, Never>? = nil
+    private var pendingWorkoutActivationContinuation: CheckedContinuation<Bool, Never>? = nil
+    private var ehrTracker = EhrSpectralTracker()
+    private var pendingWorkoutEhrEvents: [(timestampDeciseconds: UInt32, trace: EhrTraceEvent)] = []
+
     private let incomingActionContinuation: AsyncStream<IncomingBLEAction>.Continuation
     private var incomingActionPumpTask: Task<Void, Never>?
 
@@ -166,6 +316,11 @@ public actor BLEEngine {
     internal var testConnectHandler: (@Sendable (UUID) -> Bool)?
     internal var paginationIdleTimeoutNanos: UInt64 = 1_500_000_000
     internal var provisioningTimeoutNanos: UInt64 = 5_000_000_000
+    internal var probeStepDelayScale: Double = 1.0
+    internal var workoutPollIntervalNanos: UInt64 = 6_000_000_000
+    internal var workoutActivationAckTimeoutNanos: UInt64 = 1_500_000_000
+    internal var workoutMaxDurationSeconds: TimeInterval = 4 * 3600
+    internal var workoutReconnectBackoffSeconds: [Double] = [2.0, 4.0, 8.0, 15.0]
 
     // Telemetry & Sync Progress State
     private var latestTelemetry = RingTelemetry()
@@ -190,6 +345,12 @@ public actor BLEEngine {
 
     private var syncStatusContinuation: AsyncStream<HistorySyncStatus>.Continuation?
     public nonisolated let syncStatuses: AsyncStream<HistorySyncStatus>
+
+    private var liveHeartRateContinuation: AsyncStream<LiveHeartRateSample>.Continuation?
+    public nonisolated let liveHeartRateSamples: AsyncStream<LiveHeartRateSample>
+
+    private var workoutStreamStateContinuation: AsyncStream<WorkoutStreamState>.Continuation?
+    public nonisolated let workoutStreamStates: AsyncStream<WorkoutStreamState>
 
     // Handshake Tracker
     public private(set) var pendingChallengeNonce: Data?
@@ -259,6 +420,14 @@ public actor BLEEngine {
         self.syncStatuses = AsyncStream { syncCont = $0 }
         self.syncStatusContinuation = syncCont
 
+        var hrCont: AsyncStream<LiveHeartRateSample>.Continuation?
+        self.liveHeartRateSamples = AsyncStream { hrCont = $0 }
+        self.liveHeartRateContinuation = hrCont
+
+        var wsCont: AsyncStream<WorkoutStreamState>.Continuation?
+        self.workoutStreamStates = AsyncStream { wsCont = $0 }
+        self.workoutStreamStateContinuation = wsCont
+
         let (incomingStream, incomingCont) = AsyncStream.makeStream(of: IncomingBLEAction.self)
         self.incomingActionContinuation = incomingCont
         self.incomingActionPumpTask = nil
@@ -272,6 +441,12 @@ public actor BLEEngine {
         paginationIdleTask?.cancel()
         autoSyncTask?.cancel()
         provisioningTimeoutTask?.cancel()
+        workoutPollTask?.cancel()
+        workoutReconnectTask?.cancel()
+        workoutResumeTask?.cancel()
+        workoutActivationTimeoutTask?.cancel()
+        pendingWorkoutActivationContinuation?.resume(returning: false)
+        pendingWorkoutActivationContinuation = nil
         pendingProvisioningContinuation?.resume(throwing: BLEEngineError.notConnected)
         pendingProvisioningContinuation = nil
         pendingProvisioningKey = nil
@@ -283,6 +458,8 @@ public actor BLEEngine {
         telemetryContinuation?.finish()
         chargingStateContinuation?.finish()
         syncStatusContinuation?.finish()
+        liveHeartRateContinuation?.finish()
+        workoutStreamStateContinuation?.finish()
     }
 
     /// Starts the underlying CBCentralManager.
@@ -448,6 +625,20 @@ public actor BLEEngine {
         scanTimeoutTask = nil
         autoSyncTask?.cancel()
         autoSyncTask = nil
+        wantsWorkoutStream = false
+        workoutStreamStartedAt = nil
+        workoutPollTask?.cancel()
+        workoutPollTask = nil
+        workoutReconnectTask?.cancel()
+        workoutReconnectTask = nil
+        workoutResumeTask?.cancel()
+        workoutResumeTask = nil
+        finishPendingWorkoutActivation(success: false)
+        pendingWorkoutEhrEvents.removeAll()
+        ehrTracker.reset()
+        if workoutStreamState != .idle {
+            updateWorkoutStreamState(.idle)
+        }
         finishPendingProvisioning(result: .failure(BLEEngineError.notConnected))
         cancelPagination(reason: "disconnect")
         updateChargingState(false)
@@ -464,6 +655,14 @@ public actor BLEEngine {
         startTimestamp: UInt32? = nil,
         includeFirmware: Bool = false
     ) async {
+        guard !workoutProbeActive else {
+            log(.info, "Ignoring syncDataAndTelemetry while Workout HR (0x22) probe is active")
+            return
+        }
+        guard !wantsWorkoutStream else {
+            log(.info, "Ignoring syncDataAndTelemetry while live Workout HR stream is active")
+            return
+        }
         guard !paginationState.isActive, !isStartingUnifiedSync else {
             log(.info, "Ignoring duplicate syncDataAndTelemetry request while sync is already in progress")
             return
@@ -499,6 +698,14 @@ public actor BLEEngine {
         maxEventsPerPage: UInt8 = 64,
         maxPages: Int = 512
     ) {
+        if workoutProbeActive {
+            log(.info, "Ignoring history sync request while Workout HR (0x22) probe is active")
+            return
+        }
+        if wantsWorkoutStream {
+            log(.info, "Ignoring history sync request while live Workout HR stream is active")
+            return
+        }
         if paginationState.isActive {
             log(.info, "Ignoring duplicate history sync request while sync is already in progress")
             return
@@ -573,6 +780,401 @@ public actor BLEEngine {
         let request = OuraProtocolRequests.syncTime(date: date, timezoneHalfHours: tzHalfHours)
         log(.info, "Synchronizing clock (unix=\(UInt64(date.timeIntervalSince1970)), tzHalfHours=\(tzHalfHours))")
         sendRawData(request)
+    }
+
+    /// Runs a safe, read-only Gen 3 Exercise HR (`0x22` / `0x2F`) diagnostic probe to capture exact wire ACKs,
+    /// unsolicited live notifications, and buffered flash micro-poll packets without mutating `lastSyncedRingTimestamp`.
+    /// Always restores `exerciseHR` to its baseline mode (default `.automatic`) on exit, cancellation, or error.
+    public func runWorkoutFeatureModeProbe(listenSeconds: Double = 45.0) async throws -> WorkoutFeatureProbeResult {
+        guard canWriteToRing else {
+            await logger.log(.ble, level: .error, "Rejected Workout HR (0x22) probe: ring not connected")
+            throw BLEEngineError.notConnected
+        }
+        guard state == .connected(authenticated: true) else {
+            await logger.log(.ble, level: .error, "Rejected Workout HR (0x22) probe: ring not authenticated")
+            throw BLEEngineError.notAuthenticated
+        }
+        guard !workoutProbeActive else {
+            await logger.log(.ble, level: .warning, "Rejected duplicate Workout HR (0x22) probe while already active")
+            throw BLEEngineError.workoutProbeAlreadyInProgress
+        }
+
+        // Stop any active pagination or auto-sync without mutating the persisted sync cursor.
+        autoSyncTask?.cancel()
+        autoSyncTask = nil
+        if paginationState.isActive {
+            stopPaginationWithoutAdvancingCursor(reason: "workout_probe_start")
+        }
+
+        let startedAt = Date()
+        let savedCursor = lastSyncedRingTimestamp
+        workoutProbeActive = true
+        workoutProbeSession = WorkoutProbeSession(
+            startedAt: startedAt,
+            savedCursor: savedCursor,
+            probePollCursorTs: savedCursor
+        )
+
+        await logger.log(.ble, level: .info, "Starting Workout HR (0x22) diagnostic probe (listen=\(String(format: "%.1f", max(0.0, listenSeconds)))s, cursor=\(savedCursor))")
+
+        defer {
+            workoutProbeActive = false
+            workoutProbeSession = nil
+        }
+
+        var wasCancelled = false
+
+        // Step A: Baseline feature status query
+        if isProbeLinkAlive() && !Task.isCancelled {
+            setProbePhase(.baseline)
+            await sendProbeTX(OuraProtocolRequests.getFeatureStatus(.exerciseHR), label: "GetFeatureStatus(exerciseHR=0x03)")
+            wasCancelled = await sleepProbeWindow(seconds: 0.5)
+        }
+        if !wasCancelled && isProbeLinkAlive() && !Task.isCancelled {
+            await sendProbeTX(OuraProtocolRequests.getFeatureStatus(.daytimeHR), label: "GetFeatureStatus(daytimeHR=0x02)")
+            wasCancelled = await sleepProbeWindow(seconds: 0.5)
+        }
+
+        // Step B: Sequential activation candidates — stop as soon as a candidate actually activates a feature or 0x06 returns 0x00
+        if !wasCancelled && isProbeLinkAlive() && !Task.isCancelled {
+            setProbePhase(.activate)
+
+            // Cand 1: SetFeatureModeExt(.exerciseHR, .requested)
+            if workoutProbeSession?.activatedCandidate == nil && !wasCancelled && isProbeLinkAlive() && !Task.isCancelled {
+                workoutProbeSession?.didTestExercise = true
+                workoutProbeSession?.candidateReceivedUnsolicited = false
+                await sendProbeTX(
+                    OuraProtocolRequests.setFeatureModeExtended(.exerciseHR, mode: .requested),
+                    label: "Cand1 SetFeatureModeExt(exerciseHR=0x03, mode=requested=0x02)"
+                )
+                wasCancelled = await sleepProbeWindow(seconds: 0.5)
+                if !wasCancelled && isProbeLinkAlive() && !Task.isCancelled {
+                    await sendProbeTX(OuraProtocolRequests.getFeatureStatus(.exerciseHR), label: "Cand1 GetFeatureStatus(exerciseHR=0x03)")
+                    wasCancelled = await sleepProbeWindow(seconds: 0.4)
+                }
+                if !wasCancelled, didFeatureActivate(.exerciseHR, requestedMode: .requested) {
+                    workoutProbeSession?.activatedCandidate = "Cand 1: SetFeatureModeExt(exerciseHR=0x03, requested=0x02)"
+                    appendProbeNote("Activated via Cand 1; jumping to LISTEN.")
+                }
+            }
+
+            // Cand 2: SetFeatureModeExt(.exerciseHR, .automatic)
+            if workoutProbeSession?.activatedCandidate == nil && !wasCancelled && isProbeLinkAlive() && !Task.isCancelled {
+                workoutProbeSession?.didTestExercise = true
+                workoutProbeSession?.candidateReceivedUnsolicited = false
+                await sendProbeTX(
+                    OuraProtocolRequests.setFeatureModeExtended(.exerciseHR, mode: .automatic),
+                    label: "Cand2 SetFeatureModeExt(exerciseHR=0x03, mode=automatic=0x01)"
+                )
+                wasCancelled = await sleepProbeWindow(seconds: 0.5)
+                if !wasCancelled && isProbeLinkAlive() && !Task.isCancelled {
+                    await sendProbeTX(OuraProtocolRequests.getFeatureStatus(.exerciseHR), label: "Cand2 GetFeatureStatus(exerciseHR=0x03)")
+                    wasCancelled = await sleepProbeWindow(seconds: 0.4)
+                }
+                if !wasCancelled, didFeatureActivate(.exerciseHR, requestedMode: .automatic) {
+                    workoutProbeSession?.activatedCandidate = "Cand 2: SetFeatureModeExt(exerciseHR=0x03, automatic=0x01)"
+                    appendProbeNote("Activated via Cand 2; jumping to LISTEN.")
+                }
+            }
+
+            // Cand 3: SetFeatureModeExt(.daytimeHR, .requested)
+            if workoutProbeSession?.activatedCandidate == nil && !wasCancelled && isProbeLinkAlive() && !Task.isCancelled {
+                workoutProbeSession?.didTestDaytime = true
+                workoutProbeSession?.candidateReceivedUnsolicited = false
+                await sendProbeTX(
+                    OuraProtocolRequests.setFeatureModeExtended(.daytimeHR, mode: .requested),
+                    label: "Cand3 SetFeatureModeExt(daytimeHR=0x02, mode=requested=0x02)"
+                )
+                wasCancelled = await sleepProbeWindow(seconds: 0.5)
+                if !wasCancelled && isProbeLinkAlive() && !Task.isCancelled {
+                    await sendProbeTX(OuraProtocolRequests.getFeatureStatus(.daytimeHR), label: "Cand3 GetFeatureStatus(daytimeHR=0x02)")
+                    wasCancelled = await sleepProbeWindow(seconds: 0.4)
+                }
+                if !wasCancelled, didFeatureActivate(.daytimeHR, requestedMode: .requested) {
+                    workoutProbeSession?.activatedCandidate = "Cand 3: SetFeatureModeExt(daytimeHR=0x02, requested=0x02)"
+                    appendProbeNote("Activated via Cand 3; jumping to LISTEN.")
+                }
+            }
+
+            // Cand 4: SetFeatureModeExt(.daytimeHR, .requestedSubscription)
+            if workoutProbeSession?.activatedCandidate == nil && !wasCancelled && isProbeLinkAlive() && !Task.isCancelled {
+                workoutProbeSession?.didTestDaytime = true
+                workoutProbeSession?.candidateReceivedUnsolicited = false
+                await sendProbeTX(
+                    OuraProtocolRequests.setFeatureModeExtended(.daytimeHR, mode: .requestedSubscription),
+                    label: "Cand4 SetFeatureModeExt(daytimeHR=0x02, mode=requestedSubscription=0x03)"
+                )
+                wasCancelled = await sleepProbeWindow(seconds: 0.5)
+                if !wasCancelled && isProbeLinkAlive() && !Task.isCancelled {
+                    await sendProbeTX(OuraProtocolRequests.getFeatureStatus(.daytimeHR), label: "Cand4 GetFeatureStatus(daytimeHR=0x02)")
+                    wasCancelled = await sleepProbeWindow(seconds: 0.4)
+                }
+                if !wasCancelled, didFeatureActivate(.daytimeHR, requestedMode: .requestedSubscription) {
+                    workoutProbeSession?.activatedCandidate = "Cand 4: SetFeatureModeExt(daytimeHR=0x02, requestedSubscription=0x03)"
+                    appendProbeNote("Activated via Cand 4; jumping to LISTEN.")
+                }
+            }
+
+            // Cand 5: SetRealtimeMeasurements(enabled: true) (0x06 -> 0x07)
+            if workoutProbeSession?.activatedCandidate == nil && !wasCancelled && isProbeLinkAlive() && !Task.isCancelled {
+                workoutProbeSession?.didTestRealtime = true
+                workoutProbeSession?.realtimeAckStatus = nil
+                workoutProbeSession?.candidateReceivedUnsolicited = false
+                await sendProbeTX(
+                    OuraProtocolRequests.setRealtimeMeasurements(enabled: true),
+                    label: "Cand5 SetRealtimeMeasurements(0x06 enabled=true)"
+                )
+                wasCancelled = await sleepProbeWindow(seconds: 0.8)
+                if !wasCancelled,
+                   (workoutProbeSession?.realtimeAckStatus == 0x00 || (workoutProbeSession?.candidateReceivedUnsolicited ?? false)) {
+                    workoutProbeSession?.activatedCandidate = "Cand 5: SetRealtimeMeasurements(0x06 enabled=true)"
+                    appendProbeNote("Activated via Cand 5 (0x06/0x07 OK or unsolicited RX).")
+                }
+            }
+        }
+
+        // Step C & D: Listen window with periodic read-only 15s micro-polls (for >= 10s captures) or single end-of-listen poll (< 10s).
+        // Uses probe-local in-memory `probePollCursorTs` so `lastSyncedRingTimestamp` is NEVER mutated.
+        let clampedListen = max(0.0, listenSeconds)
+        if !wasCancelled && isProbeLinkAlive() && !Task.isCancelled {
+            if clampedListen >= 10.0 {
+                let pollInterval = 15.0
+                var elapsedListen = 0.0
+                var pollIndex = 0
+                while elapsedListen < clampedListen && !wasCancelled && isProbeLinkAlive() && !Task.isCancelled {
+                    let segment = min(pollInterval, clampedListen - elapsedListen)
+                    setProbePhase(.unsolicitedListen)
+                    appendProbeNote("Listening for unsolicited notifications (\(String(format: "%.1f", segment))s segment, \(String(format: "%.0f", elapsedListen))s->\(String(format: "%.0f", elapsedListen + segment))s)...")
+                    wasCancelled = await sleepProbeWindow(seconds: segment)
+                    elapsedListen += segment
+                    if !wasCancelled && isProbeLinkAlive() && !Task.isCancelled {
+                        pollIndex += 1
+                        setProbePhase(.flashMicroPoll)
+                        let pollCursor = workoutProbeSession?.probePollCursorTs ?? savedCursor
+                        await sendProbeTX(
+                            OuraProtocolRequests.getEvents(startTimestamp: pollCursor, maxEvents: 32),
+                            label: "GetEventsReadOnly#\(pollIndex)(startTs=\(pollCursor), maxEvents=32)"
+                        )
+                        wasCancelled = await sleepProbeWindow(seconds: 1.5)
+                    }
+                }
+            } else {
+                setProbePhase(.unsolicitedListen)
+                appendProbeNote("Listening for unsolicited notifications (\(String(format: "%.1f", clampedListen))s)...")
+                wasCancelled = await sleepProbeWindow(seconds: clampedListen)
+                if !wasCancelled && isProbeLinkAlive() && !Task.isCancelled {
+                    setProbePhase(.flashMicroPoll)
+                    let pollCursor = workoutProbeSession?.probePollCursorTs ?? savedCursor
+                    await sendProbeTX(
+                        OuraProtocolRequests.getEvents(startTimestamp: pollCursor, maxEvents: 32),
+                        label: "GetEventsReadOnly(startTs=\(pollCursor), maxEvents=32)"
+                    )
+                    wasCancelled = await sleepProbeWindow(seconds: 1.5)
+                }
+            }
+        }
+
+        if !isProbeLinkAlive() && !wasCancelled && !Task.isCancelled {
+            workoutProbeSession?.disconnectedMidProbe = true
+            appendProbeNote("Ring disconnected or lost authentication mid-probe.")
+        }
+
+        // Step E: Guaranteed teardown (uses uncancelled sleeps so LED/sensor restore always transmits if still connected)
+        setProbePhase(.teardown)
+        let origExercise = workoutProbeSession?.origExerciseMode ?? .off
+        let origDaytime = workoutProbeSession?.origDaytimeMode ?? .automatic
+        let testedExercise = workoutProbeSession?.didTestExercise ?? false
+        let testedDaytime = workoutProbeSession?.didTestDaytime ?? false
+        let testedRealtime = workoutProbeSession?.didTestRealtime ?? false
+
+        if canWriteToRing {
+            if testedExercise {
+                await sendProbeTX(
+                    OuraProtocolRequests.setFeatureModeExtended(.exerciseHR, mode: origExercise),
+                    label: String(format: "RestoreFeatureModeExt(exerciseHR=0x03, mode=0x%02X)", origExercise.rawValue),
+                    ignoreCancellation: true
+                )
+            }
+            if testedDaytime && canWriteToRing {
+                await sendProbeTX(
+                    OuraProtocolRequests.setFeatureModeExtended(.daytimeHR, mode: origDaytime),
+                    label: String(format: "RestoreFeatureModeExt(daytimeHR=0x02, mode=0x%02X)", origDaytime.rawValue),
+                    ignoreCancellation: true
+                )
+            }
+            if testedRealtime && canWriteToRing {
+                await sendProbeTX(
+                    OuraProtocolRequests.setRealtimeMeasurements(enabled: false),
+                    label: "RestoreRealtimeMeasurements(0x06 enabled=false)",
+                    ignoreCancellation: true
+                )
+            }
+            await sleepUncancelled(seconds: 0.5)
+            if canWriteToRing {
+                await sendProbeTX(
+                    OuraProtocolRequests.getFeatureStatus(.exerciseHR),
+                    label: "GetFeatureStatus(exerciseHR=0x03 post-teardown)",
+                    ignoreCancellation: true
+                )
+            }
+            if canWriteToRing {
+                await sendProbeTX(
+                    OuraProtocolRequests.getFeatureStatus(.daytimeHR),
+                    label: "GetFeatureStatus(daytimeHR=0x02 post-teardown)",
+                    ignoreCancellation: true
+                )
+                await sleepUncancelled(seconds: 0.5)
+            }
+        } else {
+            appendProbeNote("Skipped teardown TX because ring is disconnected.")
+        }
+
+        // Step F: Final read-only post-teardown flash poll (catches workout-end summary/HR flush packets without mutating persisted cursor)
+        if !wasCancelled && !Task.isCancelled && isProbeLinkAlive() {
+            wasCancelled = await sleepProbeWindow(seconds: 1.5)
+            if !wasCancelled && !Task.isCancelled && isProbeLinkAlive() {
+                setProbePhase(.postTeardownPoll)
+                let finalPollCursor = workoutProbeSession?.probePollCursorTs ?? savedCursor
+                await sendProbeTX(
+                    OuraProtocolRequests.getEvents(startTimestamp: finalPollCursor, maxEvents: 32),
+                    label: "GetEventsPostTeardown(startTs=\(finalPollCursor), maxEvents=32)"
+                )
+                wasCancelled = await sleepProbeWindow(seconds: 1.5)
+            }
+        }
+
+        if wasCancelled || Task.isCancelled {
+            await logger.log(.ble, level: .warning, "Workout HR (0x22) probe cancelled; teardown completed cleanly")
+            throw CancellationError()
+        }
+
+        let completedAt = Date()
+        let session = workoutProbeSession ?? WorkoutProbeSession(
+            startedAt: startedAt,
+            savedCursor: savedCursor,
+            probePollCursorTs: savedCursor
+        )
+        let reportText = formatWorkoutProbeReport(session: session, completedAt: completedAt)
+
+        await logger.log(
+            .ble,
+            level: .info,
+            "Workout HR (0x22) probe completed: tx=\(session.txCount), rx=\(session.rxCount), unsolicited=\(session.unsolicitedPacketCount), polled=\(session.polledPacketCount), cursor=\(lastSyncedRingTimestamp)"
+        )
+
+        return WorkoutFeatureProbeResult(
+            startedAt: startedAt,
+            completedAt: completedAt,
+            firmwareVersion: latestTelemetry.firmwareVersion,
+            batteryPercentage: latestTelemetry.batteryPercent,
+            txCount: session.txCount,
+            rxCount: session.rxCount,
+            unsolicitedPacketCount: session.unsolicitedPacketCount,
+            polledPacketCount: session.polledPacketCount,
+            reportText: reportText
+        )
+    }
+
+    // MARK: - Live Workout HR Streaming (v0.8 — 0x22 Exercise HR + 6s 0x73/0x80 Micro-Poll)
+
+    /// Activates Gen 3 Exercise HR mode (`2F 03 22 03 02`) and streams live heart rate readings
+    /// via 6-second read-only flash micro-polls (`0x73` PPG+ACM spectral tracker with `0x80` IBI fallback)
+    /// without mutating the persisted `lastSyncedRingTimestamp` cursor.
+    public func startWorkoutHRStream() async throws {
+        guard canWriteToRing else {
+            await logger.log(.ble, level: .error, "Rejected startWorkoutHRStream: ring not connected")
+            throw BLEEngineError.notConnected
+        }
+        guard state == .connected(authenticated: true) else {
+            await logger.log(.ble, level: .error, "Rejected startWorkoutHRStream: ring not authenticated")
+            throw BLEEngineError.notAuthenticated
+        }
+        guard !workoutProbeActive else {
+            await logger.log(.ble, level: .warning, "Rejected startWorkoutHRStream while diagnostic probe is active")
+            throw BLEEngineError.workoutProbeAlreadyInProgress
+        }
+        guard !wantsWorkoutStream else {
+            await logger.log(.ble, level: .warning, "Rejected duplicate startWorkoutHRStream while already active")
+            throw BLEEngineError.workoutStreamAlreadyActive
+        }
+
+        // Pause/cancel any active bulk history sync cleanly without advancing the persisted sync cursor.
+        autoSyncTask?.cancel()
+        autoSyncTask = nil
+        if paginationState.isActive {
+            stopPaginationWithoutAdvancingCursor(reason: "workout_stream_start")
+        }
+
+        wantsWorkoutStream = true
+        workoutStreamStartedAt = Date()
+        workoutPollCursorTs = lastSyncedRingTimestamp
+        ehrTracker.reset()
+        pendingWorkoutEhrEvents.removeAll()
+        workoutReconnectTask?.cancel()
+        workoutReconnectTask = nil
+        workoutResumeTask?.cancel()
+        workoutResumeTask = nil
+        updateWorkoutStreamState(.starting)
+
+        await logger.log(.ble, level: .info, "Starting live Workout HR stream (0x22 exerciseHR=.requested, pollCursor=\(workoutPollCursorTs))")
+
+        let activated = await activateExerciseHRMode()
+        guard activated, wantsWorkoutStream, canWriteToRing, state == .connected(authenticated: true) else {
+            wantsWorkoutStream = false
+            workoutStreamStartedAt = nil
+            let reason = "Ring did not acknowledge Exercise HR activation (2f 03 22 03 02)."
+            updateWorkoutStreamState(.failed(reason))
+            await logger.log(.ble, level: .error, "startWorkoutHRStream failed: \(reason)")
+            throw BLEEngineError.workoutStreamActivationFailed(reason)
+        }
+
+        updateWorkoutStreamState(.streaming)
+        startWorkoutPollLoop()
+    }
+
+    /// Stops live Exercise HR streaming cleanly and turns off the ring's green LED (`2F 03 22 03 00`).
+    /// Safe to call repeatedly (idempotent).
+    public func stopWorkoutHRStream() async {
+        let wasActive = wantsWorkoutStream || workoutStreamState != .idle
+        wantsWorkoutStream = false
+        workoutStreamStartedAt = nil
+        workoutPollTask?.cancel()
+        workoutPollTask = nil
+        workoutReconnectTask?.cancel()
+        workoutReconnectTask = nil
+        workoutResumeTask?.cancel()
+        workoutResumeTask = nil
+        finishPendingWorkoutActivation(success: false)
+        flushPendingWorkoutEhrEvents()
+        ehrTracker.reset()
+
+        if wasActive && workoutStreamState != .idle {
+            updateWorkoutStreamState(.stopping)
+        }
+
+        if canWriteToRing {
+            sendRawData(OuraProtocolRequests.setFeatureModeExtended(.exerciseHR, mode: .off))
+            await logger.log(.ble, level: .info, "Stopped live Workout HR stream; sent Exercise HR LED-off (2f 03 22 03 00)")
+        } else if wasActive {
+            await logger.log(.ble, level: .info, "Stopped live Workout HR stream while disconnected")
+        }
+
+        if workoutStreamState != .idle {
+            updateWorkoutStreamState(.idle)
+        }
+    }
+
+    /// Defensive LED-off command (`2F 03 22 03 00`) for relaunch recovery if an orphaned active workout
+    /// was found in SQLite while no live workout stream is running.
+    public func ensureExerciseHRStopped() async {
+        guard canWriteToRing,
+              state == .connected(authenticated: true),
+              !wantsWorkoutStream,
+              !workoutProbeActive else {
+            return
+        }
+        sendRawData(OuraProtocolRequests.setFeatureModeExtended(.exerciseHR, mode: .off))
+        await logger.log(.ble, level: .info, "Sent defensive Exercise HR LED-off (2f 03 22 03 00)")
     }
 
     /// Sends raw byte payload to the ring write characteristic (or test write hook when configured).
@@ -681,6 +1283,7 @@ public actor BLEEngine {
         autoSyncTask?.cancel()
         autoSyncTask = nil
         finishPendingProvisioning(result: .failure(BLEEngineError.notConnected))
+        finishPendingWorkoutActivation(success: false)
         cancelPagination(reason: "peripheral_disconnected")
         updateChargingState(false)
         clearPeripheralState()
@@ -703,6 +1306,16 @@ public actor BLEEngine {
         } else {
             log(.info, "Peripheral disconnected cleanly")
             updateState(.disconnected)
+        }
+
+        if wantsWorkoutStream && !userInitiatedDisconnect {
+            workoutPollTask?.cancel()
+            workoutPollTask = nil
+            workoutResumeTask?.cancel()
+            workoutResumeTask = nil
+            flushPendingWorkoutEhrEvents()
+            updateWorkoutStreamState(.reconnecting)
+            scheduleWorkoutReconnect()
         }
     }
 
@@ -837,6 +1450,22 @@ public actor BLEEngine {
     // MARK: - Packet Processing & Pagination
 
     private func processPacket(_ packet: Packet) async {
+        // 0. Capture every assembled packet when Workout HR (0x22) diagnostic probe is active
+        if workoutProbeActive {
+            recordWorkoutProbeRX(packet)
+            // Keep probe strictly read-only: never mutate sync cursor, trigger pagination, or emit probe events to SyncCoordinator.
+            if packet.tag == 0x11 || packet.isHistoryEvent {
+                return
+            }
+        }
+
+        // 0b. Intercept live Workout HR feature ACKs and micro-poll packets while streaming (strictly cursor-isolated)
+        if wantsWorkoutStream && !workoutProbeActive {
+            if handleWorkoutStreamPacket(packet) {
+                return
+            }
+        }
+
         // 1. Authentication Challenge Nonce (0x2F ext 0x2C)
         if packet.tag == 0x2f, let extTag = packet.extendedTag, extTag == 0x2c {
             let nonce = Data(packet.payload.dropFirst())
@@ -867,7 +1496,16 @@ public actor BLEEngine {
                 await logger.log(.ble, level: .info, "Authentication succeeded (status=0x00)")
                 updateState(.connected(authenticated: true))
                 synchronizeClock()
-                if autoSyncOnConnect {
+                if wantsWorkoutStream {
+                    workoutReconnectTask?.cancel()
+                    workoutReconnectTask = nil
+                    workoutResumeTask?.cancel()
+                    workoutResumeTask = Task { [weak self] in
+                        try? await Task.sleep(for: .milliseconds(250))
+                        guard !Task.isCancelled else { return }
+                        await self?.resumeWorkoutAfterReconnect()
+                    }
+                } else if autoSyncOnConnect {
                     autoSyncTask?.cancel()
                     autoSyncTask = Task { [weak self] in
                         try? await Task.sleep(for: .milliseconds(250))
@@ -1113,11 +1751,310 @@ public actor BLEEngine {
     private func runAutoSyncAfterConnect() async {
         guard !Task.isCancelled,
               state == .connected(authenticated: true),
-              !paginationState.isActive else {
+              !paginationState.isActive,
+              !wantsWorkoutStream,
+              !workoutProbeActive else {
             return
         }
         log(.info, "Auto-sync on connect: syncing battery, firmware, and incremental history")
         await syncDataAndTelemetry(includeFirmware: true)
+    }
+
+    // MARK: - Live Workout HR Stream Helpers
+
+    private func updateWorkoutStreamState(_ newState: WorkoutStreamState) {
+        let previous = workoutStreamState
+        workoutStreamState = newState
+        workoutStreamStateContinuation?.yield(newState)
+        if previous != newState {
+            log(.info, "WorkoutStreamState: \(previous) -> \(newState)")
+        }
+    }
+
+    private func finishPendingWorkoutActivation(success: Bool) {
+        workoutActivationTimeoutTask?.cancel()
+        workoutActivationTimeoutTask = nil
+        let continuation = pendingWorkoutActivationContinuation
+        pendingWorkoutActivationContinuation = nil
+        continuation?.resume(returning: success)
+    }
+
+    private func activateExerciseHRMode() async -> Bool {
+        guard canWriteToRing else { return false }
+        let timeoutNanos = workoutActivationAckTimeoutNanos
+        let acked = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            self.pendingWorkoutActivationContinuation = continuation
+            self.workoutActivationTimeoutTask?.cancel()
+            self.workoutActivationTimeoutTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: timeoutNanos)
+                guard !Task.isCancelled else { return }
+                await self?.finishPendingWorkoutActivation(success: false)
+            }
+            self.sendRawData(OuraProtocolRequests.setFeatureModeExtended(.exerciseHR, mode: .requested))
+        }
+        if acked { return true }
+
+        // Fallback verification: query GetFeatureStatus(.exerciseHR) in case 0x2F/0x23 ACK was dropped
+        guard canWriteToRing, wantsWorkoutStream else { return false }
+        let verifyNanos = max(100_000_000, timeoutNanos / 2)
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            self.pendingWorkoutActivationContinuation = continuation
+            self.workoutActivationTimeoutTask?.cancel()
+            self.workoutActivationTimeoutTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: verifyNanos)
+                guard !Task.isCancelled else { return }
+                await self?.finishPendingWorkoutActivation(success: false)
+            }
+            self.sendRawData(OuraProtocolRequests.getFeatureStatus(.exerciseHR))
+        }
+    }
+
+    private func startWorkoutPollLoop() {
+        workoutPollTask?.cancel()
+        let intervalNanos = workoutPollIntervalNanos
+        workoutPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { break }
+                let shouldContinue = await self.performWorkoutMicroPollTick()
+                if !shouldContinue { break }
+                do {
+                    try await Task.sleep(nanoseconds: intervalNanos)
+                } catch {
+                    break
+                }
+            }
+        }
+    }
+
+    private func performWorkoutMicroPollTick() async -> Bool {
+        guard wantsWorkoutStream, canWriteToRing, state == .connected(authenticated: true) else {
+            return false
+        }
+        // Enforce 4-hour maximum safety cap so the ring's green LED can never remain stuck on indefinitely.
+        if let started = workoutStreamStartedAt, Date().timeIntervalSince(started) >= workoutMaxDurationSeconds {
+            await logger.log(.ble, level: .warning, "Live Workout HR safety duration cap reached (\(Int(workoutMaxDurationSeconds))s); auto-stopping Exercise HR LED")
+            await stopWorkoutHRStream()
+            return false
+        }
+        let pollRequest = OuraProtocolRequests.getEvents(startTimestamp: workoutPollCursorTs, maxEvents: 32)
+        sendRawData(pollRequest)
+        return true
+    }
+
+    private func scheduleWorkoutReconnect() {
+        workoutReconnectTask?.cancel()
+        let backoff = workoutReconnectBackoffSeconds.isEmpty ? [2.0, 4.0, 8.0, 15.0] : workoutReconnectBackoffSeconds
+        workoutReconnectTask = Task { [weak self] in
+            var attempt = 0
+            while !Task.isCancelled {
+                guard let self else { break }
+                let delaySec = backoff[min(attempt, backoff.count - 1)]
+                attempt += 1
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(max(0.01, delaySec) * 1_000_000_000))
+                } catch {
+                    break
+                }
+                guard !Task.isCancelled else { break }
+                let stillNeedsReconnect = await self.attemptWorkoutReconnectStep(attempt: attempt)
+                if !stillNeedsReconnect { break }
+            }
+        }
+    }
+
+    private func attemptWorkoutReconnectStep(attempt: Int) -> Bool {
+        guard wantsWorkoutStream, !userInitiatedDisconnect else { return false }
+        if state == .connected(authenticated: true) { return false }
+        if state == .disconnected || state == .poweredOff {
+            log(.info, "Mid-workout auto-reconnect attempt #\(attempt)")
+            _ = reconnectLastRing()
+        }
+        return true
+    }
+
+    private func resumeWorkoutAfterReconnect() async {
+        guard wantsWorkoutStream, canWriteToRing, state == .connected(authenticated: true) else { return }
+        await logger.log(.ble, level: .info, "Re-authenticated mid-workout; re-arming Exercise HR (2f 03 22 03 02)")
+        let activated = await activateExerciseHRMode()
+        guard wantsWorkoutStream, canWriteToRing, state == .connected(authenticated: true) else { return }
+        if activated {
+            updateWorkoutStreamState(.streaming)
+            startWorkoutPollLoop()
+        } else {
+            await logger.log(.ble, level: .warning, "Re-arming Exercise HR failed after reconnect; retrying on next cycle")
+            updateWorkoutStreamState(.reconnecting)
+        }
+    }
+
+    /// Handles live workout packets during active streaming. Returns `true` if consumed (cursor-isolated).
+    private func handleWorkoutStreamPacket(_ packet: Packet) -> Bool {
+        // 1. SetFeatureModeExt ACK (0x2F / 0x23) for Exercise HR
+        if packet.tag == 0x2F, let extTag = packet.extendedTag, extTag == 0x23 {
+            let b = Array(packet.payload)
+            if b.count >= 3, b[1] == OuraFeatureId.exerciseHR.rawValue {
+                let status = b[2]
+                if pendingWorkoutActivationContinuation != nil {
+                    if status == 0x00 {
+                        finishPendingWorkoutActivation(success: true)
+                    } else {
+                        // Query GetFeatureStatus to verify if already active before failing
+                        sendRawData(OuraProtocolRequests.getFeatureStatus(.exerciseHR))
+                    }
+                }
+                return true
+            }
+        }
+
+        // 2. GetFeatureStatus response (0x2F / 0x21) for Exercise HR
+        if packet.tag == 0x2F, let extTag = packet.extendedTag, extTag == 0x21 {
+            let b = Array(packet.payload)
+            if b.count >= 5, b[1] == OuraFeatureId.exerciseHR.rawValue {
+                let activeState = b[4]
+                if pendingWorkoutActivationContinuation != nil {
+                    finishPendingWorkoutActivation(success: activeState != 0x00)
+                }
+                return true
+            }
+        }
+
+        // 3. Micro-poll 0x11 summary: flush buffered 0x73 ACM+PPG batch without mutating pagination or persisted cursor
+        if packet.tag == 0x11 {
+            flushPendingWorkoutEhrEvents()
+            return true
+        }
+
+        // 4. History events (>= 0x41) returned by workout micro-polls: advance workout-local cursor ONLY
+        if packet.isHistoryEvent {
+            let event = RingEvent.from(packet: packet)
+            if event.timestampDeciseconds > 0 {
+                workoutPollCursorTs = max(workoutPollCursorTs, event.timestampDeciseconds &+ 1)
+            }
+
+            switch event.payload {
+            case .ehrTrace(let trace):
+                pendingWorkoutEhrEvents.append((timestampDeciseconds: event.timestampDeciseconds, trace: trace))
+                if pendingWorkoutEhrEvents.count >= 8 {
+                    flushPendingWorkoutEhrEvents()
+                }
+            case .interBeatIntervals(let ibis, let qualities) where packet.tag == 0x80:
+                if let sample = makeLiveSampleFromGreenIBI(ibis: ibis, qualities: qualities) {
+                    liveHeartRateContinuation?.yield(sample)
+                }
+            default:
+                break
+            }
+            return true
+        }
+
+        return false
+    }
+
+    /// Merges paired Gen 3 `0x73` packets (the 18B 4-peak head packet + 9B 1-peak tail packet emitted ~100ms apart)
+    /// into a single 5-peak `EhrTraceEvent` per 6-second FFT window, preventing solitary #5 noise/harmonic tail peaks
+    /// from ever being treated as standalone heart rate readings.
+    private static func mergePairedEhrTraceWindows(
+        _ sortedItems: [(timestampDeciseconds: UInt32, trace: EhrTraceEvent)]
+    ) -> [(timestampDeciseconds: UInt32, trace: EhrTraceEvent)] {
+        guard !sortedItems.isEmpty else { return [] }
+        var merged: [(timestampDeciseconds: UInt32, trace: EhrTraceEvent)] = []
+        merged.reserveCapacity(sortedItems.count)
+
+        var i = 0
+        while i < sortedItems.count {
+            let first = sortedItems[i]
+            if i + 1 < sortedItems.count {
+                let next = sortedItems[i + 1]
+                let dtDs: UInt32 = next.timestampDeciseconds >= first.timestampDeciseconds
+                    ? (next.timestampDeciseconds - first.timestampDeciseconds)
+                    : 0
+                let isSeqPair = (first.trace.sequence &+ 1 == next.trace.sequence)
+                // Gen 3 emits 4-peak head + 1-peak tail within ~0.1–1.5s for each 6-second FFT window
+                if dtDs <= 15 && (isSeqPair || (first.trace.peaks.count >= 2 && next.trace.peaks.count == 1)) {
+                    let combined = EhrTraceEvent(
+                        sequence: first.trace.sequence,
+                        channel: first.trace.channel,
+                        peaks: first.trace.peaks + next.trace.peaks
+                    )
+                    merged.append((timestampDeciseconds: first.timestampDeciseconds, trace: combined))
+                    i += 2
+                    continue
+                }
+            }
+
+            // Drop solitary 1-peak tail fragments (the weakest #5 noise/harmonic bin) if split across a poll boundary
+            if first.trace.peaks.count == 1 && (first.trace.sequence % 2 == 1) {
+                i += 1
+                continue
+            }
+
+            merged.append(first)
+            i += 1
+        }
+        return merged
+    }
+
+    private func flushPendingWorkoutEhrEvents() {
+        guard !pendingWorkoutEhrEvents.isEmpty else { return }
+        let batch = pendingWorkoutEhrEvents
+        pendingWorkoutEhrEvents.removeAll(keepingCapacity: true)
+
+        let arrivalDate = Date()
+        let latestBatchTs = batch.map(\.timestampDeciseconds).max() ?? 0
+
+        // Merge paired 4+1 peak 0x73 windows and feed companion ACM windows first for motion-artifact cancellation.
+        let acmWindows = Self.mergePairedEhrTraceWindows(
+            batch.filter { $0.trace.channel == .accelerometer }.sorted { $0.timestampDeciseconds < $1.timestampDeciseconds }
+        )
+        let ppgWindows = Self.mergePairedEhrTraceWindows(
+            batch.filter { $0.trace.channel == .ppg }.sorted { $0.timestampDeciseconds < $1.timestampDeciseconds }
+        )
+
+        for item in acmWindows {
+            _ = ehrTracker.ingest(item.trace, timestampSeconds: Double(item.timestampDeciseconds) / 10.0)
+        }
+        for (idx, item) in ppgWindows.enumerated() {
+            if let tracked = ehrTracker.ingest(item.trace, timestampSeconds: Double(item.timestampDeciseconds) / 10.0) {
+                // Preserve exact ring-clock spacing across windows in a batch so SQLite timestampMs PKs never collide
+                let offsetSec: Double
+                if latestBatchTs >= item.timestampDeciseconds {
+                    offsetSec = min(60.0, Double(latestBatchTs - item.timestampDeciseconds) / 10.0)
+                } else {
+                    offsetSec = 0.0
+                }
+                let sampleDate = arrivalDate.addingTimeInterval(-offsetSec + Double(idx) * 0.001)
+                let sample = LiveHeartRateSample(
+                    timestamp: sampleDate,
+                    bpm: tracked.bpm,
+                    ibiMs: nil,
+                    signalQuality: tracked.confidence,
+                    source: .exerciseHRTrace0x73
+                )
+                let peakSummary = item.trace.peaks.prefix(3).map { "\($0.bpmStart)->\($0.bpmEnd)(a\($0.amplitude))" }.joined(separator: ",")
+                logger.logAsync(.ble, level: .info, "[0x73 LiveHR] bpm=\(tracked.bpm) conf=\(String(format: "%.2f", tracked.confidence)) peaks=[\(peakSummary)]")
+                liveHeartRateContinuation?.yield(sample)
+            }
+        }
+    }
+
+    private func makeLiveSampleFromGreenIBI(ibis: [UInt16], qualities: [UInt8]) -> LiveHeartRateSample? {
+        guard !ibis.isEmpty else { return nil }
+        let pairs = zip(ibis, qualities).filter { (300...1600).contains($0.0) && $0.1 >= 1 }
+        guard !pairs.isEmpty else { return nil }
+        let sortedIbis = pairs.map(\.0).sorted()
+        let mid = sortedIbis.count / 2
+        let medianIbi: Double = (sortedIbis.count % 2 == 1)
+            ? Double(sortedIbis[mid])
+            : Double(sortedIbis[mid - 1] + sortedIbis[mid]) / 2.0
+        let bpm = Int(round(60_000.0 / medianIbi))
+        guard (35...220).contains(bpm) else { return nil }
+        let avgQuality = min(1.0, pairs.map { Double($0.1) / 3.0 }.reduce(0.0, +) / Double(pairs.count))
+        return LiveHeartRateSample(
+            timestamp: Date(),
+            bpm: bpm,
+            ibiMs: UInt16(clamping: Int(round(medianIbi))),
+            signalQuality: round(avgQuality * 100.0) / 100.0,
+            source: .greenIBI0x80
+        )
     }
 
     private func handleProvisioningTimeout() {
@@ -1332,6 +2269,297 @@ public actor BLEEngine {
             bytesRemaining: nil,
             progressFraction: nil
         )
+    }
+
+    private func stopPaginationWithoutAdvancingCursor(reason: String) {
+        paginationIdleTask?.cancel()
+        paginationIdleTask = nil
+        let pages = paginationState.pagesCompleted
+        let total = paginationState.totalEventsReceived
+        if paginationState.isActive {
+            paginationState.isActive = false
+            log(.info, "Stopped active pagination without mutating sync cursor (cursor=\(lastSyncedRingTimestamp), reason=\(reason))")
+        }
+        emitSyncStatus(
+            isSyncing: false,
+            pagesCompleted: pages,
+            eventsReceived: total,
+            bytesRemaining: nil,
+            progressFraction: nil
+        )
+    }
+
+    // MARK: - Workout HR (0x22) Probe Helpers
+
+    private func isProbeLinkAlive() -> Bool {
+        canWriteToRing && state == .connected(authenticated: true)
+    }
+
+    private func setProbePhase(_ phase: WorkoutProbePhase) {
+        workoutProbeSession?.phase = phase
+        appendProbeNote("--- Phase: \(phase.rawValue) ---")
+    }
+
+    private func appendProbeNote(_ text: String) {
+        guard var session = workoutProbeSession else { return }
+        session.transcriptLines.append("[\(session.offsetString())] [\(session.phase.rawValue)] NOTE \(text)")
+        workoutProbeSession = session
+    }
+
+    private func sendProbeTX(_ data: Data, label: String, ignoreCancellation: Bool = false) async {
+        guard canWriteToRing else { return }
+        let minSpacing = max(0.0, 0.30 * probeStepDelayScale)
+        if let lastTx = workoutProbeSession?.lastTxDate {
+            let elapsed = Date().timeIntervalSince(lastTx)
+            if elapsed < minSpacing {
+                let remaining = minSpacing - elapsed
+                if ignoreCancellation {
+                    await sleepUncancelled(seconds: remaining)
+                } else {
+                    _ = await sleepProbeWindow(seconds: remaining)
+                    guard !Task.isCancelled, canWriteToRing else { return }
+                }
+            }
+        }
+        let now = Date()
+        let hex = OuraAuthCrypto.dataToHexString(data)
+        if var session = workoutProbeSession {
+            session.lastTxDate = now
+            session.txCount += 1
+            session.transcriptLines.append("[\(session.offsetString(at: now))] [\(session.phase.rawValue)] TX \(label) (\(data.count)B): \(hex)")
+            workoutProbeSession = session
+        }
+        sendRawData(data)
+        await logger.log(.ble, level: .debug, "Probe TX \(label): \(hex)")
+    }
+
+    /// Sleeps for `seconds` (scaled by `probeStepDelayScale`) in 250ms slices, exiting early on disconnect or cancellation.
+    /// Returns `true` if cancelled.
+    private func sleepProbeWindow(seconds: Double) async -> Bool {
+        let scaled = max(0.0, seconds * probeStepDelayScale)
+        guard scaled > 0 else { return Task.isCancelled }
+        let deadline = Date().addingTimeInterval(scaled)
+        let sliceSeconds = max(0.005, min(0.25, 0.25 * probeStepDelayScale))
+        while Date() < deadline {
+            if Task.isCancelled { return true }
+            if !isProbeLinkAlive() { return false }
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0 { break }
+            let step = min(sliceSeconds, remaining)
+            do {
+                try await Task.sleep(nanoseconds: UInt64(step * 1_000_000_000))
+            } catch {
+                return true
+            }
+        }
+        return Task.isCancelled
+    }
+
+    private func sleepUncancelled(seconds: Double) async {
+        let scaled = max(0.0, seconds * probeStepDelayScale)
+        guard scaled > 0 else { return }
+        let nanos = UInt64(scaled * 1_000_000_000)
+        await Task.detached(priority: .userInitiated) {
+            try? await Task.sleep(nanoseconds: nanos)
+        }.value
+    }
+
+    private func didFeatureActivate(_ feature: OuraFeatureId, requestedMode: OuraFeatureMode) -> Bool {
+        guard let session = workoutProbeSession else { return false }
+        if session.candidateReceivedUnsolicited {
+            return true
+        }
+        switch feature {
+        case .exerciseHR:
+            guard let latest = session.latestExerciseStatus else { return false }
+            if let base = session.baselineExerciseStatus {
+                return latest != base
+            }
+            return latest.mode == requestedMode.rawValue
+        case .daytimeHR:
+            guard let latest = session.latestDaytimeStatus else { return false }
+            if let base = session.baselineDaytimeStatus {
+                return latest != base
+            }
+            return latest.mode == requestedMode.rawValue
+        }
+    }
+
+    private func extractPrintableASCII(from data: Data, minLength: Int = 4) -> String? {
+        var chunks: [String] = []
+        var current: [UInt8] = []
+        for byte in data {
+            if byte >= 0x20 && byte <= 0x7E {
+                current.append(byte)
+            } else {
+                if current.count >= minLength, let str = String(bytes: current, encoding: .ascii) {
+                    chunks.append(str)
+                }
+                current.removeAll(keepingCapacity: true)
+            }
+        }
+        if current.count >= minLength, let str = String(bytes: current, encoding: .ascii) {
+            chunks.append(str)
+        }
+        return chunks.isEmpty ? nil : chunks.joined(separator: " | ")
+    }
+
+    private func formatProbePacketHint(for packet: Packet, event: RingEvent) -> String {
+        var detail = " (event=\(event.name) ts=\(event.timestampDeciseconds))"
+        if packet.tag == 0x80, case .interBeatIntervals(let ibis, let qualities) = event.payload, !ibis.isEmpty {
+            let qualityFiltered: [UInt16] = zip(ibis, qualities).compactMap { ibi, q in
+                (300...1600).contains(ibi) && q >= 1 ? ibi : nil
+            }
+            let validIBIs = !qualityFiltered.isEmpty ? qualityFiltered : ibis.filter { (300...1600).contains($0) }
+            if !validIBIs.isEmpty {
+                let sorted = validIBIs.sorted()
+                let mid = sorted.count / 2
+                let medianIbi: Double = (sorted.count % 2 == 1)
+                    ? Double(sorted[mid])
+                    : Double(sorted[mid - 1] + sorted[mid]) / 2.0
+                let medianBpm = Int(round(60_000.0 / medianIbi))
+                detail += " ibis=\(ibis.count) valid=\(validIBIs.count) medianBpm=\(medianBpm) q=\(qualities)"
+            } else {
+                detail += " ibis=\(ibis) q=\(qualities)"
+            }
+        } else if case .interBeatIntervals(let ibis, let qualities) = event.payload, !ibis.isEmpty {
+            detail += " ibis=\(ibis) q=\(qualities)"
+        }
+        if packet.tag == 0x73 {
+            let bodyBytes = Array(event.rawBody)
+            let seq = bodyBytes.first.map(Int.init) ?? 0
+            let records = max(0, (bodyBytes.count - 1) / 2)
+            detail = " (event=ehr_trace_event ts=\(event.timestampDeciseconds) seq=\(seq), records=\(records))"
+        }
+        if (packet.tag == 0x43 || packet.tag == 0x45 || packet.tag == 0x61),
+           let ascii = extractPrintableASCII(from: event.rawBody, minLength: 4) {
+            detail += " ascii=\"\(ascii)\""
+        }
+        return detail
+    }
+
+    private func recordWorkoutProbeRX(_ packet: Packet) {
+        guard var session = workoutProbeSession else { return }
+        let now = Date()
+        session.rxCount += 1
+        switch session.phase {
+        case .unsolicitedListen:
+            session.unsolicitedPacketCount += 1
+        case .flashMicroPoll, .postTeardownPoll:
+            session.polledPacketCount += 1
+        case .baseline, .activate, .teardown:
+            break
+        }
+
+        let tagHex = String(format: "0x%02X", packet.tag)
+        let payloadHex = packet.payload.isEmpty ? "empty" : OuraAuthCrypto.dataToHexString(packet.payload)
+        var detail = ""
+
+        // Parse 0x2F extended feature status/ACK frames
+        if packet.tag == 0x2F, let extTag = packet.extendedTag {
+            let b = Array(packet.payload)
+            detail = String(format: " (ext=0x%02X)", extTag)
+            if extTag == 0x21, b.count >= 3 {
+                let fid = b[1]
+                let modeByte = b[2]
+                let stateByte: UInt8 = b.count >= 5 ? b[4] : 0
+                let subByte: UInt8 = b.count >= 6 ? b[5] : 0
+                let statusStr = b.count >= 4 ? String(format: " status=0x%02X", b[3]) : ""
+                let stateStr = b.count >= 5 ? String(format: " state=0x%02X", stateByte) : ""
+                let subStr = b.count >= 6 ? String(format: " sub=0x%02X", subByte) : ""
+                detail = String(format: " (FeatureStatus fid=0x%02X mode=0x%02X%@%@%@)", fid, modeByte, statusStr, stateStr, subStr)
+
+                let snapshot = FeatureStatusSnapshot(mode: modeByte, state: stateByte, subscription: subByte)
+                if fid == OuraFeatureId.exerciseHR.rawValue {
+                    session.latestExerciseStatus = snapshot
+                    if session.phase == .baseline, !session.didRecordBaselineExerciseMode {
+                        session.didRecordBaselineExerciseMode = true
+                        session.baselineExerciseStatus = snapshot
+                        session.origExerciseMode = (modeByte == OuraFeatureMode.automatic.rawValue) ? .automatic : .off
+                    }
+                } else if fid == OuraFeatureId.daytimeHR.rawValue {
+                    session.latestDaytimeStatus = snapshot
+                    if session.phase == .baseline, !session.didRecordBaselineDaytimeMode {
+                        session.didRecordBaselineDaytimeMode = true
+                        session.baselineDaytimeStatus = snapshot
+                        session.origDaytimeMode = (modeByte == OuraFeatureMode.off.rawValue) ? .off : .automatic
+                    }
+                }
+            } else if extTag == 0x23, b.count >= 3 {
+                detail = String(format: " (SetFeatureModeExt ACK fid=0x%02X status=0x%02X)", b[1], b[2])
+            }
+        } else if packet.tag == 0x23 {
+            detail = " (SetFeatureMode TopLevel ACK)"
+        } else if packet.tag == 0x07 {
+            let statusByte = packet.payload.first
+            if let st = statusByte {
+                detail = String(format: " (SetRealtimeMeasurements ACK status=0x%02X)", st)
+                if session.phase == .activate {
+                    session.realtimeAckStatus = st
+                }
+            } else {
+                detail = " (SetRealtimeMeasurements ACK empty)"
+            }
+        } else if packet.tag == 0x11 {
+            let events = packet.payload.first.map(String.init) ?? "n/a"
+            let bytesLeft: String
+            if packet.payload.count >= 6 {
+                let val = packet.payload.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 2, as: UInt32.self).littleEndian }
+                bytesLeft = String(val)
+            } else {
+                bytesLeft = "n/a"
+            }
+            detail = " (0x11 summary events=\(events) bytesLeft=\(bytesLeft))"
+        } else if packet.isHistoryEvent {
+            let evt = RingEvent.from(packet: packet)
+            detail = formatProbePacketHint(for: packet, event: evt)
+            if (session.phase == .flashMicroPoll || session.phase == .postTeardownPoll),
+               evt.timestampDeciseconds > 0 {
+                session.probePollCursorTs = max(session.probePollCursorTs, evt.timestampDeciseconds &+ 1)
+            }
+            // Ignore 0x61 diagnostic/error logs (e.g. EHR_NOK_MC) when deciding whether an activation candidate streamed live data
+            if session.phase == .activate && packet.tag != 0x61 {
+                session.candidateReceivedUnsolicited = true
+            }
+        } else if session.phase == .activate && packet.tag != 0x0D && packet.tag != 0x09 && packet.tag != 0x13 {
+            // Unsolicited non-ACK control/realtime frame during activation
+            session.candidateReceivedUnsolicited = true
+        }
+
+        session.transcriptLines.append("[\(session.offsetString(at: now))] [\(session.phase.rawValue)] RX \(tagHex) (\(packet.payload.count)B): \(payloadHex)\(detail)")
+        workoutProbeSession = session
+    }
+
+    private func formatWorkoutProbeReport(session: WorkoutProbeSession, completedAt: Date) -> String {
+        let iso = ISO8601DateFormatter()
+        let durationSec = max(0.0, completedAt.timeIntervalSince(session.startedAt))
+        let fw = latestTelemetry.firmwareVersion ?? "unknown"
+        let battery = latestTelemetry.batteryPercent.map { "\($0)%" } ?? "unknown"
+        let exRestoreHex = String(format: "0x%02X", session.origExerciseMode.rawValue)
+        let dtRestoreHex = String(format: "0x%02X", session.origDaytimeMode.rawValue)
+
+        var lines: [String] = []
+        lines.append("=== OpenRing Workout HR (0x22) Diagnostic Probe v2 ===")
+        lines.append("Started:  \(iso.string(from: session.startedAt))")
+        lines.append("Finished: \(iso.string(from: completedAt)) (duration=\(String(format: "%.2fs", durationSec)))")
+        lines.append("Firmware: \(fw) | Battery: \(battery)")
+        lines.append("Activated Candidate: \(session.activatedCandidate ?? "none (tested all 5 candidates)")")
+        lines.append("Sync Cursor Preserved: \(session.savedCursor) -> \(lastSyncedRingTimestamp) (unchanged=\(session.savedCursor == lastSyncedRingTimestamp))")
+        lines.append("Restore Modes: exerciseHR=\(session.origExerciseMode) (\(exRestoreHex)), daytimeHR=\(session.origDaytimeMode) (\(dtRestoreHex))")
+        lines.append("Candidates Tested: exercise=\(session.didTestExercise), daytime=\(session.didTestDaytime), realtime0x06=\(session.didTestRealtime)")
+        lines.append("Disconnected Mid-Probe: \(session.disconnectedMidProbe ? "Yes" : "No")")
+        lines.append("Summary Counts: TX=\(session.txCount) | RX=\(session.rxCount) | UnsolicitedListenRX=\(session.unsolicitedPacketCount) | FlashPollRX=\(session.polledPacketCount)")
+        lines.append("")
+        lines.append("Hardware LED Check Reminder:")
+        lines.append("  Please note whether the ring's green LED turned ON during [LISTEN] and turned OFF after [TEARDOWN].")
+        lines.append("")
+        lines.append("--- TX / RX Packet Transcript ---")
+        if session.transcriptLines.isEmpty {
+            lines.append("(no packets recorded)")
+        } else {
+            lines.append(contentsOf: session.transcriptLines)
+        }
+        return lines.joined(separator: "\n")
     }
 
     private func parseFirmwareResponse(from payload: Data) -> (firmwareVersion: String, logSummary: String)? {

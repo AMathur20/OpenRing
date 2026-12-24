@@ -581,6 +581,74 @@ public actor DatabaseService {
                 throw DatabaseError.migrationFailed("v8_sleep_firmware_calibration: \(error.localizedDescription)")
             }
         }
+
+        // Migration v9: Workout Tracking Sessions & Live HR Sample Series (v0.8)
+        if !(try hasMigration("v9_workout_sessions", db: db, logger: logger)) {
+            try execute(sql: "BEGIN TRANSACTION;", db: db, logger: logger)
+            do {
+                try execute(sql: """
+                    CREATE TABLE IF NOT EXISTS \(WorkoutSessionRecord.databaseTableName) (
+                        sessionId TEXT PRIMARY KEY,
+                        activityType TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        startTime INTEGER NOT NULL,
+                        endTime INTEGER,
+                        activeDurationSeconds INTEGER NOT NULL DEFAULT 0,
+                        pausedDurationSeconds INTEGER NOT NULL DEFAULT 0,
+                        pauseIntervalsJson TEXT,
+                        maxHrUsed INTEGER NOT NULL DEFAULT 190,
+                        averageHeartRate REAL NOT NULL DEFAULT 0.0,
+                        maxHeartRate INTEGER NOT NULL DEFAULT 0,
+                        minHeartRate INTEGER NOT NULL DEFAULT 0,
+                        sampleCount INTEGER NOT NULL DEFAULT 0,
+                        zone1Seconds INTEGER NOT NULL DEFAULT 0,
+                        zone2Seconds INTEGER NOT NULL DEFAULT 0,
+                        zone3Seconds INTEGER NOT NULL DEFAULT 0,
+                        zone4Seconds INTEGER NOT NULL DEFAULT 0,
+                        zone5Seconds INTEGER NOT NULL DEFAULT 0,
+                        estimatedCalories REAL NOT NULL DEFAULT 0.0,
+                        source TEXT NOT NULL DEFAULT 'live_0x22',
+                        notes TEXT,
+                        lastCheckpointedAt INTEGER NOT NULL
+                    );
+                """, db: db, logger: logger)
+                try execute(
+                    sql: "CREATE INDEX IF NOT EXISTS idx_workout_sessions_start ON \(WorkoutSessionRecord.databaseTableName) (startTime DESC);",
+                    db: db,
+                    logger: logger
+                )
+                try execute(
+                    sql: "CREATE INDEX IF NOT EXISTS idx_workout_sessions_status ON \(WorkoutSessionRecord.databaseTableName) (status);",
+                    db: db,
+                    logger: logger
+                )
+                try execute(sql: """
+                    CREATE TABLE IF NOT EXISTS \(WorkoutHRSampleRecord.databaseTableName) (
+                        sessionId TEXT NOT NULL,
+                        timestampMs INTEGER NOT NULL,
+                        heartRateBpm REAL NOT NULL,
+                        ibiMs INTEGER,
+                        signalQuality REAL NOT NULL DEFAULT 1.0,
+                        hrZone INTEGER NOT NULL DEFAULT 1,
+                        PRIMARY KEY (sessionId, timestampMs),
+                        FOREIGN KEY (sessionId) REFERENCES \(WorkoutSessionRecord.databaseTableName)(sessionId) ON DELETE CASCADE
+                    );
+                """, db: db, logger: logger)
+
+                let now = Int64(Date().timeIntervalSince1970 * 1000)
+                try execute(
+                    sql: "INSERT INTO schema_migrations (version, applied_at) VALUES ('v9_workout_sessions', \(now));",
+                    db: db,
+                    logger: logger
+                )
+                try execute(sql: "COMMIT;", db: db, logger: logger)
+                logger.logAsync(.database, level: .info, "Applied migration v9_workout_sessions")
+            } catch {
+                try? execute(sql: "ROLLBACK;", db: db, logger: logger)
+                logger.logAsync(.database, level: .error, "Migration v9_workout_sessions rolled back: \(error.localizedDescription)")
+                throw DatabaseError.migrationFailed("v9_workout_sessions: \(error.localizedDescription)")
+            }
+        }
     }
 
     // MARK: - Transaction Management
@@ -1960,6 +2028,408 @@ public actor DatabaseService {
         )
     }
 
+    // MARK: - Workout Tracking Persistence & Queries (v9_workout_sessions)
+
+    private static let workoutSessionSelectColumns = """
+        sessionId, activityType, status, startTime, endTime,
+        activeDurationSeconds, pausedDurationSeconds, pauseIntervalsJson,
+        maxHrUsed, averageHeartRate, maxHeartRate, minHeartRate, sampleCount,
+        zone1Seconds, zone2Seconds, zone3Seconds, zone4Seconds, zone5Seconds,
+        estimatedCalories, source, notes, lastCheckpointedAt
+    """
+
+    /// Upserts a `WorkoutSessionRecord` in place (`ON CONFLICT(sessionId) DO UPDATE`) so updating an active
+    /// workout never triggers `ON DELETE CASCADE` against its `workout_hr_samples` child rows.
+    public func saveWorkoutSession(_ session: WorkoutSessionRecord) throws {
+        guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
+        let sql = """
+            INSERT INTO \(WorkoutSessionRecord.databaseTableName)
+            (\(Self.workoutSessionSelectColumns))
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(sessionId) DO UPDATE SET
+                activityType = excluded.activityType,
+                status = excluded.status,
+                startTime = excluded.startTime,
+                endTime = excluded.endTime,
+                activeDurationSeconds = excluded.activeDurationSeconds,
+                pausedDurationSeconds = excluded.pausedDurationSeconds,
+                pauseIntervalsJson = excluded.pauseIntervalsJson,
+                maxHrUsed = excluded.maxHrUsed,
+                averageHeartRate = excluded.averageHeartRate,
+                maxHeartRate = excluded.maxHeartRate,
+                minHeartRate = excluded.minHeartRate,
+                sampleCount = excluded.sampleCount,
+                zone1Seconds = excluded.zone1Seconds,
+                zone2Seconds = excluded.zone2Seconds,
+                zone3Seconds = excluded.zone3Seconds,
+                zone4Seconds = excluded.zone4Seconds,
+                zone5Seconds = excluded.zone5Seconds,
+                estimatedCalories = excluded.estimatedCalories,
+                source = excluded.source,
+                notes = excluded.notes,
+                lastCheckpointedAt = excluded.lastCheckpointedAt;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "saveWorkoutSession prepare failed: \(msg)")
+            throw DatabaseError.prepareFailed(msg)
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_text(stmt, 1, (session.sessionId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, (session.activityType.rawValue as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 3, (session.status.rawValue as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_int64(stmt, 4, session.startTime)
+        if let endTime = session.endTime {
+            sqlite3_bind_int64(stmt, 5, endTime)
+        } else {
+            sqlite3_bind_null(stmt, 5)
+        }
+        sqlite3_bind_int(stmt, 6, Int32(session.activeDurationSeconds))
+        sqlite3_bind_int(stmt, 7, Int32(session.pausedDurationSeconds))
+        if !session.pauseIntervals.isEmpty, let pauseJSON = Self.encodeJSONString(session.pauseIntervals) {
+            sqlite3_bind_text(stmt, 8, (pauseJSON as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        } else {
+            sqlite3_bind_null(stmt, 8)
+        }
+        sqlite3_bind_int(stmt, 9, Int32(session.maxHrUsed))
+        sqlite3_bind_double(stmt, 10, session.averageHeartRate)
+        sqlite3_bind_int(stmt, 11, Int32(session.maxHeartRate))
+        sqlite3_bind_int(stmt, 12, Int32(session.minHeartRate))
+        sqlite3_bind_int(stmt, 13, Int32(session.sampleCount))
+        sqlite3_bind_int(stmt, 14, Int32(session.zoneBreakdown.zone1Seconds))
+        sqlite3_bind_int(stmt, 15, Int32(session.zoneBreakdown.zone2Seconds))
+        sqlite3_bind_int(stmt, 16, Int32(session.zoneBreakdown.zone3Seconds))
+        sqlite3_bind_int(stmt, 17, Int32(session.zoneBreakdown.zone4Seconds))
+        sqlite3_bind_int(stmt, 18, Int32(session.zoneBreakdown.zone5Seconds))
+        sqlite3_bind_double(stmt, 19, session.estimatedCalories)
+        sqlite3_bind_text(stmt, 20, (session.source as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        if let notes = session.notes {
+            sqlite3_bind_text(stmt, 21, (notes as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        } else {
+            sqlite3_bind_null(stmt, 21)
+        }
+        sqlite3_bind_int64(stmt, 22, session.lastCheckpointedAt)
+
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "saveWorkoutSession step failed: \(msg)")
+            throw DatabaseError.stepFailed(msg)
+        }
+    }
+
+    /// Atomically checkpoints an active/paused/completed workout session and appends newly buffered live HR samples
+    /// inside a single SQLite WAL transaction for crash-safe persistence.
+    public func checkpointWorkoutSession(
+        _ session: WorkoutSessionRecord,
+        newSamples: [WorkoutHRSampleRecord]
+    ) throws {
+        try performTransaction {
+            try saveWorkoutSession(session)
+            guard !newSamples.isEmpty else { return }
+            guard let db = self.db else { throw DatabaseError.connectionFailed("Database closed") }
+
+            let sql = """
+                INSERT OR REPLACE INTO \(WorkoutHRSampleRecord.databaseTableName)
+                (sessionId, timestampMs, heartRateBpm, ibiMs, signalQuality, hrZone)
+                VALUES (?, ?, ?, ?, ?, ?);
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                let msg = String(cString: sqlite3_errmsg(db))
+                logger.logAsync(.database, level: .error, "checkpointWorkoutSession samples prepare failed: \(msg)")
+                throw DatabaseError.prepareFailed(msg)
+            }
+            defer { sqlite3_finalize(stmt) }
+
+            for sample in newSamples {
+                sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
+                sqlite3_bind_text(stmt, 1, (sample.sessionId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_int64(stmt, 2, sample.timestampMs)
+                sqlite3_bind_double(stmt, 3, sample.heartRateBpm)
+                if let ibiMs = sample.ibiMs {
+                    sqlite3_bind_int(stmt, 4, Int32(ibiMs))
+                } else {
+                    sqlite3_bind_null(stmt, 4)
+                }
+                sqlite3_bind_double(stmt, 5, sample.signalQuality)
+                sqlite3_bind_int(stmt, 6, Int32(sample.hrZone))
+
+                guard sqlite3_step(stmt) == SQLITE_DONE else {
+                    let msg = String(cString: sqlite3_errmsg(db))
+                    logger.logAsync(.database, level: .error, "checkpointWorkoutSession samples step failed: \(msg)")
+                    throw DatabaseError.stepFailed(msg)
+                }
+            }
+        }
+    }
+
+    /// Queries workout sessions starting on local calendar date `evaluationDate` (`'YYYY-MM-DD'`), newest-first.
+    public func fetchWorkoutSessions(
+        forDate evaluationDate: String,
+        timeZone: TimeZone = .current,
+        includeIncomplete: Bool = false
+    ) throws -> [WorkoutSessionRecord] {
+        guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
+        guard let (dayStartMs, nextDayStartMs) = Self.dayBoundsMs(for: evaluationDate, timeZone: timeZone) else {
+            logger.logAsync(.database, level: .warning, "fetchWorkoutSessions(forDate:) received invalid date '\(evaluationDate)'")
+            return []
+        }
+
+        let statusFilter = includeIncomplete ? "" : " AND status = 'completed'"
+        let sql = """
+            SELECT \(Self.workoutSessionSelectColumns)
+            FROM \(WorkoutSessionRecord.databaseTableName)
+            WHERE startTime >= ? AND startTime < ?\(statusFilter)
+            ORDER BY startTime DESC;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchWorkoutSessions(forDate:) prepare failed: \(msg)")
+            throw DatabaseError.prepareFailed(msg)
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_int64(stmt, 1, dayStartMs)
+        sqlite3_bind_int64(stmt, 2, nextDayStartMs)
+
+        var results: [WorkoutSessionRecord] = []
+        var rc = sqlite3_step(stmt)
+        while rc == SQLITE_ROW {
+            results.append(Self.decodeWorkoutSession(from: stmt))
+            rc = sqlite3_step(stmt)
+        }
+        guard rc == SQLITE_DONE else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchWorkoutSessions(forDate:) step failed (rc=\(rc)): \(msg)")
+            throw DatabaseError.queryFailed(msg)
+        }
+        return results
+    }
+
+    /// Queries all persisted workout sessions ordered newest-first (`startTime DESC`).
+    public func fetchAllWorkoutSessions(includeIncomplete: Bool = false) throws -> [WorkoutSessionRecord] {
+        guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
+        let whereClause = includeIncomplete ? "" : "WHERE status = 'completed'"
+        let sql = """
+            SELECT \(Self.workoutSessionSelectColumns)
+            FROM \(WorkoutSessionRecord.databaseTableName)
+            \(whereClause)
+            ORDER BY startTime DESC;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchAllWorkoutSessions prepare failed: \(msg)")
+            throw DatabaseError.prepareFailed(msg)
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        var results: [WorkoutSessionRecord] = []
+        var rc = sqlite3_step(stmt)
+        while rc == SQLITE_ROW {
+            results.append(Self.decodeWorkoutSession(from: stmt))
+            rc = sqlite3_step(stmt)
+        }
+        guard rc == SQLITE_DONE else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchAllWorkoutSessions step failed (rc=\(rc)): \(msg)")
+            throw DatabaseError.queryFailed(msg)
+        }
+        return results
+    }
+
+    /// Returns the most recent unfinished (`active` or `paused`) workout session for crash recovery on relaunch.
+    public func fetchActiveWorkoutSession() throws -> WorkoutSessionRecord? {
+        guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
+        let sql = """
+            SELECT \(Self.workoutSessionSelectColumns)
+            FROM \(WorkoutSessionRecord.databaseTableName)
+            WHERE status IN ('active', 'paused')
+            ORDER BY startTime DESC
+            LIMIT 1;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchActiveWorkoutSession prepare failed: \(msg)")
+            throw DatabaseError.prepareFailed(msg)
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        let rc = sqlite3_step(stmt)
+        if rc == SQLITE_DONE { return nil }
+        guard rc == SQLITE_ROW else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchActiveWorkoutSession step failed (rc=\(rc)): \(msg)")
+            throw DatabaseError.queryFailed(msg)
+        }
+        return Self.decodeWorkoutSession(from: stmt)
+    }
+
+    /// Returns deduplicated local calendar dates (`'YYYY-MM-DD'`, ascending) containing completed workouts.
+    public func fetchWorkoutAvailableDates(timeZone: TimeZone = .current) throws -> [String] {
+        guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
+        let sql = """
+            SELECT startTime
+            FROM \(WorkoutSessionRecord.databaseTableName)
+            WHERE status = 'completed'
+            ORDER BY startTime ASC;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchWorkoutAvailableDates prepare failed: \(msg)")
+            throw DatabaseError.prepareFailed(msg)
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+
+        var seen: Set<String> = []
+        var dates: [String] = []
+        var rc = sqlite3_step(stmt)
+        while rc == SQLITE_ROW {
+            let startMs = sqlite3_column_int64(stmt, 0)
+            let dateStr = formatter.string(from: Date(timeIntervalSince1970: Double(startMs) / 1000.0))
+            if seen.insert(dateStr).inserted {
+                dates.append(dateStr)
+            }
+            rc = sqlite3_step(stmt)
+        }
+        guard rc == SQLITE_DONE else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchWorkoutAvailableDates step failed (rc=\(rc)): \(msg)")
+            throw DatabaseError.queryFailed(msg)
+        }
+        return dates
+    }
+
+    /// Fetches all chronological HR samples belonging to `sessionId`, ordered ascending by `timestampMs`.
+    public func fetchWorkoutHRSamples(sessionId: String) throws -> [WorkoutHRSampleRecord] {
+        guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
+        let sql = """
+            SELECT sessionId, timestampMs, heartRateBpm, ibiMs, signalQuality, hrZone
+            FROM \(WorkoutHRSampleRecord.databaseTableName)
+            WHERE sessionId = ?
+            ORDER BY timestampMs ASC;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchWorkoutHRSamples prepare failed: \(msg)")
+            throw DatabaseError.prepareFailed(msg)
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_text(stmt, 1, (sessionId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+
+        var results: [WorkoutHRSampleRecord] = []
+        var rc = sqlite3_step(stmt)
+        while rc == SQLITE_ROW {
+            let sid = sqlite3_column_text(stmt, 0).map { String(cString: $0) } ?? sessionId
+            let ts = sqlite3_column_int64(stmt, 1)
+            let bpm = sqlite3_column_double(stmt, 2)
+            let ibi: Int? = (sqlite3_column_type(stmt, 3) == SQLITE_NULL) ? nil : Int(sqlite3_column_int(stmt, 3))
+            let quality = sqlite3_column_double(stmt, 4)
+            let zone = Int(sqlite3_column_int(stmt, 5))
+            results.append(WorkoutHRSampleRecord(
+                sessionId: sid,
+                timestampMs: ts,
+                heartRateBpm: bpm,
+                ibiMs: ibi,
+                signalQuality: quality,
+                hrZone: zone
+            ))
+            rc = sqlite3_step(stmt)
+        }
+        guard rc == SQLITE_DONE else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchWorkoutHRSamples step failed (rc=\(rc)): \(msg)")
+            throw DatabaseError.queryFailed(msg)
+        }
+        return results
+    }
+
+    /// Deletes a workout session by `sessionId`, atomically cascading deletion to `workout_hr_samples`.
+    public func deleteWorkoutSession(sessionId: String) throws {
+        guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
+        let sql = "DELETE FROM \(WorkoutSessionRecord.databaseTableName) WHERE sessionId = ?;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "deleteWorkoutSession prepare failed: \(msg)")
+            throw DatabaseError.prepareFailed(msg)
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_text(stmt, 1, (sessionId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "deleteWorkoutSession step failed: \(msg)")
+            throw DatabaseError.stepFailed(msg)
+        }
+    }
+
+    private static func decodeWorkoutSession(from stmt: OpaquePointer?) -> WorkoutSessionRecord {
+        let sessionId = sqlite3_column_text(stmt, 0).map { String(cString: $0) } ?? ""
+        let activityRaw = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? WorkoutActivityType.other.rawValue
+        let statusRaw = sqlite3_column_text(stmt, 2).map { String(cString: $0) } ?? WorkoutSessionStatus.completed.rawValue
+        let startTime = sqlite3_column_int64(stmt, 3)
+        let endTime: Int64? = (sqlite3_column_type(stmt, 4) == SQLITE_NULL) ? nil : sqlite3_column_int64(stmt, 4)
+        let activeDur = Int(sqlite3_column_int(stmt, 5))
+        let pausedDur = Int(sqlite3_column_int(stmt, 6))
+        let pauseJSON: String? = sqlite3_column_text(stmt, 7).map { String(cString: $0) }
+        let maxHrUsed = Int(sqlite3_column_int(stmt, 8))
+        let avgHr = sqlite3_column_double(stmt, 9)
+        let maxHr = Int(sqlite3_column_int(stmt, 10))
+        let minHr = Int(sqlite3_column_int(stmt, 11))
+        let sampleCount = Int(sqlite3_column_int(stmt, 12))
+        let z1 = Int(sqlite3_column_int(stmt, 13))
+        let z2 = Int(sqlite3_column_int(stmt, 14))
+        let z3 = Int(sqlite3_column_int(stmt, 15))
+        let z4 = Int(sqlite3_column_int(stmt, 16))
+        let z5 = Int(sqlite3_column_int(stmt, 17))
+        let kcal = sqlite3_column_double(stmt, 18)
+        let source = sqlite3_column_text(stmt, 19).map { String(cString: $0) } ?? "live_0x22"
+        let notes: String? = sqlite3_column_text(stmt, 20).map { String(cString: $0) }
+        let lastCheckpointedAt = sqlite3_column_int64(stmt, 21)
+
+        return WorkoutSessionRecord(
+            sessionId: sessionId,
+            activityType: WorkoutActivityType(rawValue: activityRaw) ?? .other,
+            status: WorkoutSessionStatus(rawValue: statusRaw) ?? .completed,
+            startTime: startTime,
+            endTime: endTime,
+            activeDurationSeconds: activeDur,
+            pausedDurationSeconds: pausedDur,
+            pauseIntervals: decodeJSONString([WorkoutPauseInterval].self, from: pauseJSON) ?? [],
+            maxHrUsed: maxHrUsed,
+            averageHeartRate: avgHr,
+            maxHeartRate: maxHr,
+            minHeartRate: minHr,
+            sampleCount: sampleCount,
+            zoneBreakdown: HRZoneBreakdown(
+                zone1Seconds: z1,
+                zone2Seconds: z2,
+                zone3Seconds: z3,
+                zone4Seconds: z4,
+                zone5Seconds: z5
+            ),
+            estimatedCalories: kcal,
+            source: source,
+            notes: notes,
+            lastCheckpointedAt: lastCheckpointedAt
+        )
+    }
+
     // MARK: - Database Diagnostics & Sovereignty Statistics
 
     public struct DatabaseStats: Sendable, Equatable {
@@ -1969,6 +2439,7 @@ public actor DatabaseService {
         public let evalCount: Int
         public let rawPacketCount: Int
         public let activityCount: Int
+        public let workoutCount: Int
         public let sizeKB: Int
 
         public init(
@@ -1978,6 +2449,7 @@ public actor DatabaseService {
             evalCount: Int,
             rawPacketCount: Int = 0,
             activityCount: Int = 0,
+            workoutCount: Int = 0,
             sizeKB: Int
         ) {
             self.biometricCount = biometricCount
@@ -1986,6 +2458,7 @@ public actor DatabaseService {
             self.evalCount = evalCount
             self.rawPacketCount = rawPacketCount
             self.activityCount = activityCount
+            self.workoutCount = workoutCount
             self.sizeKB = sizeKB
         }
     }
@@ -1997,6 +2470,7 @@ public actor DatabaseService {
         let evals = try countRows(table: DailyEvaluationRecord.databaseTableName)
         let rawPackets = try countRows(table: RawIngestionRecord.databaseTableName)
         let activities = try countRows(table: ActivityIntervalRecord.databaseTableName)
+        let workouts = try countRows(table: WorkoutSessionRecord.databaseTableName)
 
         var sizeKB = 0
         if databasePath != ":memory:" {
@@ -2017,6 +2491,7 @@ public actor DatabaseService {
             evalCount: evals,
             rawPacketCount: rawPackets,
             activityCount: activities,
+            workoutCount: workouts,
             sizeKB: sizeKB
         )
     }

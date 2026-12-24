@@ -848,6 +848,9 @@ public actor SyncCoordinator {
     /// correcting `0x75` 30-second temperature timestamps, restoring real `0x72`/`0x6A` nocturnal motion,
     /// synthesizing Gen 3 `heuristic_sleep_*` episodes where hardware `0x4B`/`0x4E`/`0x5A` stages are absent,
     /// and optionally cascading `DailyEvaluationEngine.recomputeEvaluations(from:)` while preserving AI summaries.
+    ///
+    /// Isolation invariant (`v9_workout_sessions`): NEVER modifies or purges `workout_sessions` / `workout_hr_samples`
+    /// because live `0x22` Exercise HR sessions are not stored in the ring's `0x10` circular flash history.
     @discardableResult
     public func reprocessStoredRawPackets(recomputeEvaluations: Bool = true) async throws -> RawReprocessSummary {
         let reprocessTags: [UInt8] = [0x42, 0x46, 0x47, 0x49, 0x4B, 0x4C, 0x4E, 0x4F, 0x50, 0x58, 0x5A, 0x5D, 0x60, 0x69, 0x6A, 0x6B, 0x72, 0x75, 0x76, 0x80]

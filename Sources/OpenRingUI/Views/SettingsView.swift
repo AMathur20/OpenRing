@@ -9,6 +9,8 @@ public struct SettingsView: View {
     @AppStorage(TemperatureUnit.defaultsKey) private var temperatureUnitRaw: String = TemperatureUnit.fahrenheit.rawValue
     @AppStorage(DistanceUnit.defaultsKey) private var distanceUnitRaw: String = DistanceUnit.miles.rawValue
     @AppStorage(DailyStepGoalPreference.defaultsKey) private var dailyStepGoal: Int = DailyStepGoalPreference.defaultGoal
+    @AppStorage(HeartRateZonePreference.ageDefaultsKey) private var userAgeYears: Int = HeartRateZonePreference.defaultAge
+    @AppStorage(HeartRateZonePreference.manualMaxHrOverrideDefaultsKey) private var manualMaxHrOverrideRaw: Int = 0
     private let observeBLE: Bool
 
     public init(viewModel: SettingsViewModel, observeBLE: Bool = true) {
@@ -133,6 +135,37 @@ public struct SettingsView: View {
                         .pickerStyle(.menu)
                         .labelsHidden()
                     }
+
+                    HStack(spacing: 12) {
+                        Label("Age", systemImage: "calendar")
+                            .lineLimit(1)
+                        Spacer()
+                        Picker("Age", selection: $userAgeYears) {
+                            ForEach(HeartRateZonePreference.validAgeRange, id: \.self) { age in
+                                Text("\(age) yrs").tag(age)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                    }
+
+                    NavigationLink {
+                        HeartRateZonesView()
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "heart.text.square")
+                                .foregroundColor(Theme.critical)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Heart Rate Zones")
+                                    .foregroundColor(.primary)
+                                Text(heartRateZonesSubtitle)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
                 }
 
                 // Section 4: About OpenRing (Single NavigationLink above Advanced Options)
@@ -201,6 +234,18 @@ public struct SettingsView: View {
     }
 
     // MARK: - Helpers
+
+    private var heartRateZonesSubtitle: String {
+        if manualMaxHrOverrideRaw > 0 {
+            let clamped = min(
+                HeartRateZonePreference.validMaxHrRange.upperBound,
+                max(HeartRateZonePreference.validMaxHrRange.lowerBound, manualMaxHrOverrideRaw)
+            )
+            return "Max \(clamped) bpm (Manual) · 5 Zones"
+        }
+        let tanaka = SignalProcessor.defaultMaxHeartRate(ageYears: userAgeYears)
+        return "Max \(tanaka) bpm · 5 Zones"
+    }
 
     private var bleStatusColor: Color {
         switch viewModel.bleState {
