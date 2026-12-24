@@ -65,6 +65,9 @@ public actor LLMInferenceService {
     private var configuredModelFileURL: URL?
     private var activeGenerationID: UUID?
     private var activeStreamTask: Task<Void, Never>?
+    private var preloadTask: Task<Void, Error>?
+    private var preloadTaskID: UUID?
+    private var preloadSuppressedByMemoryWarning: Bool = false
 
     /// Continuous stream emitting `EdgeAIRuntimeSnapshot` whenever the active backend,
     /// selected model descriptor, or loaded state changes.
@@ -79,13 +82,15 @@ public actor LLMInferenceService {
         database: DatabaseService? = nil,
         isForeground: Bool = true,
         logger: DiagnosticLogger = .shared,
-        fallbackBackend: (any InferenceBackend)? = nil
+        fallbackBackend: (any InferenceBackend)? = nil,
+        configuredModelFileURL: URL? = nil
     ) {
         self.backend = backend
         self.fallbackBackend = fallbackBackend ?? (backend.isSimulated ? backend : MockInferenceBackend(isLoadedInitially: true))
         self.database = database
         self.isForeground = isForeground
         self.logger = logger
+        self.configuredModelFileURL = configuredModelFileURL
 
         let (stream, continuation) = AsyncStream.makeStream(of: EdgeAIRuntimeSnapshot.self)
         self.runtimeSnapshots = stream
@@ -171,6 +176,12 @@ public actor LLMInferenceService {
     /// Real GGUF weights are lazy-loaded on the next foreground synthesis request to keep idle RAM minimal.
     public func configureActiveModel(descriptor: EdgeModelDescriptor?, fileURL: URL?) async {
         lastInterruptionMessage = nil
+        preloadSuppressedByMemoryWarning = false
+        if let pendingPreload = preloadTask {
+            pendingPreload.cancel()
+            preloadTask = nil
+            preloadTaskID = nil
+        }
         // Cancel any in-flight generation before swapping backends
         if let streamTask = activeStreamTask {
             streamTask.cancel()
@@ -241,10 +252,137 @@ public actor LLMInferenceService {
         }
     }
 
+    /// Preloads the configured on-device GGUF model onto Metal GPU in parallel with morning BLE sync
+    /// ONLY when today's overnight sleep/readiness data has not yet been persisted.
+    ///
+    /// Guards:
+    /// - Foreground-only (`DEC-007` Jetsam safety).
+    /// - Skips once today already has a `DailyEvaluationRecord` or `SleepEpisodeRecord`, so routine
+    ///   daytime app opens never incur multi-gigabyte model loads.
+    /// - Skips after an iOS memory warning until the user switches models.
+    /// - Coalesces concurrent callers and unloads cleanly if backgrounded or swapped mid-load.
+    @discardableResult
+    public func preloadModelIfAwaitingOvernightData(forDate date: String? = nil) async -> Bool {
+        guard isForeground else { return false }
+        guard !preloadSuppressedByMemoryWarning else { return false }
+        guard !isBusy else { return false }
+        guard !backend.isSimulated, let targetURL = configuredModelFileURL else { return false }
+        guard let db = database else { return false }
+
+        if await backend.isLoaded {
+            return false
+        }
+
+        if let existingPreload = preloadTask {
+            _ = try? await existingPreload.value
+            return await backend.isLoaded
+        }
+
+        let targetDate = date ?? Self.todayDateString()
+        let existingEval = try? await db.fetchDailyEvaluation(for: targetDate)
+        let existingEpisode = try? await db.fetchSleepEpisode(forDate: targetDate)
+        guard existingEval == nil && existingEpisode == nil else {
+            await logger.log(
+                .ai,
+                level: .info,
+                "Skipping launch preload for '\(backend.modelTag)': overnight data already present for \(targetDate)"
+            )
+            return false
+        }
+
+        // Re-check actor state after database suspension points
+        guard isForeground, !preloadSuppressedByMemoryWarning, !isBusy else { return false }
+        guard !backend.isSimulated, self.configuredModelFileURL == targetURL else { return false }
+        if await backend.isLoaded { return false }
+        if let existingPreload = preloadTask {
+            _ = try? await existingPreload.value
+            return await backend.isLoaded
+        }
+
+        let targetBackend = self.backend
+        let targetTag = targetBackend.modelTag
+        let preloadLogger = self.logger
+        let systemPromptPrefix = PromptBuilder.systemPromptPrefix(format: .qwen3NoThink)
+        let taskID = UUID()
+        let startTime = Date()
+
+        await preloadLogger.log(
+            .ai,
+            level: .info,
+            "Preloading on-device model '\(targetTag)' + system-prompt KV cache while awaiting \(targetDate) overnight sync"
+        )
+
+        let task = Task<Void, Error> {
+            try await targetBackend.loadModel(at: targetURL.path)
+            try Task.checkCancellation()
+            await targetBackend.prewarmPromptPrefix(systemPromptPrefix)
+        }
+        self.preloadTask = task
+        self.preloadTaskID = taskID
+
+        do {
+            try await task.value
+            if self.preloadTaskID == taskID {
+                self.preloadTask = nil
+                self.preloadTaskID = nil
+            }
+
+            guard isForeground, !Task.isCancelled, self.configuredModelFileURL == targetURL else {
+                await targetBackend.unloadModel()
+                if self.configuredModelFileURL == targetURL {
+                    self.modelPath = nil
+                    await emitRuntimeSnapshot()
+                }
+                await preloadLogger.log(
+                    .ai,
+                    level: .info,
+                    "Discarded preloaded weights for '\(targetTag)' after lifecycle/model transition"
+                )
+                return false
+            }
+
+            self.modelPath = targetURL.path
+            let elapsed = Date().timeIntervalSince(startTime)
+            await preloadLogger.log(
+                .ai,
+                level: .info,
+                String(
+                    format: "Preloaded on-device model '%@' in %.2fs (ready for %@ recovery synthesis)",
+                    targetTag,
+                    elapsed,
+                    targetDate
+                )
+            )
+            await emitRuntimeSnapshot()
+            return true
+        } catch {
+            if self.preloadTaskID == taskID {
+                self.preloadTask = nil
+                self.preloadTaskID = nil
+            }
+            if !(error is CancellationError) {
+                await preloadLogger.log(
+                    .ai,
+                    level: .warning,
+                    "Launch preload failed for '\(targetTag)': \(error.localizedDescription)"
+                )
+            }
+            return false
+        }
+    }
+
     /// Unloads the model from RAM/VRAM to release memory under system pressure (e.g. `didReceiveMemoryWarning`).
     public func unloadModel(reason: InferenceInterruptionReason? = nil) async {
         let previousPath = self.modelPath
         let wasGenerating = (activeStreamTask != nil || isBusy)
+        if reason == .memoryWarning {
+            self.preloadSuppressedByMemoryWarning = true
+        }
+        if let pendingPreload = preloadTask {
+            pendingPreload.cancel()
+            preloadTask = nil
+            preloadTaskID = nil
+        }
         if reason == .memoryWarning && wasGenerating {
             self.lastInterruptionMessage = "iOS memory pressure interrupted on-device AI generation and unloaded the model. Tap Regenerate Coaching to retry, or switch to Qwen3-1.7B (Compact) in Settings."
         }
@@ -277,6 +415,12 @@ public actor LLMInferenceService {
         }
 
         if !foreground {
+            if let pendingPreload = preloadTask {
+                pendingPreload.cancel()
+                preloadTask = nil
+                preloadTaskID = nil
+                logger.logAsync(.ai, level: .info, "Cancelled in-flight launch model preload due to background transition")
+            }
             if let streamTask = activeStreamTask {
                 streamTask.cancel()
                 activeStreamTask = nil
@@ -343,6 +487,9 @@ public actor LLMInferenceService {
         let episode: SleepEpisodeRecord?
         let priorDayActivity: DailyActivitySummary?
         let todayActivity: DailyActivitySummary?
+        let modelLoadSeconds: Double
+        let wasPreloaded: Bool
+        let prefillStartTime: Date
         let rawStream: AsyncStream<String>
 
         do {
@@ -378,21 +525,69 @@ public actor LLMInferenceService {
                 todayActivity = nil
             }
 
-            // 4. Lazy-load configured GGUF model if not currently resident in memory
-            if !(await activeBackend.isLoaded), let configuredURL = self.configuredModelFileURL {
+            // 4. Coalesce with any in-flight morning preload (weights + system-prompt KV pre-warm),
+            //    reuse preloaded weights, or lazy-load configured GGUF model
+            if let inFlightPreload = self.preloadTask {
                 guard isForeground else {
                     throw InferenceError.backgroundExecutionBlocked
                 }
+                let loadStart = Date()
+                await serviceLogger.log(.ai, level: .info, "Awaiting in-flight launch preload for '\(backendTag)'")
+                do {
+                    try await inFlightPreload.value
+                    if await activeBackend.isLoaded {
+                        modelLoadSeconds = max(0.0, Date().timeIntervalSince(loadStart))
+                        wasPreloaded = !backendIsSimulated
+                    } else if let configuredURL = self.configuredModelFileURL {
+                        guard isForeground else {
+                            throw InferenceError.backgroundExecutionBlocked
+                        }
+                        try await activeBackend.loadModel(at: configuredURL.path)
+                        self.modelPath = configuredURL.path
+                        modelLoadSeconds = max(0.0, Date().timeIntervalSince(loadStart))
+                        wasPreloaded = false
+                        await emitRuntimeSnapshot()
+                    } else {
+                        modelLoadSeconds = max(0.0, Date().timeIntervalSince(loadStart))
+                        wasPreloaded = false
+                    }
+                } catch {
+                    if let configuredURL = self.configuredModelFileURL {
+                        guard isForeground else {
+                            throw InferenceError.backgroundExecutionBlocked
+                        }
+                        try await activeBackend.loadModel(at: configuredURL.path)
+                        self.modelPath = configuredURL.path
+                        modelLoadSeconds = max(0.0, Date().timeIntervalSince(loadStart))
+                        wasPreloaded = false
+                        await emitRuntimeSnapshot()
+                    } else {
+                        throw error
+                    }
+                }
+            } else if await activeBackend.isLoaded {
+                modelLoadSeconds = 0.0
+                wasPreloaded = !backendIsSimulated
+            } else if let configuredURL = self.configuredModelFileURL {
+                guard isForeground else {
+                    throw InferenceError.backgroundExecutionBlocked
+                }
+                let loadStart = Date()
                 await serviceLogger.log(.ai, level: .info, "Lazy-loading configured model '\(backendTag)' from '\(configuredURL.lastPathComponent)'")
                 try await activeBackend.loadModel(at: configuredURL.path)
                 self.modelPath = configuredURL.path
+                modelLoadSeconds = max(0.0, Date().timeIntervalSince(loadStart))
+                wasPreloaded = false
                 await emitRuntimeSnapshot()
+            } else {
+                modelLoadSeconds = 0.0
+                wasPreloaded = false
             }
 
             await serviceLogger.log(
                 .ai,
                 level: .info,
-                "Starting synthesis for \(date) (backend=\(backendTag), simulated=\(backendIsSimulated), hasSleepEpisode=\(episode != nil), hasPriorBaseline=\(priorEvaluation != nil), hasPriorActivity=\(priorDayActivity != nil))"
+                "Starting synthesis for \(date) (backend=\(backendTag), simulated=\(backendIsSimulated), wasPreloaded=\(wasPreloaded), hasSleepEpisode=\(episode != nil), hasPriorBaseline=\(priorEvaluation != nil), hasPriorActivity=\(priorDayActivity != nil))"
             )
 
             // 5. Construct Formatted Qwen3 ChatML Prompt (using pre-night EMA baselines & daily activity context when available) & Start Generation
@@ -405,6 +600,7 @@ public actor LLMInferenceService {
                 useMetricDistance: useMetricDistance,
                 format: .qwen3NoThink
             )
+            prefillStartTime = Date()
             rawStream = try await activeBackend.generate(prompt: prompt, maxTokens: maxTokens)
         } catch {
             finishGeneration(generationID)
@@ -441,8 +637,12 @@ public actor LLMInferenceService {
                     let completionTime = Date()
                     peakMemoryBytes = max(peakMemoryBytes, ProcessMemorySampler.currentPhysicalFootprintBytes())
                     let totalDurationSeconds = max(0.0001, completionTime.timeIntervalSince(synthesisStartTime))
-                    let ttftMs = max(0.0, (firstTokenTime ?? completionTime).timeIntervalSince(synthesisStartTime) * 1000.0)
+                    let effectiveFirstTokenTime = firstTokenTime ?? completionTime
+                    let ttftMs = max(0.0, effectiveFirstTokenTime.timeIntervalSince(synthesisStartTime) * 1000.0)
+                    let prefillSeconds = max(0.0, effectiveFirstTokenTime.timeIntervalSince(prefillStartTime))
+                    let decodeSeconds = max(0.0, completionTime.timeIntervalSince(effectiveFirstTokenTime))
                     let tokensPerSecond = Double(tokenCount) / totalDurationSeconds
+                    let prefixCacheStats = await activeBackend.lastPromptPrefixCacheStats
 
                     let perfMetrics = InferencePerformanceMetrics(
                         modelTag: backendTag,
@@ -450,6 +650,12 @@ public actor LLMInferenceService {
                         baselineMemoryBytes: baselineMemoryBytes,
                         peakMemoryBytes: peakMemoryBytes,
                         postUnloadMemoryBytes: nil,
+                        modelLoadSeconds: modelLoadSeconds,
+                        prefillSeconds: prefillSeconds,
+                        decodeSeconds: decodeSeconds,
+                        wasPreloaded: wasPreloaded,
+                        cachedPrefixTokens: prefixCacheStats?.reusedTokens ?? 0,
+                        totalPromptTokens: prefixCacheStats?.totalPromptTokens ?? 0,
                         timeToFirstTokenMs: ttftMs,
                         totalDurationSeconds: totalDurationSeconds,
                         tokensGenerated: tokenCount,
@@ -551,13 +757,21 @@ public actor LLMInferenceService {
         let stream: AsyncStream<String>
 
         do {
-            if !(await activeBackend.isLoaded), let configuredURL = self.configuredModelFileURL {
-                guard isForeground else {
-                    throw InferenceError.backgroundExecutionBlocked
+            if !(await activeBackend.isLoaded) {
+                if let inFlightPreload = self.preloadTask {
+                    guard isForeground else {
+                        throw InferenceError.backgroundExecutionBlocked
+                    }
+                    _ = try? await inFlightPreload.value
                 }
-                try await activeBackend.loadModel(at: configuredURL.path)
-                self.modelPath = configuredURL.path
-                await emitRuntimeSnapshot()
+                if !(await activeBackend.isLoaded), let configuredURL = self.configuredModelFileURL {
+                    guard isForeground else {
+                        throw InferenceError.backgroundExecutionBlocked
+                    }
+                    try await activeBackend.loadModel(at: configuredURL.path)
+                    self.modelPath = configuredURL.path
+                    await emitRuntimeSnapshot()
+                }
             }
 
             await serviceLogger.log(.ai, level: .info, "Starting custom prompt stream (backend=\(backendTag), simulated=\(activeBackend.isSimulated))")
@@ -619,6 +833,15 @@ public actor LLMInferenceService {
             self.activeStreamTask = nil
             self.isBusy = false
         }
+    }
+
+    private static func todayDateString(now: Date = Date()) -> String {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar.current
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .current
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: now)
     }
 
     private static func previousCalendarDate(before dateString: String) -> String? {

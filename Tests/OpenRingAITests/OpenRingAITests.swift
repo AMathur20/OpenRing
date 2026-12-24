@@ -91,6 +91,88 @@ private actor ThinkingEmittingBackend: InferenceBackend {
     }
 }
 
+/// Non-simulated mock backend with configurable load, prefill, and decode delays
+/// for testing conditional morning preload and step-by-step performance telemetry.
+private actor TimedRealLikeBackend: InferenceBackend {
+    var isLoaded: Bool = false
+    nonisolated let modelTag: String = "Qwen3-4B-Q4_K_M"
+    nonisolated let isSimulated: Bool = false
+    nonisolated let backendDisplayName: String = "On-Device AI (Timed Test · Metal)"
+
+    private let loadDelayNanos: UInt64
+    private let prefillDelayNanos: UInt64
+    private let tokenDelayNanos: UInt64
+    private(set) var loadCallCount: Int = 0
+    private(set) var unloadCallCount: Int = 0
+    private(set) var prewarmedPrefixes: [String] = []
+    private var cachedPrefixWordCount: Int = 0
+    private var lastCacheStats: (reusedTokens: Int, totalPromptTokens: Int)?
+
+    init(
+        isLoadedInitially: Bool = false,
+        loadDelayNanos: UInt64 = 20_000_000,
+        prefillDelayNanos: UInt64 = 15_000_000,
+        tokenDelayNanos: UInt64 = 5_000_000
+    ) {
+        self.isLoaded = isLoadedInitially
+        self.loadDelayNanos = loadDelayNanos
+        self.prefillDelayNanos = prefillDelayNanos
+        self.tokenDelayNanos = tokenDelayNanos
+    }
+
+    func loadModel(at path: String) async throws {
+        loadCallCount += 1
+        if loadDelayNanos > 0 {
+            try await Task.sleep(nanoseconds: loadDelayNanos)
+        }
+        isLoaded = true
+    }
+
+    func unloadModel() async {
+        unloadCallCount += 1
+        isLoaded = false
+        cachedPrefixWordCount = 0
+        lastCacheStats = nil
+    }
+
+    func prewarmPromptPrefix(_ prefix: String) async {
+        guard isLoaded else { return }
+        prewarmedPrefixes.append(prefix)
+        cachedPrefixWordCount = prefix.split(whereSeparator: { $0.isWhitespace }).count
+    }
+
+    var lastPromptPrefixCacheStats: (reusedTokens: Int, totalPromptTokens: Int)? {
+        lastCacheStats
+    }
+
+    func generate(prompt: String, maxTokens: Int) async throws -> AsyncStream<String> {
+        guard isLoaded else {
+            throw InferenceError.modelNotLoaded
+        }
+        let totalWords = max(1, prompt.split(whereSeparator: { $0.isWhitespace }).count)
+        let reused = min(cachedPrefixWordCount, max(0, totalWords - 1))
+        lastCacheStats = (reusedTokens: reused, totalPromptTokens: totalWords)
+        cachedPrefixWordCount = totalWords
+        let prefill = prefillDelayNanos
+        let perToken = tokenDelayNanos
+        return AsyncStream { continuation in
+            Task {
+                if prefill > 0 {
+                    try? await Task.sleep(nanoseconds: prefill)
+                }
+                let tokens = ["Autonomic ", "load ", "is ", "nominal ", "today."]
+                for (index, token) in tokens.enumerated() {
+                    if index > 0 && perToken > 0 {
+                        try? await Task.sleep(nanoseconds: perToken)
+                    }
+                    continuation.yield(token)
+                }
+                continuation.finish()
+            }
+        }
+    }
+}
+
 /// Deterministic offline `ModelDownloading` mock writing controlled payload bytes and progress callbacks.
 private final class MockModelDownloader: ModelDownloading, @unchecked Sendable {
     let payload: Data
@@ -222,15 +304,11 @@ struct OpenRingAITests {
         #expect(prompt.hasPrefix("\(PromptBuilder.imStartToken)system\n"))
         #expect(prompt.contains("Generate recovery synthesis. /no_think\(PromptBuilder.imEndToken)"))
         #expect(prompt.contains("\(PromptBuilder.imStartToken)assistant\n\(PromptBuilder.thinkOpenToken)\n\n\(PromptBuilder.thinkCloseToken)"))
-        #expect(prompt.contains("| Resting Heart Rate (RHR) | 58 bpm | 52 bpm | Elevated (+6 bpm) |"))
-        #expect(prompt.contains("| HRV (rMSSD) | 44 ms | 65 ms | Suppressed (-32.3%) |"))
-        #expect(prompt.contains("| Total Sleep Duration | 7h 16m | 7h 00m (Target) | Optimal (+16m) |"))
-        #expect(prompt.contains("| Sleep Efficiency | 88.0% | 85% (Target) | Optimal (+3.0%) |"))
-        #expect(prompt.contains("| Deep Sleep Duration | 70 min | 90 min (Target) | Low (-20 min) |"))
-        #expect(prompt.contains("| REM Sleep Duration | 80 min | 90 min (Target) | Low (-10 min) |"))
-        #expect(prompt.contains("| Thermal Deviation | +0.55 C | 0.00 C | Elevated (Strain) |"))
-        #expect(prompt.contains("| Readiness Index | 62 / 100 | 85 / 100 | Moderate Recovery |"))
-        #expect(prompt.contains("| Sleep Score | 74 / 100 | 85 / 100 | Good Rest |"))
+        #expect(prompt.contains("RHR: 58 bpm (base 52, Elevated +6)"))
+        #expect(prompt.contains("HRV: 44 ms (base 65, Suppressed -32.3%)"))
+        #expect(prompt.contains("Sleep: 7h 16m (Optimal +16m), Efficiency 88.0% (Optimal +3.0%), Deep 70m (Low -20m), REM 80m (Low -10m)"))
+        #expect(prompt.contains("Temp: +0.55 C (Elevated (Strain))"))
+        #expect(prompt.contains("Scores: Readiness 62 (Moderate Recovery), Sleep 74 (Good Rest)"))
 
         // Legacy Llama-3.2 format remains supported and validated
         let llama3Prompt = PromptBuilder.buildPrompt(evaluation: eval, episode: episode, format: .llama3)
@@ -253,18 +331,14 @@ struct OpenRingAITests {
         let prompt = PromptBuilder.buildPrompt(evaluation: eval, episode: nil)
 
         #expect(PromptBuilder.validatePromptStructure(prompt))
-        #expect(prompt.contains("| Resting Heart Rate (RHR) | N/A (No sleep episode synced) | 52 bpm | Unavailable |"))
-        #expect(prompt.contains("| HRV (rMSSD) | N/A (No sleep episode synced) | 60 ms | Unavailable |"))
-        #expect(prompt.contains("| Total Sleep Duration | N/A (No sleep episode synced) | 7h 00m (Target) | Unavailable |"))
-        #expect(prompt.contains("| Sleep Efficiency | N/A (No sleep episode synced) | 85% (Target) | Unavailable |"))
-        #expect(prompt.contains("| Deep Sleep Duration | N/A (No sleep episode synced) | 90 min (Target) | Unavailable |"))
-        #expect(prompt.contains("| REM Sleep Duration | N/A (No sleep episode synced) | 90 min (Target) | Unavailable |"))
-        #expect(prompt.contains("| Thermal Deviation | N/A (No sleep episode synced) | 0.00 C | Unavailable |"))
+        #expect(prompt.contains("RHR: N/A (base 52, Unavailable)"))
+        #expect(prompt.contains("HRV: N/A (base 60, Unavailable)"))
+        #expect(prompt.contains("Sleep: N/A (No sleep episode synced), Efficiency N/A, Deep N/A, REM N/A"))
+        #expect(prompt.contains("Temp: N/A (Unavailable)"))
         #expect(!prompt.contains("0h 0m"))
         #expect(!prompt.contains("Deficit (-420m)"))
-        #expect(!prompt.contains("| 0 min |"))
-        #expect(prompt.contains("| Readiness Index | 78 / 100 | 85 / 100 | Good Recovery |"))
-        #expect(prompt.contains("| Sleep Score | 84 / 100 | 85 / 100 | Good Rest |"))
+        #expect(!prompt.contains("Deep 0m"))
+        #expect(prompt.contains("Scores: Readiness 78 (Good Recovery), Sleep 84 (Good Rest)"))
     }
 
     @Test("PromptBuilder system prompt enforces non-diagnostic constraints and 3-section formatted headings")
@@ -629,10 +703,10 @@ struct OpenRingAITests {
 
         // First prompt must use May 7 metrics, NOT May 8's latest episode
         let may7Prompt = prompts[0]
-        #expect(may7Prompt.contains("| Resting Heart Rate (RHR) | 64 bpm |"))
-        #expect(may7Prompt.contains("| HRV (rMSSD) | 32 ms |"))
-        #expect(may7Prompt.contains("| Sleep Efficiency | 79.0% | 85% (Target) | Low (-6.0%) |"))
-        #expect(may7Prompt.contains("| Thermal Deviation | +0.75 C |"))
+        #expect(may7Prompt.contains("RHR: 64 bpm (base 52"))
+        #expect(may7Prompt.contains("HRV: 32 ms (base 64"))
+        #expect(may7Prompt.contains("Efficiency 79.0% (Low -6.0%)"))
+        #expect(may7Prompt.contains("Temp: +0.75 C"))
         #expect(!may7Prompt.contains("48 bpm"))
         #expect(!may7Prompt.contains("82 ms"))
 
@@ -691,9 +765,9 @@ struct OpenRingAITests {
 
         let prompts = await backend.capturedPrompts
         #expect(prompts.count == 1)
-        #expect(prompts[0].contains("| Recovery Index | 6.4 h |"))
-        #expect(prompts[0].contains("| Sleep Latency Score | 100 / 100 |"))
-        #expect(prompts[0].contains("| Sleep Restfulness Score | 88 / 100 |"))
+        #expect(prompts[0].contains("Recovery Index 6.4h (Optimal)"))
+        #expect(prompts[0].contains("Latency 100 (Optimal)"))
+        #expect(prompts[0].contains("Restfulness 88 (Calm)"))
         #expect(PromptBuilder.validatePromptStructure(prompts[0]) == true)
 
         // Persisting AI synthesis MUST preserve all 7 v4 columns intact!
@@ -1094,11 +1168,11 @@ struct OpenRingAITests {
 
         // Direct PromptBuilder check with priorEvaluation
         let directPrompt = PromptBuilder.buildPrompt(evaluation: day2Eval, episode: day2Episode, priorEvaluation: day1Eval)
-        #expect(directPrompt.contains("| Resting Heart Rate (RHR) | 60 bpm | 50 bpm | Elevated (+10 bpm) |"))
-        #expect(directPrompt.contains("| HRV (rMSSD) | 42 ms | 70 ms | Suppressed (-40.0%) |"))
-        #expect(directPrompt.contains("| Respiratory Rate | 17.5 brpm | 15.0 brpm | Elevated (+2.5 brpm) |"))
-        #expect(!directPrompt.contains("| 53 bpm |"))
-        #expect(!directPrompt.contains("| 62 ms |"))
+        #expect(directPrompt.contains("RHR: 60 bpm (base 50, Elevated +10)"))
+        #expect(directPrompt.contains("HRV: 42 ms (base 70, Suppressed -40.0%)"))
+        #expect(directPrompt.contains("Resp: 17.5 brpm (base 15.0, Elevated +2.5)"))
+        #expect(!directPrompt.contains("base 53"))
+        #expect(!directPrompt.contains("base 62"))
 
         // End-to-end LLMInferenceService automatically fetches priorEvaluation and preserves v5 columns on save
         let stream = try await service.synthesizeDailyRecovery(for: "2026-12-20")
@@ -1106,8 +1180,8 @@ struct OpenRingAITests {
 
         let captured = await backend.capturedPrompts
         #expect(captured.count == 1)
-        #expect(captured[0].contains("| Resting Heart Rate (RHR) | 60 bpm | 50 bpm | Elevated (+10 bpm) |"))
-        #expect(captured[0].contains("| HRV (rMSSD) | 42 ms | 70 ms | Suppressed (-40.0%) |"))
+        #expect(captured[0].contains("RHR: 60 bpm (base 50, Elevated +10)"))
+        #expect(captured[0].contains("HRV: 42 ms (base 70, Suppressed -40.0%)"))
 
         let persisted = try #require(try await db.fetchDailyEvaluation(for: "2026-12-20"))
         #expect(persisted.aiSynthesisMarkdown == "Captured synthesis.")
@@ -1245,9 +1319,8 @@ struct OpenRingAITests {
             useMetricDistance: false
         )
         #expect(PromptBuilder.validatePromptStructure(usPrompt))
-        #expect(usPrompt.contains("| Yesterday's Steps & Distance | 7,230 steps (3.42 mi) | 8,000 goal | Moderate-High Load |"))
-        #expect(usPrompt.contains("| Yesterday's Active Burn | 434 kcal (290m: 45m Med / 1m High) | Contextual Load | Ring Activity |"))
-        #expect(!usPrompt.contains("Today's Activity So Far"))
+        #expect(usPrompt.contains("Yesterday: 7,230 steps (3.42 mi, goal 8,000, Moderate-High Load), 434 kcal (290m: 45m Med / 1m High, Ring Activity)"))
+        #expect(!usPrompt.contains("\nToday:"))
 
         // 2. Metric kilometers + active today (>= 500 steps) included
         let metricPrompt = PromptBuilder.buildPrompt(
@@ -1258,8 +1331,8 @@ struct OpenRingAITests {
             useMetricDistance: true
         )
         #expect(PromptBuilder.validatePromptStructure(metricPrompt))
-        #expect(metricPrompt.contains("| Yesterday's Steps & Distance | 7,230 steps (5.51 km) | 8,000 goal | Moderate-High Load |"))
-        #expect(metricPrompt.contains("| Today's Activity So Far | 2,500 steps (1.91 km), 145 kcal | 8,000 goal | In Progress |"))
+        #expect(metricPrompt.contains("Yesterday: 7,230 steps (5.51 km, goal 8,000, Moderate-High Load), 434 kcal (290m: 45m Med / 1m High, Ring Activity)"))
+        #expect(metricPrompt.contains("Today: 2,500 steps (1.91 km), 145 kcal (goal 8,000)"))
     }
 
     @Test("LLMInferenceService injects persisted prior-day activity load into the generated prompt")
@@ -1299,14 +1372,220 @@ struct OpenRingAITests {
 
         let captured = await backend.capturedPrompts
         #expect(captured.count == 1)
-        #expect(captured[0].contains("Yesterday's Steps & Distance"))
-        #expect(captured[0].contains("2,400 steps"))
-        #expect(captured[0].contains("Yesterday's Active Burn"))
+        #expect(captured[0].contains("Yesterday: 2,400 steps"))
         #expect(captured[0].contains("15m Med / 5m High"))
         #expect(captured[0].contains("Ring Activity"))
         #expect(PromptBuilder.validatePromptStructure(captured[0]))
 
         let aiLogs = await logger.entries(subsystem: .ai)
         #expect(aiLogs.contains { $0.message.contains("hasPriorActivity=true") })
+    }
+
+    // MARK: - Conditional Morning Launch Preload & Step Performance Breakdown Tests
+
+    @Test("LLMInferenceService preloads on-device model ONLY when today has no overnight data and respects foreground & memoryWarning guards")
+    func testPreloadModelOnlyRunsWhenTodayOvernightDataIsMissing() async throws {
+        let modelURL = URL(fileURLWithPath: "/tmp/openring-preload-test.gguf")
+        let targetDate = "2026-12-25"
+
+        // 1. No evaluation or sleep episode for targetDate -> preload runs and loads weights
+        let emptyDB = try DatabaseService(inMemory: true)
+        let backend1 = TimedRealLikeBackend(isLoadedInitially: false, loadDelayNanos: 5_000_000)
+        let logger1 = DiagnosticLogger(capacity: 50)
+        let service1 = LLMInferenceService(
+            backend: backend1,
+            database: emptyDB,
+            isForeground: true,
+            logger: logger1,
+            configuredModelFileURL: modelURL
+        )
+        let didPreloadEmpty = await service1.preloadModelIfAwaitingOvernightData(forDate: targetDate)
+        #expect(didPreloadEmpty == true)
+        #expect(await backend1.isLoaded == true)
+        #expect(await backend1.loadCallCount == 1)
+        let prewarmed = await backend1.prewarmedPrefixes
+        #expect(prewarmed.count == 1)
+        #expect(prewarmed[0] == PromptBuilder.systemPromptPrefix(format: .qwen3NoThink))
+
+        // Calling again when already loaded is a no-op
+        let didPreloadAgain = await service1.preloadModelIfAwaitingOvernightData(forDate: targetDate)
+        #expect(didPreloadAgain == false)
+        #expect(await backend1.loadCallCount == 1)
+
+        // After memoryWarning unload, preload stays suppressed until model reconfiguration
+        await service1.unloadModel(reason: .memoryWarning)
+        #expect(await backend1.isLoaded == false)
+        let didPreloadAfterMemWarn = await service1.preloadModelIfAwaitingOvernightData(forDate: targetDate)
+        #expect(didPreloadAfterMemWarn == false)
+        #expect(await backend1.loadCallCount == 1)
+
+        // 2. DailyEvaluationRecord already exists for targetDate -> preload MUST skip
+        let evalDB = try DatabaseService(inMemory: true)
+        try await evalDB.saveDailyEvaluation(
+            DailyEvaluationRecord(
+                evaluationDate: targetDate,
+                readinessScore: 88,
+                sleepScore: 84,
+                rhrBaseline: 51.0,
+                hrvBaseline: 64.0,
+                generatedAt: 1_000
+            )
+        )
+        let backend2 = TimedRealLikeBackend(isLoadedInitially: false, loadDelayNanos: 5_000_000)
+        let service2 = LLMInferenceService(
+            backend: backend2,
+            database: evalDB,
+            isForeground: true,
+            configuredModelFileURL: modelURL
+        )
+        let didPreloadWithEval = await service2.preloadModelIfAwaitingOvernightData(forDate: targetDate)
+        #expect(didPreloadWithEval == false)
+        #expect(await backend2.isLoaded == false)
+        #expect(await backend2.loadCallCount == 0)
+
+        // 3. SleepEpisodeRecord already exists for targetDate -> preload MUST skip
+        let sleepDB = try DatabaseService(inMemory: true)
+        let sleepStart = localEpochMs(year: 2026, month: 12, day: 24, hour: 23, minute: 0)
+        let sleepEnd = localEpochMs(year: 2026, month: 12, day: 25, hour: 6, minute: 45)
+        try await sleepDB.saveSleepEpisode(
+            SleepEpisodeRecord(
+                sessionId: "sleep_2026_12_25",
+                startTime: sleepStart,
+                endTime: sleepEnd,
+                durationSeconds: 27_900,
+                efficiencyRatio: 0.90,
+                deepSleepSeconds: 5400,
+                remSleepSeconds: 5400,
+                lightSleepSeconds: 14_400,
+                awakeSeconds: 2700,
+                lowestHeartRate: 50,
+                averageHeartRate: 53.0,
+                averageRmssd: 64.0,
+                temperatureDeviation: 0.0
+            )
+        )
+        let backend3 = TimedRealLikeBackend(isLoadedInitially: false, loadDelayNanos: 5_000_000)
+        let service3 = LLMInferenceService(
+            backend: backend3,
+            database: sleepDB,
+            isForeground: true,
+            configuredModelFileURL: modelURL
+        )
+        let didPreloadWithSleep = await service3.preloadModelIfAwaitingOvernightData(forDate: targetDate)
+        #expect(didPreloadWithSleep == false)
+        #expect(await backend3.isLoaded == false)
+        #expect(await backend3.loadCallCount == 0)
+
+        // 4. Background state blocks preload even when today has no overnight data
+        let backend4 = TimedRealLikeBackend(isLoadedInitially: false, loadDelayNanos: 5_000_000)
+        let service4 = LLMInferenceService(
+            backend: backend4,
+            database: emptyDB,
+            isForeground: false,
+            configuredModelFileURL: modelURL
+        )
+        let didPreloadInBackground = await service4.preloadModelIfAwaitingOvernightData(forDate: targetDate)
+        #expect(didPreloadInBackground == false)
+        #expect(await backend4.isLoaded == false)
+        #expect(await backend4.loadCallCount == 0)
+    }
+
+    @Test("LLMInferenceService captures step-by-step Load, Prefill, and Decode timings for cold vs preloaded runs")
+    func testInferencePerformanceMetricsStepBreakdown() async throws {
+        let modelURL = URL(fileURLWithPath: "/tmp/openring-step-metrics.gguf")
+        let evalDate = "2026-12-25"
+        let db = try DatabaseService(inMemory: true)
+        try await db.saveDailyEvaluation(
+            DailyEvaluationRecord(
+                evaluationDate: evalDate,
+                readinessScore: 86,
+                sleepScore: 82,
+                rhrBaseline: 51.0,
+                hrvBaseline: 65.0,
+                generatedAt: 1_000
+            )
+        )
+
+        let backend = TimedRealLikeBackend(
+            isLoadedInitially: false,
+            loadDelayNanos: 25_000_000,
+            prefillDelayNanos: 20_000_000,
+            tokenDelayNanos: 8_000_000
+        )
+        let service = LLMInferenceService(
+            backend: backend,
+            database: db,
+            isForeground: true,
+            configuredModelFileURL: modelURL
+        )
+
+        // 1. Cold run: lazy-loads weights, then runs prefill and decode
+        let coldStream = try await service.synthesizeDailyRecovery(for: evalDate)
+        for await _ in coldStream {}
+
+        let coldMetrics = try #require(await service.activeRuntimeSnapshot().lastPerformanceMetrics)
+        #expect(coldMetrics.wasPreloaded == false)
+        #expect(coldMetrics.modelLoadSeconds >= 0.02)
+        #expect(coldMetrics.prefillSeconds >= 0.015)
+        #expect(coldMetrics.decodeSeconds >= 0.02)
+        #expect(coldMetrics.tokensGenerated == 5)
+        #expect(coldMetrics.decodeTokensPerSecond > coldMetrics.tokensPerSecond)
+        #expect(coldMetrics.summaryText.contains("Load "))
+        #expect(!coldMetrics.summaryText.contains("Load Warm"))
+        #expect(coldMetrics.summaryText.contains("Prefill "))
+        #expect(coldMetrics.summaryText.contains("Decode "))
+
+        // 2. Warm/preloaded run (model already resident): Load = 0s ("Load Warm") and KV prefix reused
+        let warmStream = try await service.synthesizeDailyRecovery(for: evalDate)
+        for await _ in warmStream {}
+
+        let warmMetrics = try #require(await service.activeRuntimeSnapshot().lastPerformanceMetrics)
+        #expect(warmMetrics.wasPreloaded == true)
+        #expect(warmMetrics.modelLoadSeconds == 0.0)
+        #expect(warmMetrics.prefillSeconds >= 0.015)
+        #expect(warmMetrics.decodeSeconds >= 0.02)
+        #expect(warmMetrics.cachedPrefixTokens > 0)
+        #expect(warmMetrics.totalPromptTokens > warmMetrics.cachedPrefixTokens)
+        #expect(warmMetrics.summaryText.contains("Load Warm"))
+        #expect(warmMetrics.summaryText.contains("KV \(warmMetrics.cachedPrefixTokens)/\(warmMetrics.totalPromptTokens)"))
+
+        // 3. Post-unload preserves all step-by-step fields including KV cache counts
+        let withPostUnload = warmMetrics.withPostUnloadMemoryBytes(128_000_000)
+        #expect(withPostUnload.wasPreloaded == warmMetrics.wasPreloaded)
+        #expect(withPostUnload.modelLoadSeconds == warmMetrics.modelLoadSeconds)
+        #expect(withPostUnload.prefillSeconds == warmMetrics.prefillSeconds)
+        #expect(withPostUnload.decodeSeconds == warmMetrics.decodeSeconds)
+        #expect(withPostUnload.cachedPrefixTokens == warmMetrics.cachedPrefixTokens)
+        #expect(withPostUnload.totalPromptTokens == warmMetrics.totalPromptTokens)
+        #expect(withPostUnload.postUnloadMemoryBytes == 128_000_000)
+    }
+
+    @Test("PromptBuilder.systemPromptPrefix matches generated prompts and reusablePrefixTokenCount leaves at least one logits token")
+    func testSystemPromptPrefixAndReusableTokenCountHelper() {
+        let eval = DailyEvaluationRecord(
+            evaluationDate: "2026-12-25",
+            readinessScore: 84,
+            sleepScore: 80,
+            rhrBaseline: 51.0,
+            hrvBaseline: 64.0,
+            generatedAt: 1_000
+        )
+
+        let qwenPrompt = PromptBuilder.buildPrompt(evaluation: eval, episode: nil, format: .qwen3NoThink)
+        #expect(qwenPrompt.hasPrefix(PromptBuilder.systemPromptPrefix(format: .qwen3NoThink)))
+
+        let llamaPrompt = PromptBuilder.buildPrompt(evaluation: eval, episode: nil, format: .llama3)
+        #expect(llamaPrompt.hasPrefix(PromptBuilder.systemPromptPrefix(format: .llama3)))
+
+        // Exact prefix match followed by dynamic suffix -> reuses entire cached prefix
+        #expect(reusablePrefixTokenCount(cached: [10, 20, 30], prompt: [10, 20, 30, 40, 50]) == 3)
+        // Partial divergence -> stops before first differing token
+        #expect(reusablePrefixTokenCount(cached: [10, 20, 30, 99], prompt: [10, 20, 30, 40, 50]) == 3)
+        // Identical full prompt -> caps at prompt.count - 1 so final token always produces logits
+        #expect(reusablePrefixTokenCount(cached: [10, 20, 30], prompt: [10, 20, 30]) == 2)
+        // Disjoint prefix or single-token prompt -> 0 reuse
+        #expect(reusablePrefixTokenCount(cached: [1, 2, 3], prompt: [9, 2, 3]) == 0)
+        #expect(reusablePrefixTokenCount(cached: [1], prompt: [1]) == 0)
+        #expect(reusablePrefixTokenCount(cached: [Int](), prompt: [1, 2, 3]) == 0)
     }
 }

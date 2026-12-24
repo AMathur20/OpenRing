@@ -102,7 +102,7 @@ struct OpenRingApp: App {
             )
             self.databaseInitError = nil
 
-            logger.logAsync(.app, level: .info, "Initialized OpenRing v0.7.5 (0.7.5) with dynamic Edge AI runtime")
+            logger.logAsync(.app, level: .info, "Initialized OpenRing v0.7.6 (0.7.6) with dynamic Edge AI runtime")
 
             // 5. Connect BLE event stream to SyncCoordinator immediately before BLE events arrive
             Task {
@@ -137,6 +137,11 @@ struct OpenRingApp: App {
                     await subsystem.bleEngine.start()
                     _ = await subsystem.bleEngine.reconnectLastRing()
                     await subsystem.inferenceService.setForeground(scenePhase == .active)
+                    if scenePhase == .active {
+                        Task {
+                            _ = await subsystem.inferenceService.preloadModelIfAwaitingOvernightData()
+                        }
+                    }
                 }
                 .task {
                     await runOneTimeRawReprocessIfNeeded(
@@ -155,6 +160,9 @@ struct OpenRingApp: App {
                         await subsystem.inferenceService.setForeground(isForeground)
                         if isForeground {
                             _ = await subsystem.bleEngine.reconnectLastRing()
+                            Task {
+                                _ = await subsystem.inferenceService.preloadModelIfAwaitingOvernightData()
+                            }
                         }
                     }
                 }

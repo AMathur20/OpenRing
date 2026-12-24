@@ -399,7 +399,7 @@ public enum SleepFirmwareAuditBuilder {
         lines.append("OpenRing Sleep Firmware Audit Report")
         lines.append("========================================================================")
         lines.append("Generated: \(dateTimeFormatter.string(from: Date())) (\(timeZone.identifier))")
-        lines.append("App Version: OpenRing v0.7.5")
+        lines.append("App Version: OpenRing v0.7.6")
         lines.append("Summary Counts: episodes=\(episodes.count), evaluations=\(evaluations.count), firmwareSummaries=\(firmwareEntries.count), raw0x5ABursts=\(analyzedBursts.count), timeSyncAnchors=\(anchors.count)")
         lines.append("Raw Motion Packets Archived: 0x72(sleep_acm_period)=\(rawAcmMotion.count), 0x6A(sleep_period_info)=\(rawPeriodMotion.count)")
         lines.append("")

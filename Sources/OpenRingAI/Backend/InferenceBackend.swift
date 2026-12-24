@@ -67,10 +67,19 @@ public protocol InferenceBackend: Sendable {
     
     /// Autoregressively streams generated tokens for a formatted prompt string.
     func generate(prompt: String, maxTokens: Int) async throws -> AsyncStream<String>
+
+    /// Pre-evaluates a static prompt prefix (e.g. system prompt + table header) into the backend's KV cache
+    /// so subsequent `generate(prompt:maxTokens:)` calls skip re-prefilling matching prefix tokens.
+    func prewarmPromptPrefix(_ prefix: String) async
+
+    /// Optional token-level KV-cache reuse statistics from the most recent `generate(prompt:maxTokens:)` call.
+    var lastPromptPrefixCacheStats: (reusedTokens: Int, totalPromptTokens: Int)? { get async }
 }
 
 public extension InferenceBackend {
     var isSimulated: Bool { false }
     var backendDisplayName: String { modelTag }
+    func prewarmPromptPrefix(_ prefix: String) async {}
+    var lastPromptPrefixCacheStats: (reusedTokens: Int, totalPromptTokens: Int)? { nil }
 }
 

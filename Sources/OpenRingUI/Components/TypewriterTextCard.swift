@@ -168,7 +168,7 @@ public struct TypewriterTextCard: View {
     private var performanceIndicatorStrip: some View {
         if let metrics = performanceMetrics {
             let statusColor = metrics.meetsLatencyTarget ? Theme.optimal : Theme.strain
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     Circle()
                         .fill(statusColor)
@@ -178,6 +178,23 @@ public struct TypewriterTextCard: View {
                         .font(.caption2)
                         .fontWeight(.semibold)
                         .foregroundColor(statusColor)
+
+                    Text(String(format: "· %.2fs", metrics.totalDurationSeconds))
+                        .font(.caption2)
+                        .fontWeight(.medium)
+                        .monospacedDigit()
+                        .foregroundColor(.secondary)
+
+                    if metrics.wasPreloaded && metrics.modelLoadSeconds < 0.005 {
+                        Text("Warm")
+                            .font(.caption2)
+                            .fontWeight(.semibold)
+                            .foregroundColor(Theme.optimal)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Theme.optimal.opacity(0.14))
+                            .clipShape(Capsule())
+                    }
 
                     Spacer(minLength: 4)
 
@@ -197,14 +214,42 @@ public struct TypewriterTextCard: View {
                     }
                 }
 
-                let telemetrySummary: String = {
+                // Step-by-step latency breakdown: Load -> Prefill -> Decode
+                HStack(spacing: 6) {
+                    performanceStepTile(
+                        title: "Load",
+                        value: (metrics.wasPreloaded && metrics.modelLoadSeconds < 0.005)
+                            ? "Warm"
+                            : String(format: "%.2fs", metrics.modelLoadSeconds),
+                        detail: metrics.isSimulated
+                            ? "Simulated"
+                            : (metrics.wasPreloaded ? "Preloaded" : "Cold start")
+                    )
+
+                    performanceStepTile(
+                        title: "Prefill",
+                        value: String(format: "%.2fs", metrics.prefillSeconds),
+                        detail: (metrics.cachedPrefixTokens > 0 && metrics.totalPromptTokens > 0)
+                            ? "KV \(metrics.cachedPrefixTokens)/\(metrics.totalPromptTokens)"
+                            : "Prompt"
+                    )
+
+                    performanceStepTile(
+                        title: "Decode",
+                        value: String(format: "%.2fs", metrics.decodeSeconds),
+                        detail: String(format: "%.1f tok/s", metrics.decodeTokensPerSecond)
+                    )
+                }
+
+                let footerSummary: String = {
+                    let base = "\(metrics.tokensGenerated) tok · Peak \(metrics.peakMemoryFormatted)"
                     if let postUnload = metrics.postUnloadMemoryFormatted {
-                        return "\(metrics.summaryText) · Unloaded \(postUnload)"
+                        return "\(base) · Unloaded \(postUnload)"
                     }
-                    return metrics.summaryText
+                    return base
                 }()
 
-                Text(telemetrySummary)
+                Text(footerSummary)
                     .font(.caption2)
                     .monospacedDigit()
                     .foregroundColor(.secondary)
@@ -238,6 +283,33 @@ public struct TypewriterTextCard: View {
                 Spacer(minLength: 0)
             }
         }
+    }
+
+    private func performanceStepTile(title: String, value: String, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.caption2)
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+            Text(value)
+                .font(.caption)
+                .fontWeight(.semibold)
+                .monospacedDigit()
+                .foregroundColor(.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+            Text(detail)
+                .font(.caption2)
+                .monospacedDigit()
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(Theme.background.opacity(0.75))
+        .cornerRadius(8)
     }
 
     // MARK: - Section Rendering

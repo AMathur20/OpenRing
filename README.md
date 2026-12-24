@@ -5,7 +5,7 @@
 OpenRing restores device sovereignty by establishing an offline BLE bridge directly between your Oura Ring’s flash memory and your iPhone. It bypasses cloud accounts and recurring subscription paywalls — running natively in Swift 6 & SwiftUI with local SQLite WAL persistence, deterministic digital signal processing (DSP), and real on-device Metal GPU Edge AI coaching with zero biometric egress.
 
 > [!NOTE]
-> **Current Release ([`v0.7.5`](https://github.com/AMathur20/OpenRing/releases/tag/v0.7.5) / `0.7.5`, build `14`):** Adds **Sleep & Readiness Firmware Calibration & UI Polish** (`DEC-030`) on top of [`v0.7`](docs/releases/RELEASE_v0.7.md) — exact Gen 3 Ring Burst `0x58`/`0x4C` Sleep Score & 7-contributor parity (`MAE = 0.17 pts`, 5/5 exact matches), recalibrated morning `Raw Sensors` fallback curves (`MAE = 3.0 pts`), SQLite `v8_sleep_firmware_calibration` raw 30-second `0x5A`/`0x72`/`0x6A` fidelity, `0x80` nocturnal `lowestHR` isolation (`rawReprocessVersion = 9`), **Sleep Firmware Audit (.txt)** export, reusable graphical mini-calendar `DateNavigationHeader` across Readiness/Sleep/Recovery, and aligned `+1 day` X-axis padding across all 4 Readiness trend charts — with **199 Swift Testing tests (`78/10/52/21/38`) + 58 `TestRunner` tests** (0 warnings). **No `.gguf` download is required to build or run.** See [`docs/releases/RELEASE_v0.7.5.md`](docs/releases/RELEASE_v0.7.5.md).
+> **Current Release ([`v0.7.6`](https://github.com/AMathur20/OpenRing/releases/tag/v0.7.6) / `0.7.6`, build `15`):** Adds **Edge AI Latency Optimization & Step-by-Step Telemetry** (`DEC-031`) on top of [`v0.7.5`](docs/releases/RELEASE_v0.7.5.md) — conditional morning launch/sync model preload + system-prompt KV-cache pre-warm (only when today has no overnight data yet), token-level KV prefix reuse (`llama_memory_seq_rm`), compact `PromptBuilder` format + explicit Metal Flash Attention (`LLAMA_FLASH_ATTN_TYPE_ENABLED`) & `n_ctx = 1024` (cutting `Qwen3-4B` synthesis latency **`13.14s` → `6.48s`** and Peak RAM **`474.7 MB` → `329.1 MB`**), and a 3-step **Load · Prefill · Decode** telemetry strip with `KV X/Y` & `Warm` badge — with **202 Swift Testing tests (`78/10/52/24/38`) + 58 `TestRunner` tests** (0 warnings). **No `.gguf` download is required to build or run.** See [`docs/releases/RELEASE_v0.7.6.md`](docs/releases/RELEASE_v0.7.6.md).
 
 ---
 
@@ -23,7 +23,7 @@ OpenRing restores device sovereignty by establishing an offline BLE bridge direc
 | Milestone | Status | Focus |
 | :--- | :--- | :--- |
 | **`v0.1` – `v0.6`** | Completed | Core BLE/Crypto, Gen 3 fast sync, SQLite WAL `v1`–`v6`, `0x5A`+`0x76` hypnograms, `DEC-024` scoring, Phase 6B `llama.cpp` (`b13556`) Metal GPU + Qwen3-1.7B/4B + `increased-memory-limit`, morning-to-burst alignment, `0x6A` respiratory rate, live `0x0D` charging & stale-coaching detection |
-| **`v0.7` – `v0.7.5`** | **Current Release** | Daily Steps Counter (`v0.7`, `0x50` active-pair, `v7_activity_steps`, `DailyStepsCard`, Distance `mi`/`km`, Recovery activity load) + Sleep & Readiness Firmware Calibration (`v0.7.5`, `0x58`/`0x4C` exact parity, `v8` raw 30s metrics, `0x80` nocturnal HR isolation, Sleep Audit export, graphical mini-calendar picker & aligned Readiness charts) |
+| **`v0.7` – `v0.7.6`** | **Current Release** | Daily Steps Counter (`v0.7`), Sleep & Readiness Firmware Calibration + Mini Calendar (`v0.7.5`, `DEC-030`), and Edge AI Latency Optimization (`v0.7.6`, `DEC-031`: conditional morning preload, KV-cache prefix reuse, compact prompt, Flash Attention + `n_ctx=1024`, 3-step telemetry strip) |
 | **`v0.8` – `v0.9`** | Planned *(Next)* | 5th Tab: Workout Tracking (`v0.8`, `0x22` live HR zones) → Remaining Gen 3 `.raw` Decoders, Overnight SpO2 & Daytime Stress (`v0.9`) |
 | **`v1.0`** | Planned | Background `willRestoreState` BLE sync, native `completeUnlessOpen` SQLite encryption, `AppIcon` & sideload release |
 | **`v2.0` / `v3.0`** | Future | Opt-in model updater, custom GGUF import, App Store, iPad/macOS & Android (`v2.0`); opt-in Write to Apple Health & Oura Ring Gen 4/5 support (`v3.0`) |
@@ -36,7 +36,7 @@ See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the full milestone tracker and rele
 
 ### Prerequisites
 * macOS 14.0+ with Swift 6.0+ (Xcode 16+ / Swift `6.1.2` or Xcode 27.3 / Swift `6.4.4`)
-* **No `.gguf` model download required** to build or launch `v0.7.5` (download Qwen3 anytime inside **Settings → Edge AI Engine**).
+* **No `.gguf` model download required** to build or launch `v0.7.6` (download Qwen3 anytime inside **Settings → Edge AI Engine**).
 
 ### Run on iPhone (Xcode)
 1. Open [`OpenRing.xcodeproj`](OpenRing.xcodeproj) in Xcode *(SwiftPM resolves the official `llama.xcframework` `b13556` `ios-arm64` + `macos-arm64_x86_64` binary automatically)*.
@@ -53,11 +53,11 @@ For full dual-toolchain CLI verification, the 58-test standalone `TestRunner`, `
 
 ## Documentation
 
-* [**`docs/releases/RELEASE_v0.7.5.md`**](docs/releases/RELEASE_v0.7.5.md) — Current `v0.7.5` release notes *(earlier releases incl. [`RELEASE_v0.7.md`](docs/releases/RELEASE_v0.7.md) and [`RELEASE_v0.6.md`](docs/releases/RELEASE_v0.6.md) in [`docs/releases/`](docs/releases))*
-* [**`docs/ROADMAP.md`**](docs/ROADMAP.md) — Live `v0.7.5 → v0.8 → v0.9 → v1.0 → v2.0 → v3.0` milestone tracker
-* [**`docs/TESTING.md`**](docs/TESTING.md) — Automated test suites (`199 + 58`), `MockRunner`, local verification, and physical iPhone + Gen 3 pairing runbook
+* [**`docs/releases/RELEASE_v0.7.6.md`**](docs/releases/RELEASE_v0.7.6.md) — Current `v0.7.6` release notes *(earlier releases incl. [`RELEASE_v0.7.5.md`](docs/releases/RELEASE_v0.7.5.md) and [`RELEASE_v0.7.md`](docs/releases/RELEASE_v0.7.md) in [`docs/releases/`](docs/releases))*
+* [**`docs/ROADMAP.md`**](docs/ROADMAP.md) — Live `v0.7.6 → v0.8 → v0.9 → v1.0 → v2.0 → v3.0` milestone tracker
+* [**`docs/TESTING.md`**](docs/TESTING.md) — Automated test suites (`202 + 58`), `MockRunner`, local verification, and physical iPhone + Gen 3 pairing runbook
 * [**`docs/Math_Logic.md`**](docs/Math_Logic.md) — Shipped `DEC-030` / `DEC-024` / `DEC-026` scoring formulas (`0x58`/`0x4C` parity, `0x6A` respiratory rate) & legacy reference
-* [**`docs/Decisions Log.md`**](docs/Decisions%20Log.md) — Architecture Decision Records (`DEC-001` – `DEC-030`)
+* [**`docs/Decisions Log.md`**](docs/Decisions%20Log.md) — Architecture Decision Records (`DEC-001` – `DEC-031`)
 * [**`docs/Implementation Plan.md`**](docs/Implementation%20Plan.md) — Detailed phased execution plan and completed tracks through `v0.5.5`
 * [**`docs/OpenRing App Engineering Docs.md`**](docs/OpenRing%20App%20Engineering%20Docs.md) — Unified PRD, Technical Design Document, and Gen 3 BLE tag catalog
 

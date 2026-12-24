@@ -120,13 +120,24 @@ private enum LlamaBackendGlobalInit {
     }
 }
 
-/// Owns raw C pointers for `llama_model` and `llama_context`.
+/// Owns raw C pointers for `llama_model` and `llama_context`, plus KV-cache prefix tracking.
 /// Invariant: All reads, writes, and frees MUST execute exclusively on `LlamaCppBackend.runtimeQueue`.
 private final class LlamaRuntimeHandles: @unchecked Sendable {
     var model: OpaquePointer?
     var context: OpaquePointer?
+    /// Exact token IDs currently resident at positions `[0 ..< cachedPrefixTokens.count]` in sequence 0's KV cache.
+    var cachedPrefixTokens: [llama_token] = []
+    var lastReusedPrefixTokenCount: Int = 0
+    var lastPromptTokenCount: Int = 0
+
+    func clearPrefixCache() {
+        cachedPrefixTokens.removeAll(keepingCapacity: false)
+    }
 
     func freeAll() {
+        cachedPrefixTokens.removeAll(keepingCapacity: false)
+        lastReusedPrefixTokenCount = 0
+        lastPromptTokenCount = 0
         if let ctx = context {
             llama_free(ctx)
             context = nil
@@ -136,6 +147,61 @@ private final class LlamaRuntimeHandles: @unchecked Sendable {
             model = nil
         }
     }
+}
+
+/// Tokenizes `text` using the active `llama_vocab` with `parse_special = true`.
+private func tokenizeLlamaPrompt(_ text: String, vocab: OpaquePointer) -> [llama_token] {
+    let utf8Bytes = Array(text.utf8)
+    let requiredCount = utf8Bytes.withUnsafeBufferPointer { buf -> Int32 in
+        guard let base = buf.baseAddress else { return 0 }
+        return base.withMemoryRebound(to: CChar.self, capacity: buf.count) { cStr in
+            llama_tokenize(vocab, cStr, Int32(buf.count), nil, 0, false, true)
+        }
+    }
+    let tokenCapacity = max(1, Int(abs(requiredCount)) + 16)
+    var rawTokens = [llama_token](repeating: 0, count: tokenCapacity)
+    let tokenizedCount = utf8Bytes.withUnsafeBufferPointer { buf -> Int32 in
+        guard let base = buf.baseAddress else { return 0 }
+        return base.withMemoryRebound(to: CChar.self, capacity: buf.count) { cStr in
+            rawTokens.withUnsafeMutableBufferPointer { tokBuf in
+                llama_tokenize(
+                    vocab,
+                    cStr,
+                    Int32(buf.count),
+                    tokBuf.baseAddress,
+                    Int32(tokBuf.count),
+                    false,
+                    true
+                )
+            }
+        }
+    }
+    guard tokenizedCount > 0 else { return [] }
+    return Array(rawTokens.prefix(Int(tokenizedCount)))
+}
+
+/// Computes the longest shared token prefix length between a cached KV prefix and a new prompt,
+/// leaving at least 1 trailing prompt token uncached so logits are always computed for generation.
+internal func reusablePrefixTokenCount<T: Equatable>(cached: [T], prompt: [T]) -> Int {
+    guard !cached.isEmpty, prompt.count > 1 else { return 0 }
+    let limit = min(cached.count, prompt.count - 1)
+    var matched = 0
+    while matched < limit && cached[matched] == prompt[matched] {
+        matched += 1
+    }
+    return matched
+}
+#else
+/// Computes the longest shared token prefix length between a cached KV prefix and a new prompt,
+/// leaving at least 1 trailing prompt token uncached so logits are always computed for generation.
+internal func reusablePrefixTokenCount<T: Equatable>(cached: [T], prompt: [T]) -> Int {
+    guard !cached.isEmpty, prompt.count > 1 else { return 0 }
+    let limit = min(cached.count, prompt.count - 1)
+    var matched = 0
+    while matched < limit && cached[matched] == prompt[matched] {
+        matched += 1
+    }
+    return matched
 }
 #endif
 
@@ -184,7 +250,7 @@ public actor LlamaCppBackend: InferenceBackend {
     public init(
         modelTag: String = EdgeModelCatalog.qwen3Standard.modelTag,
         backendDisplayName: String? = nil,
-        contextLength: UInt32 = 2048,
+        contextLength: UInt32 = 1024,
         batchSize: UInt32 = 512,
         gpuLayers: Int32 = 99
     ) {
@@ -273,6 +339,7 @@ public actor LlamaCppBackend: InferenceBackend {
                 ctxParams.n_ctx = nCtx
                 ctxParams.n_batch = nBatch
                 ctxParams.n_ubatch = nBatch
+                ctxParams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED
                 let threadCount = Int32(max(1, min(6, ProcessInfo.processInfo.activeProcessorCount - 1)))
                 ctxParams.n_threads = threadCount
                 ctxParams.n_threads_batch = threadCount
@@ -313,6 +380,106 @@ public actor LlamaCppBackend: InferenceBackend {
         #endif
     }
 
+    /// Pre-evaluates a static prompt prefix (system prompt + biometric table header) into sequence 0's KV cache.
+    /// Subsequent `generate(prompt:maxTokens:)` calls reuse all matching prefix tokens without re-prefilling them.
+    public func prewarmPromptPrefix(_ prefix: String) async {
+        guard isLoaded, !prefix.isEmpty else { return }
+
+        #if canImport(llama)
+        activeCancelFlag?.cancel()
+        let cancelFlag = LlamaCancelFlag()
+        self.activeCancelFlag = cancelFlag
+
+        let box = self.handles
+        let queue = self.runtimeQueue
+
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async {
+                defer { continuation.resume() }
+
+                guard !cancelFlag.isCancelled,
+                      let model = box.model,
+                      let ctx = box.context,
+                      let vocab = llama_model_get_vocab(model),
+                      let memory = llama_get_memory(ctx) else {
+                    return
+                }
+
+                let nCtx = Int(max(64, llama_n_ctx(ctx)))
+                let nBatch = Int(max(1, llama_n_batch(ctx)))
+                let prefixTokens = tokenizeLlamaPrompt(prefix, vocab: vocab)
+                guard !prefixTokens.isEmpty, prefixTokens.count < nCtx - 64 else { return }
+
+                // Skip redundant prewarm if the exact prefix is already resident in KV memory
+                if box.cachedPrefixTokens.count >= prefixTokens.count,
+                   Array(box.cachedPrefixTokens.prefix(prefixTokens.count)) == prefixTokens,
+                   llama_memory_seq_pos_min(memory, 0) == 0,
+                   llama_memory_seq_pos_max(memory, 0) >= llama_pos(prefixTokens.count - 1) {
+                    return
+                }
+
+                llama_memory_clear(memory, true)
+                box.clearPrefixCache()
+
+                guard let batch = llama_batch_ext_init(ctx) else { return }
+                defer { llama_batch_ext_free(batch) }
+
+                var currentPosition: llama_pos = 0
+                var offset = 0
+                while offset < prefixTokens.count {
+                    if cancelFlag.isCancelled {
+                        llama_memory_clear(memory, true)
+                        box.clearPrefixCache()
+                        return
+                    }
+                    llama_batch_ext_clear(batch)
+                    let chunkEnd = min(offset + nBatch, prefixTokens.count)
+                    for i in offset..<chunkEnd {
+                        let idx = llama_batch_ext_add_token(batch, 0, prefixTokens[i])
+                        if idx < 0 {
+                            llama_memory_clear(memory, true)
+                            box.clearPrefixCache()
+                            return
+                        }
+                        var pos = currentPosition
+                        _ = llama_batch_ext_set_pos(batch, idx, &pos)
+                        _ = llama_batch_ext_set_output_logits(batch, idx, false)
+                        currentPosition += 1
+                    }
+                    if llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0 {
+                        llama_memory_clear(memory, true)
+                        box.clearPrefixCache()
+                        return
+                    }
+                    offset = chunkEnd
+                }
+
+                box.cachedPrefixTokens = prefixTokens
+            }
+        }
+        #endif
+    }
+
+    public var lastPromptPrefixCacheStats: (reusedTokens: Int, totalPromptTokens: Int)? {
+        get async {
+            #if canImport(llama)
+            let box = self.handles
+            let queue = self.runtimeQueue
+            return await withCheckedContinuation { continuation in
+                queue.async {
+                    guard box.lastPromptTokenCount > 0 else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    continuation.resume(returning: (box.lastReusedPrefixTokenCount, box.lastPromptTokenCount))
+                }
+            }
+            #else
+            return nil
+            #endif
+        }
+    }
+
     public func generate(prompt: String, maxTokens: Int = 256) async throws -> AsyncStream<String> {
         guard isLoaded, let path = self.modelPath else {
             throw InferenceError.modelNotLoaded
@@ -346,61 +513,63 @@ public actor LlamaCppBackend: InferenceBackend {
                     return
                 }
 
-                // Clear KV cache / memory state prior to each independent synthesis prompt
-                if let memory = llama_get_memory(ctx) {
-                    llama_memory_clear(memory, true)
-                }
-
                 // Tokenize prompt (parse_special=true so ChatML / Llama-3 special tokens map to control IDs)
-                let utf8Bytes = Array(prompt.utf8)
-                let requiredCount = utf8Bytes.withUnsafeBufferPointer { buf -> Int32 in
-                    guard let base = buf.baseAddress else { return 0 }
-                    return base.withMemoryRebound(to: CChar.self, capacity: buf.count) { cStr in
-                        llama_tokenize(vocab, cStr, Int32(buf.count), nil, 0, false, true)
-                    }
-                }
-                let tokenCapacity = max(1, Int(abs(requiredCount)) + 16)
-                var rawTokens = [llama_token](repeating: 0, count: tokenCapacity)
-                let tokenizedCount = utf8Bytes.withUnsafeBufferPointer { buf -> Int32 in
-                    guard let base = buf.baseAddress else { return 0 }
-                    return base.withMemoryRebound(to: CChar.self, capacity: buf.count) { cStr in
-                        rawTokens.withUnsafeMutableBufferPointer { tokBuf in
-                            llama_tokenize(
-                                vocab,
-                                cStr,
-                                Int32(buf.count),
-                                tokBuf.baseAddress,
-                                Int32(tokBuf.count),
-                                false,
-                                true
-                            )
-                        }
-                    }
-                }
-                guard tokenizedCount > 0 else { return }
+                var promptTokens = tokenizeLlamaPrompt(prompt, vocab: vocab)
+                guard !promptTokens.isEmpty else { return }
 
                 let nCtx = Int(max(64, llama_n_ctx(ctx)))
                 let nBatch = Int(max(1, llama_n_batch(ctx)))
-                var promptTokens = Array(rawTokens.prefix(Int(tokenizedCount)))
                 let maxPromptTokens = max(1, nCtx - min(effectiveMaxTokens, nCtx / 2) - 8)
                 if promptTokens.count > maxPromptTokens {
                     promptTokens = Array(promptTokens.suffix(maxPromptTokens))
                 }
 
+                // Reuse any matching KV-cache prefix (e.g. pre-warmed system prompt + table header)
+                var reusedPrefixCount = 0
+                if let memory = llama_get_memory(ctx) {
+                    let candidateReuse = reusablePrefixTokenCount(
+                        cached: box.cachedPrefixTokens,
+                        prompt: promptTokens
+                    )
+                    if candidateReuse > 0,
+                       llama_memory_seq_pos_min(memory, 0) == 0,
+                       llama_memory_seq_pos_max(memory, 0) >= llama_pos(candidateReuse - 1),
+                       llama_memory_seq_rm(memory, 0, llama_pos(candidateReuse), -1) {
+                        reusedPrefixCount = candidateReuse
+                    } else {
+                        llama_memory_clear(memory, true)
+                        box.clearPrefixCache()
+                    }
+                } else {
+                    box.clearPrefixCache()
+                }
+
+                box.lastReusedPrefixTokenCount = reusedPrefixCount
+                box.lastPromptTokenCount = promptTokens.count
+
                 // Allocate extended batch (b13556 non-deprecated API)
                 guard let batch = llama_batch_ext_init(ctx) else { return }
                 defer { llama_batch_ext_free(batch) }
 
-                // Prompt prefill in n_batch chunks
-                var currentPosition: llama_pos = 0
-                var offset = 0
+                // Prompt prefill in n_batch chunks starting right after the reused KV prefix
+                var currentPosition: llama_pos = llama_pos(reusedPrefixCount)
+                var offset = reusedPrefixCount
                 while offset < promptTokens.count {
-                    if cancelFlag.isCancelled { return }
+                    if cancelFlag.isCancelled {
+                        box.cachedPrefixTokens = Array(promptTokens.prefix(Int(currentPosition)))
+                        return
+                    }
                     llama_batch_ext_clear(batch)
                     let chunkEnd = min(offset + nBatch, promptTokens.count)
                     for i in offset..<chunkEnd {
                         let idx = llama_batch_ext_add_token(batch, 0, promptTokens[i])
-                        if idx < 0 { return }
+                        if idx < 0 {
+                            if let memory = llama_get_memory(ctx) {
+                                llama_memory_clear(memory, true)
+                            }
+                            box.clearPrefixCache()
+                            return
+                        }
                         var pos = currentPosition
                         _ = llama_batch_ext_set_pos(batch, idx, &pos)
                         let isLastPromptToken = (i == promptTokens.count - 1)
@@ -408,10 +577,17 @@ public actor LlamaCppBackend: InferenceBackend {
                         currentPosition += 1
                     }
                     if llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0 {
+                        if let memory = llama_get_memory(ctx) {
+                            llama_memory_clear(memory, true)
+                        }
+                        box.clearPrefixCache()
                         return
                     }
                     offset = chunkEnd
                 }
+
+                // All prompt tokens [0 ..< promptTokens.count] are now resident in sequence 0's KV cache
+                box.cachedPrefixTokens = promptTokens
 
                 // Configure Qwen3 non-thinking sampler chain (top_k=40, top_p=0.9, min_p=0.05, temp=0.6)
                 var samplerChainParams = llama_sampler_chain_default_params()

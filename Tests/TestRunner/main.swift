@@ -1194,8 +1194,8 @@ func runAllTests() async {
         try expect(prompt.hasPrefix("<|im_start|>system"), "Default prompt must start with Qwen3 ChatML system header")
         try expect(prompt.contains("/no_think"), "Default Qwen3 prompt must enforce /no_think mode")
         try expect(prompt.contains("<|im_start|>assistant\n<think>\n\n</think>"), "Default Qwen3 prompt must pre-close empty think block for assistant generation")
-        try expect(prompt.contains("| Resting Heart Rate (RHR) | 58 bpm | 52 bpm | Elevated (+6 bpm) |"))
-        try expect(prompt.contains("| Sleep Efficiency | 88.0% | 85% (Target) | Optimal (+3.0%) |"))
+        try expect(prompt.contains("RHR: 58 bpm (base 52, Elevated +6)"))
+        try expect(prompt.contains("Efficiency 88.0% (Optimal +3.0%)"))
         try expect(prompt.contains("Suppressed"), "HRV should be labeled as suppressed")
         try expect(prompt.contains("Elevated (Strain)"), "Thermal deviation >= +0.50 should indicate strain")
 

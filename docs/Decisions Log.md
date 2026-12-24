@@ -541,3 +541,23 @@ This document records all key architectural, technical, product, and regulatory 
 * **Consequences:** Eliminates `+18` to `+26 pt` Sleep Score inflation and `0x80`-induced nocturnal RHR distortion automatically via `v8_sleep_firmware_calibration` + `rawReprocessVersion = 9`; see updated formulas in [`Math_Logic.md`](Math_Logic.md).
 
 
+
+
+### DEC-031: Edge AI Latency Optimization (Conditional Morning Preload, System-Prompt KV-Cache Reuse, Compact Prompt & Metal Flash Attention)
+* **Date:** 2026-12-24 (`v0.7.6`, app `0.7.6`, build `15`)
+* **Status:** Accepted & Implemented
+* **Context:** Physical-device profiling of `Qwen3-4B-Q4_K_M` on iPhone showed `13.14s` cold synthesis latency (`TTFT 7.44s`, `Decode 5.70s` @ `18.1 tok/s`, `Peak 474.7 MB`). Breaking cold TTFT apart revealed three addressable overheads: (~4.0s cold GGUF mmap + Metal init on button tap, ~1.0s re-prefilling the static system prompt from scratch on every run due to full `llama_memory_clear`, and ~457 dynamic tokens of verbose 4-column Markdown table pipes/targets running in a `2048`-token context without explicit Flash Attention). Meanwhile, preloading a 2.5 GB model on *every* daytime app open would waste RAM and battery once today's overnight data is already synced.
+* **Decision:**
+  1. **Conditional Morning Launch/Sync Preload ([`LLMInferenceService.swift`](../Sources/OpenRingAI/Service/LLMInferenceService.swift), [`OpenRingApp.swift`](../Sources/OpenRingApp/OpenRingApp.swift)):**
+     * Add `preloadModelIfAwaitingOvernightData(forDate:)` triggered asynchronously on launch and foreground resume alongside BLE reconnect/auto-sync.
+     * Preloads **only** when today (`yyyy-MM-dd` local) has **neither** a `DailyEvaluationRecord` **nor** a `SleepEpisodeRecord`, is strictly foreground-only (`DEC-007`), coalesces if the user taps Synthesize mid-preload, cancels/unloads cleanly on background or model switch, and backs off after `didReceiveMemoryWarning` until model reconfiguration.
+  2. **System-Prompt KV-Cache Pre-Warm & Prefix Reuse ([`LlamaCppBackend.swift`](../Sources/OpenRingAI/Backend/LlamaCppBackend.swift), [`InferenceBackend.swift`](../Sources/OpenRingAI/Backend/InferenceBackend.swift), [`PromptBuilder.swift`](../Sources/OpenRingAI/Prompt/PromptBuilder.swift)):**
+     * Add `PromptBuilder.systemPromptPrefix(format:)` and `InferenceBackend.prewarmPromptPrefix(_:)` + `lastPromptPrefixCacheStats`.
+     * During morning preload, `LlamaCppBackend` pre-evaluates `systemPromptPrefix` into sequence 0's KV cache on `runtimeQueue`; on subsequent `generate()` calls, `reusablePrefixTokenCount(cached:prompt:)` matches the longest shared token prefix (leaving at least 1 trailing token for logits), validates `llama_memory_seq_pos_min`/`max`, trims only suffix tokens via `llama_memory_seq_rm(memory, 0, reused, -1)`, and prefills only the uncached suffix (falling back safely to `llama_memory_clear` on mismatch/error).
+  3. **Compact Prompt Format & Explicit Metal Flash Attention (`n_ctx = 1024`):**
+     * Move static physiological target thresholds into the KV-cached `systemPrompt` and format `buildBiometricStatusTable(...)` as concise `Key: Value` lines carrying identical metrics, pre-night EMA baselines, deltas, and daily activity load.
+     * Explicitly enable `ctxParams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED` and reduce default `contextLength` from `2048` → `1024` in `LlamaCppBackend`.
+  4. **Step-by-Step Recovery Telemetry ([`InferencePerformanceMetrics.swift`](../Sources/OpenRingAI/Model/InferencePerformanceMetrics.swift), [`TypewriterTextCard.swift`](../Sources/OpenRingUI/Components/TypewriterTextCard.swift)):**
+     * Measure and surface `modelLoadSeconds`, `prefillSeconds`, `decodeSeconds`, `wasPreloaded`, `decodeTokensPerSecond`, `cachedPrefixTokens`, and `totalPromptTokens` as 3 step tiles (**Load · Prefill · Decode**) with a `Warm` pill and `KV X/Y` indicator.
+* **Rationale:** Eliminates cold model load and static prompt prefill off the user-tap critical path without degrading daytime RAM usage or changing 4B model quality, while exposing transparent step-level telemetry to distinguish prefill overhead from the physical memory-bandwidth decode ceiling.
+* **Consequences:** Physical iPhone testing on `Qwen3-4B-Q4_K_M` confirmed total latency dropped **`13.14s` → `6.48s`** (2.0× faster), warm same-day prefill dropped to **`0.07s`** (`KV 521/522`), decode stayed at the hardware ceiling (`18.5 tok/s`), and Peak RSS dropped **`474.7 MB` → `329.1 MB`** (`-31%`).

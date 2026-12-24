@@ -1,10 +1,10 @@
-# OpenRing Roadmap: `v0.7.5` → `v0.8` / `v0.9` → `v1.0` (and `v2.0` / `v3.0`)
+# OpenRing Roadmap: `v0.7.6` → `v0.8` / `v0.9` → `v1.0` (and `v2.0` / `v3.0`)
 
-This roadmap synthesizes every requirement, bug, architectural gap, and release gate across `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`/`OpenRingApp`, `OpenRing.xcodeproj`, and the project docs ([`Implementation Plan.md`](Implementation%20Plan.md), [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md), [`Decisions Log.md`](Decisions%20Log.md), [`RELEASE_v0.7.5.md`](releases/RELEASE_v0.7.5.md), [`RELEASE_v0.7.md`](releases/RELEASE_v0.7.md), [`RELEASE_v0.6.md`](releases/RELEASE_v0.6.md)).
+This roadmap synthesizes every requirement, bug, architectural gap, and release gate across `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`/`OpenRingApp`, `OpenRing.xcodeproj`, and the project docs ([`Implementation Plan.md`](Implementation%20Plan.md), [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md), [`Decisions Log.md`](Decisions%20Log.md), [`RELEASE_v0.7.6.md`](releases/RELEASE_v0.7.6.md), [`RELEASE_v0.7.5.md`](releases/RELEASE_v0.7.5.md), [`RELEASE_v0.7.md`](releases/RELEASE_v0.7.md), [`RELEASE_v0.6.md`](releases/RELEASE_v0.6.md)).
 
 > [!TIP]
-> **Current Release (`v0.7.5` / `0.7.5`, build `14`) & Next Up (`v0.8` Workouts → `v0.9` SpO2/Stress/Gen 3 Decoders → `v1.0` Production Sideload Release):**
-> **[`v0.7.5`](releases/RELEASE_v0.7.5.md)** (`DEC-030`, built on shipped [`v0.7`](releases/RELEASE_v0.7.md) `43d538e`) delivers **Sleep & Readiness Firmware Calibration & UI Polish**: exact Gen 3 Ring Burst `0x58`/`0x4C` Sleep Score & 7-contributor parity (`MAE = 0.17 pts`, 5/5 exact matches `79, 75, 72, 63, 76`), recalibrated morning `Raw Sensors` fallback curves (`MAE = 3.0 pts`, `35/10/10/10/10/15/10` weights), additive SQLite `v8_sleep_firmware_calibration` persisting raw 30-second `0x5A` latency/wake transitions & `0x72`/`0x6A` motion burst ratios, `0x80` nocturnal `lowestHR` isolation (`rawReprocessVersion = 9`), read-only **Sleep Firmware Audit (.txt)** export, reusable graphical mini-calendar [`DateNavigationHeader`](../Sources/OpenRingUI/Components/DateNavigationHeader.swift) across Readiness/Sleep/Recovery, and aligned `+1 day` X-axis padding across all 4 Readiness trend charts — with **199 Swift Testing tests across 9 suites (`78/10/52/21/38`)** + **58 `TestRunner` tests** (0 errors, 0 warnings on Swift `6.1.2` & `6.4.4`). **Next up:** **`v0.8`** (5th Tab — Workout Tracking via `0x22`) → **`v0.9`** (Remaining Gen 3 `.raw` Decoders, Overnight SpO2 & Daytime Stress) → **`v1.0`** (Production Sideload Release).
+> **Current Release (`v0.7.6` / `0.7.6`, build `15`) & Next Up (`v0.8` Workouts → `v0.9` SpO2/Stress/Gen 3 Decoders → `v1.0` Production Sideload Release):**
+> **[`v0.7.6`](releases/RELEASE_v0.7.6.md)** (`DEC-031`, built on shipped [`v0.7.5`](releases/RELEASE_v0.7.5.md) `1432140`) delivers **Edge AI Latency Optimization & Step-by-Step Telemetry**: conditional morning launch/sync model preload + system-prompt KV-cache pre-warm (only when today has no overnight data yet, foreground-only with memory-warning & background guards), token-level KV prefix reuse (`llama_memory_seq_rm`), compact `PromptBuilder` format + explicit Metal Flash Attention (`LLAMA_FLASH_ATTN_TYPE_ENABLED`) & `n_ctx = 1024` (cutting `Qwen3-4B` latency **`13.14s` → `6.48s`** and Peak RAM **`474.7 MB` → `329.1 MB`**), and a 3-step **Load · Prefill · Decode** telemetry strip with `KV X/Y` & `Warm` badge — with **202 Swift Testing tests across 9 suites (`78/10/52/24/38`)** + **58 `TestRunner` tests** (0 errors, 0 warnings on Swift `6.1.2` & `6.4.4`). **Next up:** **`v0.8`** (5th Tab — Workout Tracking via `0x22`) → **`v0.9`** (Remaining Gen 3 `.raw` Decoders, Overnight SpO2 & Daytime Stress) → **`v1.0`** (Production Sideload Release).
 
 ---
 
@@ -12,9 +12,9 @@ This roadmap synthesizes every requirement, bug, architectural gap, and release 
 
 ```mermaid
 flowchart LR
-    V06["v0.6 Alignment, AI Memory & UI Polish (ebcab70)"] --> V07["v0.7 Daily Steps Counter (43d538e)"]
-    V07 --> V075["v0.7.5 Sleep Calibration & Mini Calendar (Current)"]
-    V075 --> V08["v0.8 5th Tab: Workout Tracking (Next)"]
+    V07["v0.7 Daily Steps Counter (43d538e)"] --> V075["v0.7.5 Sleep Calibration & Mini Calendar (1432140)"]
+    V075 --> V076["v0.7.6 Edge AI Preload, KV Cache & Flash Attn (Current)"]
+    V076 --> V08["v0.8 5th Tab: Workout Tracking (Next)"]
     V08 --> V09["v0.9 Gen 3 Decoders, SpO2 & Stress"]
     V09 --> V10["v1.0 Production Sideload Release"]
     V10 --> V20["v2.0 Model Updater & Platforms"]

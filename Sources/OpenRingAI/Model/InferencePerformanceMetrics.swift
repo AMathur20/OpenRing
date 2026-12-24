@@ -44,13 +44,19 @@ public enum ProcessMemorySampler {
     }
 }
 
-/// Live latency, throughput, and physical memory telemetry captured for an on-device Edge AI synthesis run.
+/// Live latency, step-by-step phase timings, throughput, and physical memory telemetry captured for an on-device Edge AI synthesis run.
 public struct InferencePerformanceMetrics: Sendable, Codable, Equatable {
     public let modelTag: String
     public let isSimulated: Bool
     public let baselineMemoryBytes: UInt64
     public let peakMemoryBytes: UInt64
     public let postUnloadMemoryBytes: UInt64?
+    public let modelLoadSeconds: Double
+    public let prefillSeconds: Double
+    public let decodeSeconds: Double
+    public let wasPreloaded: Bool
+    public let cachedPrefixTokens: Int
+    public let totalPromptTokens: Int
     public let timeToFirstTokenMs: Double
     public let totalDurationSeconds: Double
     public let tokensGenerated: Int
@@ -64,6 +70,12 @@ public struct InferencePerformanceMetrics: Sendable, Codable, Equatable {
         baselineMemoryBytes: UInt64,
         peakMemoryBytes: UInt64,
         postUnloadMemoryBytes: UInt64? = nil,
+        modelLoadSeconds: Double = 0.0,
+        prefillSeconds: Double = 0.0,
+        decodeSeconds: Double = 0.0,
+        wasPreloaded: Bool = false,
+        cachedPrefixTokens: Int = 0,
+        totalPromptTokens: Int = 0,
         timeToFirstTokenMs: Double,
         totalDurationSeconds: Double,
         tokensGenerated: Int,
@@ -76,6 +88,12 @@ public struct InferencePerformanceMetrics: Sendable, Codable, Equatable {
         self.baselineMemoryBytes = baselineMemoryBytes
         self.peakMemoryBytes = max(baselineMemoryBytes, peakMemoryBytes)
         self.postUnloadMemoryBytes = postUnloadMemoryBytes
+        self.modelLoadSeconds = max(0.0, modelLoadSeconds)
+        self.prefillSeconds = max(0.0, prefillSeconds)
+        self.decodeSeconds = max(0.0, decodeSeconds)
+        self.wasPreloaded = wasPreloaded
+        self.cachedPrefixTokens = max(0, cachedPrefixTokens)
+        self.totalPromptTokens = max(0, totalPromptTokens)
         self.timeToFirstTokenMs = max(0.0, timeToFirstTokenMs)
         self.totalDurationSeconds = max(0.0, totalDurationSeconds)
         self.tokensGenerated = max(0, tokensGenerated)
@@ -96,12 +114,29 @@ public struct InferencePerformanceMetrics: Sendable, Codable, Equatable {
         postUnloadMemoryBytes.map(ProcessMemorySampler.formattedBytes)
     }
 
+    /// True autoregressive decode throughput (`tokensGenerated / decodeSeconds`), excluding cold load and prompt prefill.
+    public var decodeTokensPerSecond: Double {
+        guard decodeSeconds > 0.0001 else { return tokensPerSecond }
+        return Double(tokensGenerated) / decodeSeconds
+    }
+
     public var summaryText: String {
-        String(
-            format: "%d tok · %.1f tok/s · TTFT %.0f ms · %.2fs · Peak %@",
+        let loadPart = (wasPreloaded && modelLoadSeconds < 0.005)
+            ? "Load Warm"
+            : String(format: "Load %.2fs", modelLoadSeconds)
+        let prefillPart: String
+        if cachedPrefixTokens > 0 && totalPromptTokens > 0 {
+            prefillPart = String(format: "Prefill %.2fs (KV %d/%d)", prefillSeconds, cachedPrefixTokens, totalPromptTokens)
+        } else {
+            prefillPart = String(format: "Prefill %.2fs", prefillSeconds)
+        }
+        return String(
+            format: "%@ · %@ · Decode %.2fs (%.1f tok/s) · %d tok · %.2fs total · Peak %@",
+            loadPart,
+            prefillPart,
+            decodeSeconds,
+            decodeTokensPerSecond,
             tokensGenerated,
-            tokensPerSecond,
-            timeToFirstTokenMs,
             totalDurationSeconds,
             peakMemoryFormatted
         )
@@ -115,6 +150,12 @@ public struct InferencePerformanceMetrics: Sendable, Codable, Equatable {
             baselineMemoryBytes: baselineMemoryBytes,
             peakMemoryBytes: peakMemoryBytes,
             postUnloadMemoryBytes: bytes,
+            modelLoadSeconds: modelLoadSeconds,
+            prefillSeconds: prefillSeconds,
+            decodeSeconds: decodeSeconds,
+            wasPreloaded: wasPreloaded,
+            cachedPrefixTokens: cachedPrefixTokens,
+            totalPromptTokens: totalPromptTokens,
             timeToFirstTokenMs: timeToFirstTokenMs,
             totalDurationSeconds: totalDurationSeconds,
             tokensGenerated: tokensGenerated,
