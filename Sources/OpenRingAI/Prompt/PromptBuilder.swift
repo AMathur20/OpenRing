@@ -37,7 +37,7 @@ public enum PromptBuilder {
     Structure your analysis into three concise sections separated by blank lines, placing each bold heading on its own line:
     1. Autonomic Load — start with **Autonomic Load** on its own line, then interpret resting heart rate and HRV relative to baseline.
     2. Sleep Architecture — start with **Sleep Architecture** on its own line, then assess deep, REM, and total duration against recovery needs.
-    3. Actionable Recovery Protocol — start with **Actionable Recovery Protocol** on its own line, then provide recommendations for training pacing and rest.
+    3. Actionable Recovery Protocol — start with **Actionable Recovery Protocol** on its own line, then provide recommendations for training pacing and rest, factoring in recent daily activity load when provided.
     Separate each section with a blank line (two newlines) and keep the total output under 140 words.
     """
     
@@ -51,12 +51,18 @@ public enum PromptBuilder {
         evaluation: DailyEvaluationRecord,
         episode: SleepEpisodeRecord?,
         priorEvaluation: DailyEvaluationRecord? = nil,
+        priorDayActivity: DailyActivitySummary? = nil,
+        todayActivity: DailyActivitySummary? = nil,
+        useMetricDistance: Bool = false,
         format: PromptFormat = .qwen3NoThink
     ) -> String {
         let table = buildBiometricStatusTable(
             evaluation: evaluation,
             episode: episode,
-            priorEvaluation: priorEvaluation
+            priorEvaluation: priorEvaluation,
+            priorDayActivity: priorDayActivity,
+            todayActivity: todayActivity,
+            useMetricDistance: useMetricDistance
         )
         
         switch format {
@@ -96,7 +102,10 @@ public enum PromptBuilder {
     public static func buildBiometricStatusTable(
         evaluation: DailyEvaluationRecord,
         episode: SleepEpisodeRecord?,
-        priorEvaluation: DailyEvaluationRecord? = nil
+        priorEvaluation: DailyEvaluationRecord? = nil,
+        priorDayActivity: DailyActivitySummary? = nil,
+        todayActivity: DailyActivitySummary? = nil,
+        useMetricDistance: Bool = false
     ) -> String {
         let missingEpisodeValue = "N/A (No sleep episode synced)"
         let unavailableDelta = "Unavailable"
@@ -242,7 +251,48 @@ public enum PromptBuilder {
             table += "\n| Respiratory Rate | \(String(format: "%.1f", nightlyResp)) brpm | \(String(format: "%.1f", respBase)) brpm | \(respStatus) |"
         }
 
+        if let prior = priorDayActivity, prior.totalSteps > 0 || prior.totalActiveMinutes > 0 {
+            let stepsStr = Self.formatGroupedSteps(prior.totalSteps)
+            let goalStr = Self.formatGroupedSteps(prior.stepGoal)
+            let distStr = Self.formatActivityDistance(meters: prior.estimatedDistanceMeters, useMetric: useMetricDistance)
+            let loadStatus: String
+            if prior.goalProgress >= 1.0 {
+                loadStatus = "Goal Met"
+            } else if prior.goalProgress >= 0.75 {
+                loadStatus = "Moderate-High Load"
+            } else if prior.goalProgress >= 0.40 {
+                loadStatus = "Moderate Load"
+            } else {
+                loadStatus = "Light Load"
+            }
+            let sourceLabel = prior.usesActivityMetPackets ? "Ring Activity" : "Motion Est."
+            table += "\n| Yesterday's Steps & Distance | \(stepsStr) steps (\(distStr)) | \(goalStr) goal | \(loadStatus) |"
+            table += "\n| Yesterday's Active Burn | \(Int(round(prior.activeCalories))) kcal (\(prior.totalActiveMinutes)m: \(prior.mediumActivityMinutes)m Med / \(prior.highActivityMinutes)m High) | Contextual Load | \(sourceLabel) |"
+        }
+
+        if let today = todayActivity, today.totalSteps >= 500 || today.activeCalories >= 50.0 {
+            let todayStepsStr = Self.formatGroupedSteps(today.totalSteps)
+            let todayGoalStr = Self.formatGroupedSteps(today.stepGoal)
+            let todayDistStr = Self.formatActivityDistance(meters: today.estimatedDistanceMeters, useMetric: useMetricDistance)
+            table += "\n| Today's Activity So Far | \(todayStepsStr) steps (\(todayDistStr)), \(Int(round(today.activeCalories))) kcal | \(todayGoalStr) goal | In Progress |"
+        }
+
         return table
+    }
+
+    private static func formatGroupedSteps(_ steps: Int) -> String {
+        let formatter = NumberFormatter()
+        formatter.locale = Locale(identifier: "en_US")
+        formatter.numberStyle = .decimal
+        return formatter.string(from: NSNumber(value: max(0, steps))) ?? "\(max(0, steps))"
+    }
+
+    private static func formatActivityDistance(meters: Double, useMetric: Bool) -> String {
+        let safeMeters = max(0.0, meters)
+        if useMetric {
+            return String(format: "%.2f km", safeMeters / 1000.0)
+        }
+        return String(format: "%.2f mi", safeMeters / 1609.344)
     }
     
     // MARK: - Validation

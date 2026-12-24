@@ -8,10 +8,30 @@ import AppKit
 
 /// Canonical OpenRing app version, release tag, and GitHub links.
 public enum OpenRingVersion: Sendable {
-    public static let appVersion = "0.6.0"
-    public static let releaseTag = "v0.6"
+    public static let appVersion = "0.7.0"
+    public static let releaseTag = "v0.7"
     public static let githubRepoURL = URL(string: "https://github.com/AMathur20/OpenRing")!
-    public static let githubReleaseURL = URL(string: "https://github.com/AMathur20/OpenRing/releases/tag/v0.6")!
+    public static let githubReleaseURL = URL(string: "https://github.com/AMathur20/OpenRing/releases/tag/v0.7")!
+}
+
+/// User-selectable daily step goal preference persisted in `UserDefaults` (DEC-022, v0.7).
+public enum DailyStepGoalPreference: Sendable {
+    public static let defaultsKey = "org.openring.preferences.dailyStepGoal"
+    public static let defaultGoal: Int = 8_000
+    public static let presets: [Int] = [4_000, 5_000, 6_000, 7_000, 8_000, 10_000, 12_000, 15_000, 20_000]
+
+    public static var current: Int {
+        let stored = UserDefaults.standard.integer(forKey: defaultsKey)
+        return stored > 0 ? stored : defaultGoal
+    }
+
+    public static func formattedGoal(_ steps: Int) -> String {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.locale = Locale(identifier: "en_US")
+        formatter.usesGroupingSeparator = true
+        return formatter.string(from: NSNumber(value: steps)) ?? "\(steps)"
+    }
 }
 
 /// User-selectable display unit for skin temperature readings and nocturnal deviations (defaults to US °F).
@@ -47,6 +67,40 @@ public enum TemperatureUnit: String, CaseIterable, Sendable, Equatable {
 
     public func formatDelta(_ deltaCelsius: Double) -> String {
         String(format: "%+.2f %@", convertDelta(deltaCelsius), symbol)
+    }
+
+    public func formatDistance(meters: Double) -> String {
+        let unit: DistanceUnit = self == .fahrenheit ? .miles : .kilometers
+        return unit.formatDistance(meters: meters)
+    }
+}
+
+/// User-selectable display unit for walking/activity distance (defaults to US miles).
+public enum DistanceUnit: String, CaseIterable, Sendable, Equatable {
+    case miles = "mi"
+    case kilometers = "km"
+
+    public static let defaultsKey = "org.openring.preferences.distanceUnit"
+
+    public static var current: DistanceUnit {
+        guard let raw = UserDefaults.standard.string(forKey: defaultsKey),
+              let unit = DistanceUnit(rawValue: raw) else {
+            return .miles
+        }
+        return unit
+    }
+
+    public var symbol: String { rawValue }
+    public var displayName: String { rawValue }
+
+    public func formatDistance(meters: Double) -> String {
+        let clampedMeters = max(0.0, meters)
+        switch self {
+        case .miles:
+            return String(format: "%.2f mi", clampedMeters / 1609.344)
+        case .kilometers:
+            return String(format: "%.2f km", clampedMeters / 1000.0)
+        }
     }
 }
 

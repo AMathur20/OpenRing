@@ -1824,7 +1824,7 @@ struct DatabaseServiceTests {
         #expect(RawTagSummary.tagMetadata(for: 0x60) == ("ibi_and_amplitude", true))
         #expect(RawTagSummary.tagMetadata(for: 0x76) == ("bedtime_period", true))
         #expect(RawTagSummary.tagMetadata(for: 0x4A) == ("ppg_amplitude (raw)", false))
-        #expect(RawTagSummary.tagMetadata(for: 0x50) == ("activity_info (raw)", false))
+        #expect(RawTagSummary.tagMetadata(for: 0x50) == ("activity_info", true))
         #expect(RawTagSummary.tagMetadata(for: 0x5C) == ("sleep_session_meta (raw)", false))
         #expect(RawTagSummary.tagMetadata(for: 0x67) == ("raw_ppg_summary (raw)", false))
         #expect(RawTagSummary.tagMetadata(for: 0x68) == ("raw_ppg_data (raw)", false))
@@ -2804,5 +2804,230 @@ struct DatabaseServiceTests {
         #expect(refreshed.aiSynthesisMarkdown == "Morning raw sensors coaching")
         #expect(refreshed.aiSynthesisGeneratedAt == morningSynthAt)
         #expect(refreshed.aiSynthesisSource == "raw_sensors")
+    }
+
+    // MARK: - v0.7 Daily Steps Counter (v7_activity_steps) Tests
+
+    @Test("v7_activity_steps migration is idempotent, updates DatabaseStats.activityCount, recognizes 0x50, and enforces 0x50 > 0x47 precedence")
+    func testV7ActivityStepsMigrationStatsAndPrecedence() async throws {
+        #expect(RawTagSummary.tagMetadata(for: 0x50) == ("activity_info", true))
+
+        let tempPath = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openring-v7-activity-\(UUID().uuidString).sqlite").path
+        defer {
+            try? FileManager.default.removeItem(atPath: tempPath)
+            try? FileManager.default.removeItem(atPath: "\(tempPath)-wal")
+            try? FileManager.default.removeItem(atPath: "\(tempPath)-shm")
+        }
+
+        let db1 = try DatabaseService(inMemory: false, customPath: tempPath)
+        let minuteMs = Self.utcTimestampMs(year: 2026, month: 12, day: 24, hour: 10, minute: 0)
+
+        // 1. motion_0x47 written first
+        let motionFallback = ActivityIntervalRecord(
+            timestampMs: minuteMs,
+            metValue: 2.0,
+            estimatedSteps: 30,
+            activeSeconds: 45,
+            activeCalories: 1.5,
+            source: "motion_0x47"
+        )
+        try await db1.saveActivityIntervals([motionFallback])
+        #expect((try await db1.fetchDatabaseStats()).activityCount == 1)
+        #expect((try await db1.fetchAllActivityIntervals()).first == motionFallback)
+
+        // 2. activity_0x50 arrives for the same minute -> MUST upgrade motion_0x47
+        let metInterval = ActivityIntervalRecord(
+            timestampMs: minuteMs,
+            metValue: 3.5,
+            estimatedSteps: 98,
+            activeSeconds: 60,
+            activeCalories: 3.06,
+            source: "activity_0x50"
+        )
+        try await db1.saveActivityIntervals([metInterval])
+        let afterUpgrade = try #require((try await db1.fetchAllActivityIntervals()).first)
+        #expect(afterUpgrade == metInterval)
+
+        // 3. Subsequent motion_0x47 for the same minute MUST NOT downgrade activity_0x50
+        let staleMotion = ActivityIntervalRecord(
+            timestampMs: minuteMs,
+            metValue: 1.6,
+            estimatedSteps: 10,
+            activeSeconds: 20,
+            activeCalories: 0.4,
+            source: "motion_0x47"
+        )
+        try await db1.saveActivityIntervals([staleMotion])
+        let afterStaleMotion = try #require((try await db1.fetchAllActivityIntervals()).first)
+        #expect(afterStaleMotion == metInterval)
+        #expect(afterStaleMotion.source == "activity_0x50")
+
+        // 4. Re-opening DB verifies v7_activity_steps migration is strictly idempotent
+        let db2 = try DatabaseService(inMemory: false, customPath: tempPath)
+        #expect((try await db2.fetchDatabaseStats()).activityCount == 1)
+        #expect((try await db2.fetchAllActivityIntervals()).first == metInterval)
+    }
+
+    @Test("SyncCoordinator ingests calibrated 0x50 active pairs + day-level 0x50 precedence over 0x47 and multi-day summaries")
+    func testSyncCoordinatorIngestsRealCaptured0x50AndDailyActivitySummaries() async throws {
+        let db = try DatabaseService(inMemory: true)
+        let coordinator = SyncCoordinator(database: db)
+        let utc = TimeZone(secondsFromGMT: 0)!
+
+        let completionTask = Task<SyncCompletionEvent?, Never> {
+            for await event in coordinator.syncCompletions {
+                return event
+            }
+            return nil
+        }
+
+        // Day 1: 2026-12-23 anchored at 03:00 UTC
+        let day1BaseMs = Self.utcTimestampMs(year: 2026, month: 12, day: 23, hour: 3, minute: 0)
+        let day1Unix = UInt32(day1BaseMs / 1000)
+        let baseRingDs: UInt32 = 1_000_000
+        var unixLE = day1Unix.littleEndian
+        let tsEvent = RingEvent(
+            tag: 0x42,
+            name: "time_sync",
+            timestampDeciseconds: baseRingDs,
+            rawBody: Data(bytes: &unixLE, count: 4),
+            payload: .timeSync(unixSeconds: day1Unix)
+        )
+
+        // Overnight 03:00 UTC motion_0x47 noise on Day 1 -> MUST be excluded from Day 1 summary once 0x50 is present!
+        let walkBody = Data([0x7b, 0x25, 0xaf, 0x00, 0x0e, 0x04])
+        let (walkName, walkPayload) = RingEvent.decodeEventBody(tag: 0x47, body: walkBody)
+        let nightNoise0x47 = RingEvent(
+            tag: 0x47,
+            name: walkName,
+            timestampDeciseconds: baseRingDs,
+            rawBody: walkBody,
+            payload: walkPayload
+        )
+
+        // Real captured 14-byte quiet Gen 3 0x50 payload at 09:00 UTC -> 0 steps, 6 active mins
+        let quietOffsetDs: UInt32 = UInt32(6 * 3600 * 10)
+        let quiet0x50Bytes = Data([0x1a, 0x0e, 0x0e, 0x10, 0x0d, 0x0e, 0x0d, 0x0e, 0x0e, 0x0e, 0x10, 0x10, 0x10, 0x17])
+        let (quietName, quietPayload) = RingEvent.decodeEventBody(tag: 0x50, body: quiet0x50Bytes)
+        let quietEvent = RingEvent(
+            tag: 0x50,
+            name: quietName,
+            timestampDeciseconds: baseRingDs + quietOffsetDs,
+            rawBody: quiet0x50Bytes,
+            payload: quietPayload
+        )
+
+        // Real captured Dec 23 25-byte walking 0x50 payload starting at 10:50 UTC (spans hours 10 & 11) -> 1,088 steps, peak 7.9 MET
+        let walk0x50OffsetDs: UInt32 = UInt32((7 * 3600 + 50 * 60) * 10) // 03:00 + 7h50m = 10:50 UTC
+        let dec23WalkBytes = Data([12, 13, 12, 12, 12, 13, 74, 12, 209, 50, 83, 19, 143, 37, 76, 26, 100, 35, 53, 26, 70, 26, 208, 79, 72])
+        let (walk50Name, walk50Payload) = RingEvent.decodeEventBody(tag: 0x50, body: dec23WalkBytes)
+        let walk50Event = RingEvent(
+            tag: 0x50,
+            name: walk50Name,
+            timestampDeciseconds: baseRingDs + walk0x50OffsetDs,
+            rawBody: dec23WalkBytes,
+            payload: walk50Payload
+        )
+
+        // Day 2: 2026-12-24 at 08:00 UTC with ONLY motion_0x47 (2 x 30s walking in same minute -> fallback active!)
+        let day2OffsetDs: UInt32 = UInt32(29 * 3600 * 10) // 2026-12-23 03:00 + 29h = 2026-12-24 08:00 UTC
+        let day2Walk1 = RingEvent(tag: 0x47, name: walkName, timestampDeciseconds: baseRingDs + day2OffsetDs, rawBody: walkBody, payload: walkPayload)
+        let day2Walk2 = RingEvent(tag: 0x47, name: walkName, timestampDeciseconds: baseRingDs + day2OffsetDs + 300, rawBody: walkBody, payload: walkPayload)
+
+        try await coordinator.processEvents([tsEvent, nightNoise0x47, quietEvent, walk50Event, day2Walk1, day2Walk2])
+
+        let completion = try #require(await completionTask.value)
+        #expect(completion.eventsProcessed == 6)
+
+        // Verify Day 1 summary: strictly from authoritative activity_0x50 (zero 3 AM phantom steps!)
+        let day1 = try #require(try await db.fetchDailyActivitySummary(forDate: "2026-12-23", stepGoal: 8_000, timeZone: utc))
+        #expect(day1.usesActivityMetPackets == true)
+        #expect(day1.totalSteps == 1_088)
+        #expect(day1.hourlySteps.count == 24)
+        #expect(day1.hourlySteps[3] == 0) // 3 AM motion_0x47 noise completely excluded on 0x50 day!
+        #expect(day1.hourlySteps[9] == 0) // quiet 14B 0x50 has 0 steps (6 active mins)
+        // Walking 0x50 starts at 10:50: minuteOffsets 6(74), 8(209) fall in hour 10 -> 283 steps; remaining 805 in hour 11
+        #expect(day1.hourlySteps[10] == 283)
+        #expect(day1.hourlySteps[11] == 805)
+        #expect(abs(day1.peakMet - 7.9) < 0.01)
+        #expect(day1.totalActiveMinutes == 6 + 9) // 6 active from quiet 14B + 9 active (>=1.5 MET) from walking 25B
+        #expect(day1.highActivityMinutes == 1) // 7.9 MET high-intensity minute
+        #expect(day1.activeCalories > 0 && day1.activeCalories < 100.0) // realistic calories for 1,088 steps
+        #expect(abs(day1.estimatedDistanceMeters - SignalProcessor.estimateDistanceMeters(steps: 1_088)) < 0.01)
+        #expect(day1.goalProgress > 0 && day1.goalProgress <= 1.0)
+
+        // Verify Day 2 (0x47-only fallback day) still works with usesActivityMetPackets == false
+        let expectedDay2Steps: Int
+        if case .motionEvent(let m) = walkPayload {
+            expectedDay2Steps = m.estimatedSteps * 2
+        } else {
+            expectedDay2Steps = 0
+        }
+        #expect(expectedDay2Steps > 0)
+
+        let range = try await db.fetchDailyActivitySummaries(from: "2026-12-23", to: "2026-12-24", stepGoal: 8_000, timeZone: utc)
+        #expect(range.count == 2)
+        #expect(range[0].dateString == "2026-12-23")
+        #expect(range[0].usesActivityMetPackets == true)
+        #expect(range[1].dateString == "2026-12-24")
+        #expect(range[1].usesActivityMetPackets == false)
+        #expect(range[1].totalSteps == expectedDay2Steps)
+        #expect(range[1].hourlySteps[8] == expectedDay2Steps)
+
+        // Empty date returns nil
+        #expect(try await db.fetchDailyActivitySummary(forDate: "2026-12-20", timeZone: utc) == nil)
+    }
+
+    @Test("reprocessStoredRawPackets purges stale activity_intervals via deleteAllActivityIntervals and rebuilds calibrated 0x50 losslessly")
+    func testReprocessStoredRawPacketsReconstructsActivityIntervalsLosslessly() async throws {
+        let db = try DatabaseService(inMemory: true)
+        let coordinator = SyncCoordinator(database: db)
+        let utc = TimeZone(secondsFromGMT: 0)!
+
+        // Seed a bogus pre-calibration 27,000-step stale row from an earlier build -> MUST be purged on reprocess!
+        let staleMs = Self.utcTimestampMs(year: 2026, month: 12, day: 20, hour: 12, minute: 0)
+        try await db.saveActivityIntervals([
+            ActivityIntervalRecord(timestampMs: staleMs, metValue: 29.0, estimatedSteps: 27_000, activeSeconds: 60, activeCalories: 1400.0, source: "activity_0x50")
+        ])
+        #expect((try await db.fetchDatabaseStats()).activityCount == 1)
+
+        let dayStartMs = Self.utcTimestampMs(year: 2026, month: 12, day: 24, hour: 11, minute: 0)
+        let dayUnix = UInt32(dayStartMs / 1000)
+        let baseRingDs: UInt32 = 2_000_000
+        var unixLE = dayUnix.littleEndian
+        let timeSyncBody = Data(bytes: &unixLE, count: 4)
+        let dec23WalkBytes = Data([12, 13, 12, 12, 12, 13, 74, 12, 209, 50, 83, 19, 143, 37, 76, 26, 100, 35, 53, 26, 70, 26, 208, 79, 72])
+        let walkBody = Data([0x7b, 0x25, 0xaf, 0x00, 0x0e, 0x04])
+        let motionPeriodBody = Data([0x31, 0x02, 0x55])
+
+        try await db.saveRawPackets([
+            RawIngestionRecord(receivedTimestamp: dayStartMs, packetType: 0x42, sequenceId: 0, framePayload: timeSyncBody, ringTimestampDecisec: Int64(baseRingDs)),
+            // 0x47 at minute 0 (overlaps 0x50 minute 0 -> must lose to 0x50!)
+            RawIngestionRecord(receivedTimestamp: dayStartMs + 1000, packetType: 0x47, sequenceId: 1, framePayload: walkBody, ringTimestampDecisec: Int64(baseRingDs)),
+            // Calibrated 25B 0x50 walking capture (16 samples -> 1,088 steps)
+            RawIngestionRecord(receivedTimestamp: dayStartMs + 2000, packetType: 0x50, sequenceId: 2, framePayload: dec23WalkBytes, ringTimestampDecisec: Int64(baseRingDs)),
+            // 0x47 at minute 30 on same 0x50 day -> persisted in activity_intervals as motion_0x47, excluded from daily summary by day-level 0x50 precedence
+            RawIngestionRecord(receivedTimestamp: dayStartMs + 3000, packetType: 0x47, sequenceId: 3, framePayload: walkBody, ringTimestampDecisec: Int64(baseRingDs + 30 * 60 * 10)),
+            // 0x6B motion period
+            RawIngestionRecord(receivedTimestamp: dayStartMs + 4000, packetType: 0x6B, sequenceId: 4, framePayload: motionPeriodBody, ringTimestampDecisec: Int64(baseRingDs + 31 * 60 * 10))
+        ])
+
+        let summary = try await coordinator.reprocessStoredRawPackets(recomputeEvaluations: false)
+        #expect(summary.rawPacketsScanned == 5)
+        #expect(summary.activityIntervalsUpdated == 17) // 16 calibrated 0x50 samples + 1 non-overlapping 0x47
+
+        // Stale Dec 20 row must have been purged by deleteAllActivityIntervals()
+        #expect(try await db.fetchDailyActivitySummary(forDate: "2026-12-20", timeZone: utc) == nil)
+
+        // Dec 24 summary uses strictly authoritative 0x50 intervals -> exactly 1,088 steps
+        let daily = try #require(try await db.fetchDailyActivitySummary(forDate: "2026-12-24", timeZone: utc))
+        #expect(daily.usesActivityMetPackets == true)
+        #expect(daily.intervalCount == 16)
+        #expect(daily.totalSteps == 1_088)
+        let intervals = try await db.fetchAllActivityIntervals()
+        #expect(intervals.count == 17)
+        #expect(intervals[0].source == "activity_0x50")
+        #expect(intervals.last?.source == "motion_0x47")
     }
 }

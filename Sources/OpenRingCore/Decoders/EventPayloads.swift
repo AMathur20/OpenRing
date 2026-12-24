@@ -222,6 +222,152 @@ public struct SpO2Event: Sendable, Codable, Equatable {
     }
 }
 
+/// A single decoded minute sample inside a Gen 3 `0x50` (`activity_info`) packet.
+public struct ActivitySample: Sendable, Codable, Equatable {
+    public let minuteOffset: Int
+    public let metValue: Double
+    public let steps: Int
+    public let isActivePair: Bool
+
+    public init(minuteOffset: Int, metValue: Double, steps: Int, isActivePair: Bool) {
+        self.minuteOffset = minuteOffset
+        self.metValue = metValue
+        self.steps = steps
+        self.isActivePair = isActivePair
+    }
+}
+
+/// Minute-by-minute activity MET and step sequence emitted by the ring (Tag 0x50).
+public struct ActivityInfoEvent: Sendable, Codable, Equatable {
+    public let rawMetBytes: [UInt8]
+    public let samples: [ActivitySample]
+    public let metValues: [Double]
+    public let intervalSeconds: Int
+
+    public init(rawMetBytes: [UInt8], samples: [ActivitySample], intervalSeconds: Int = 60) {
+        self.rawMetBytes = rawMetBytes
+        self.samples = samples
+        self.metValues = samples.map(\.metValue)
+        self.intervalSeconds = intervalSeconds
+    }
+
+    public init(rawMetBytes: [UInt8], metValues: [Double], intervalSeconds: Int = 60) {
+        self.rawMetBytes = rawMetBytes
+        self.samples = metValues.enumerated().map { idx, met in
+            ActivitySample(
+                minuteOffset: idx,
+                metValue: met,
+                steps: SignalProcessor.estimateStepsFromMet(met, durationSeconds: intervalSeconds),
+                isActivePair: false
+            )
+        }
+        self.metValues = metValues
+        self.intervalSeconds = intervalSeconds
+    }
+
+    /// Total decoded/estimated steps across all samples in this activity event.
+    public var totalEstimatedSteps: Int {
+        samples.reduce(0) { $0 + max(0, $1.steps) }
+    }
+
+    /// Total active minutes (`metValue >= 1.5`) covered by this event.
+    public var activeMinutes: Int {
+        guard intervalSeconds > 0 else { return 0 }
+        let activeBins = samples.filter { $0.metValue >= 1.5 }.count
+        return Int(round(Double(activeBins * intervalSeconds) / 60.0))
+    }
+
+    /// Mean MET across valid non-zero samples (`0.0` if empty or all non-wear).
+    public var averageMet: Double {
+        let valid = samples.map(\.metValue).filter { $0 > 0.0 }
+        guard !valid.isEmpty else { return 0.0 }
+        return valid.reduce(0.0, +) / Double(valid.count)
+    }
+}
+
+/// 30-second daytime accelerometer motion event emitted by Gen 3 firmware (Tag 0x47, 4–6 bytes).
+public struct MotionEvent: Sendable, Codable, Equatable {
+    public let motionState: UInt8
+    public let motionSeconds: UInt8
+    public let axisX: Int8
+    public let axisY: Int8
+    public let axisZ: Int8
+    public let stepSignal: UInt8?
+    public let highActivityFlag: Bool
+    public let secondarySignal: UInt8?
+
+    public init(
+        motionState: UInt8,
+        motionSeconds: UInt8,
+        axisX: Int8,
+        axisY: Int8,
+        axisZ: Int8,
+        stepSignal: UInt8? = nil,
+        highActivityFlag: Bool = false,
+        secondarySignal: UInt8? = nil
+    ) {
+        self.motionState = motionState
+        self.motionSeconds = min(30, motionSeconds)
+        self.axisX = axisX
+        self.axisY = axisY
+        self.axisZ = axisZ
+        self.stepSignal = stepSignal
+        self.highActivityFlag = highActivityFlag
+        self.secondarySignal = secondarySignal
+    }
+
+    /// Conservative 30-second window MET estimate used as a fallback before `0x50` activity summaries arrive.
+    public var estimatedMet: Double {
+        if motionSeconds == 0 || (stepSignal == nil && motionSeconds < 10) {
+            return 1.2
+        }
+        if let signal = stepSignal {
+            if signal == 0 && !highActivityFlag {
+                return motionSeconds >= 15 ? 1.4 : 1.2
+            }
+            let activeRatio = Double(motionSeconds) / 30.0
+            let rawMet = 1.4 + (Double(signal) * 0.08) + (activeRatio * 0.4) + (highActivityFlag ? 1.5 : 0.0)
+            return round(min(8.0, max(1.5, rawMet)) * 10.0) / 10.0
+        }
+        // 4-byte payload with sustained motion (>= 10s) but no stepSignal byte
+        let rawMet = 1.4 + (Double(motionSeconds) / 30.0) * 1.1
+        return round(min(2.5, max(1.5, rawMet)) * 10.0) / 10.0
+    }
+
+    /// Conservative 30-second window step estimate used as a fallback before `0x50` activity summaries arrive.
+    public var estimatedSteps: Int {
+        if motionSeconds == 0 || (stepSignal == nil && motionSeconds < 10) {
+            return 0
+        }
+        if let signal = stepSignal {
+            if signal == 0 && !highActivityFlag {
+                return 0
+            }
+            let multiplier = highActivityFlag ? 1.4 : 1.0
+            let rawSteps = signal > 0 ? Int(round(Double(signal) * multiplier)) : Int(motionSeconds)
+            let cap = Int(motionSeconds) * (highActivityFlag ? 2 : 1)
+            return max(0, min(cap, rawSteps))
+        }
+        let fallbackSteps = SignalProcessor.estimateStepsFromMet(estimatedMet, durationSeconds: Int(motionSeconds))
+        return max(0, min(Int(motionSeconds), fallbackSteps))
+    }
+}
+
+/// Compact motion period summary carrying a 12-bit period code and packed 2-bit activity symbols (Tag 0x6B).
+public struct MotionPeriod: Sendable, Codable, Equatable {
+    public let periodCode: UInt16
+    public let leadingSymbolCount: Int
+    public let motionSymbols: [UInt8]
+    public let rawBody: Data
+
+    public init(periodCode: UInt16, leadingSymbolCount: Int, motionSymbols: [UInt8], rawBody: Data) {
+        self.periodCode = periodCode
+        self.leadingSymbolCount = leadingSymbolCount
+        self.motionSymbols = motionSymbols
+        self.rawBody = rawBody
+    }
+}
+
 /// Typed representations of decoded Oura history event payloads.
 public enum EventPayload: Sendable, Codable, Equatable {
     /// 5-minute rolling HRV and resting heart rate averages (Tag 0x5D).
@@ -260,8 +406,17 @@ public enum EventPayload: Sendable, Codable, Equatable {
     /// High-resolution inter-beat intervals in milliseconds (Tags 0x44, 0x60, 0x80).
     case interBeatIntervals(ibiMs: [UInt16], quality: [UInt8])
     
-    /// Accelerometer motion intensity (Tags 0x47, 0x6B, and short 0x72 fallback).
+    /// Accelerometer motion intensity (short 0x47, 0x6B, and 0x72 fallback).
     case motion(intensityValues: [Double])
+
+    /// Minute-by-minute activity MET sequence (Tag 0x50).
+    case activityInfo(ActivityInfoEvent)
+
+    /// 30-second daytime accelerometer motion event (Tag 0x47).
+    case motionEvent(MotionEvent)
+
+    /// Compact motion period summary with 2-bit activity symbols (Tag 0x6B).
+    case motionPeriod(MotionPeriod)
 
     /// 30-second nocturnal sleep period telemetry (Tag 0x6A).
     case sleepPeriodInfo(SleepPeriodInfo)

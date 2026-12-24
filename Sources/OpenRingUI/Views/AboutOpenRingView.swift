@@ -1,9 +1,9 @@
 import SwiftUI
 import OpenRingCore
 
-/// Dedicated About OpenRing sub-page navigated from Settings (`v0.6`).
+/// Dedicated About OpenRing sub-page navigated from Settings (`v0.7`).
 /// Houses zero-telemetry architecture posture, app version, GitHub release link,
-/// open-source license, credits (`AMathur20`), and the Product Roadmap (`v0.7 – v3.0`).
+/// open-source license, credits (`AMathur20`), and the Product Roadmap (`v0.8 – v3.0`).
 public struct AboutOpenRingView: View {
     @ObservedObject public var viewModel: SettingsViewModel
 
@@ -57,7 +57,7 @@ public struct AboutOpenRingView: View {
                     roadmapView
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Product Roadmap (v0.7 – v3.0)")
+                        Text("Product Roadmap (v0.8 – v3.0)")
                             .foregroundColor(.primary)
                         Text("Milestones through v1.0, v2.0 & v3.0")
                             .font(.caption2)
@@ -138,9 +138,10 @@ public struct AboutOpenRingView: View {
                 roadmapMilestoneRow(
                     icon: "checkmark.seal.fill",
                     color: Theme.optimal,
-                    title: "v0.6 — Current Release",
+                    title: "v0.7 — Current Release",
                     badge: "Shipped",
                     items: [
+                        "Daily Steps Counter & Activity Telemetry (v0.7): 0x50 piecewise MET & 0x47/0x6B motion decoders, v7_activity_steps SQLite storage with 0x50 > 0x47 precedence & lossless raw-log reprocessing, Readiness DailyStepsCard with 24-hour hourly bar chart & multi-day steps trend, configurable Daily Step Goal, and CSV/JSON Activity & Steps export.",
                         "Morning-to-Burst alignment, Edge AI memory protection & UI polish (v0.6): percentile + ultradian + smoothed nocturnal heuristic staging & stillness-gated vitals (aligned with open_oura/ecore), iOS increased-memory-limit entitlement + explicit memory-warning interruption notice, updated Ring Burst stale-coaching banner (v6 schema), Sleep tab auto-advancing to synced date, Metal GPU loading state in Recovery card, Liquid Glass tab bar swipe sync fix, crisp monospaced sync progress digits, and untruncated About subtitle.",
                         "Sleep & Readiness stability, Ring Charging & Edge AI Model Picker (v0.5.5): primary ≥ 3h & Ring Burst sleep priority, rejecting < 15m/all-awake heuristic fragments, 0x6A respiratory rate inheritance across restarts, atomic SleepViewModel reloads, smooth scroll-friendly hypnogram scrubbing & zero-flash progress bars, clean Ring Burst pill, live Ring Charging indicators (0x0D) on Readiness & Settings, and native Edge AI Active Model dropdown selector.",
                         "Edge AI profiling & protocol hardening (v0.5): live Edge AI RSS & latency performance indicator (< 5 s target profiling via Darwin phys_footprint), pre-night priorEvaluation EMA prompt alignment, 0x6A nocturnal respiratory rate wired into Readiness Body Balance, structural decoders (0x49 / 0x4C / 0x4F / 0x44 / 0x6F / 0x70), persistent 0x42 ring-clock anchor, PacketReassemblyEngine buffer-cap & desync recovery, 0x25-gated key provisioning, and dedicated About OpenRing sub-page.",
@@ -155,22 +156,10 @@ public struct AboutOpenRingView: View {
 
             Section {
                 roadmapMilestoneRow(
-                    icon: "figure.walk",
-                    color: Theme.nominal,
-                    title: "v0.7 — Daily Steps Counter",
-                    badge: "Up Next",
-                    items: [
-                        "Decode daily step counts, distance & MET activity totals from ring motion/activity packets (0x50 / 0x47 / 0x6B, ref. open_oura).",
-                        "Persist daily & interval steps in local SQLite WAL with lossless raw-log reprocessing.",
-                        "Surface daily step counts and activity trends inside Readiness & Activity views."
-                    ]
-                )
-
-                roadmapMilestoneRow(
                     icon: "figure.run.circle.fill",
                     color: Theme.remSleep,
                     title: "v0.8 — 5th Tab: Workout Tracking",
-                    badge: "Planned",
+                    badge: "Up Next",
                     items: [
                         "Live heart rate zone streaming via BLE 0x22 feature mode during active workouts (ref. open_oura).",
                         "Local SQLite workout session history (duration, avg/max HR, HR zones) with CSV/JSON export.",

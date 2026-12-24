@@ -1,6 +1,6 @@
 # Testing & Verification Guide
 
-OpenRing ships with **179 Swift Testing tests across 5 SwiftPM test targets (9 suites)** plus a **58-test standalone `TestRunner`** — all hermetic, zero-network, and Keychain-isolated (`InMemoryAuthKeyStore`). Every build and test suite compiles and passes with **0 errors and 0 warnings** on **both** Apple Command Line Tools (`Swift 6.1.2` / Xcode 16) and Xcode 27.3 (`Swift 6.4.4`).
+OpenRing ships with **191 Swift Testing tests across 5 SwiftPM test targets (9 suites)** plus a **58-test standalone `TestRunner`** — all hermetic, zero-network, and Keychain-isolated (`InMemoryAuthKeyStore`). Every build and test suite compiles and passes with **0 errors and 0 warnings** on **both** Apple Command Line Tools (`Swift 6.1.2` / Xcode 16) and Xcode 27.3 (`Swift 6.4.4`).
 
 This guide covers automated tests, virtual BLE mock testing (`MockRunner`), local project hygiene verification, and physical iPhone + Oura Ring Gen 3 sideloading & pairing.
 
@@ -14,21 +14,21 @@ This guide covers automated tests, virtual BLE mock testing (`MockRunner`), loca
 
 ---
 
-## Automated Test Suite Overview (`v0.6`)
+## Automated Test Suite Overview (`v0.7`)
 
 | Target / Runner | Suites | Tests | Coverage Highlights |
 | :--- | :-: | :-: | :--- |
-| [`OpenRingCoreTests`](../Tests/OpenRingCoreTests) | 5 | **73** | Percentile+ultradian nocturnal staging & stillness-gated vitals, packet framing, `PacketReassemblyEngine` `4096 B` cap & desync recovery, FIFO BLE pump, `0x25`-gated `provisionAuthKey`, `0x0D` live Ring Charging state & disconnect reset, AES-128-ECB PKCS#7, `0x5A`+`0x76`, `0x58`, structural `0x49`/`0x4C`/`0x4F`/`0x44`/`0x6F`/`0x70`, `0x6A`/`0x72`/`0x60`/`0x75`, adjacent-pair rMSSD, `DEC-024` scoring |
+| [`OpenRingCoreTests`](../Tests/OpenRingCoreTests) | 5 | **77** | Calibrated `0x50` active-pair (`b >= 50` steps+MET, `9...49` quiet MET, `< 9` header skip; Dec 23 25B walk `1,088` steps / `7.9` peak MET), tightened `0x47` (`motion_event`), `0x6B` (`motion_period`) & `SignalProcessor` activity zones/steps/distance/ACSM calories; percentile+ultradian nocturnal staging & stillness-gated vitals; packet framing, `4096 B` cap & desync recovery, FIFO BLE pump, `0x25`-gated `provisionAuthKey`, `0x0D` charging, AES-128-ECB, `0x5A`+`0x76`, `0x58`, structural `0x49`/`0x4C`/`0x4F`/`0x44`/`0x6F`/`0x70`, `0x6A`/`0x72`/`0x60`/`0x75`, adjacent-pair rMSSD, `DEC-024` |
 | [`OpenRingMockTests`](../Tests/OpenRingMockTests) | 1 | **10** | MTU-chunked FIFO notifications, odd Gen 3 response opcodes (`0x0D`/`0x09`/`0x11`/`0x13`/`0x25`), today-anchored `0x42` stream, 4-stage packing |
-| [`OpenRingStorageTests`](../Tests/OpenRingStorageTests) | 1 | **44** | SQLite WAL `v1`–`v6_ai_synthesis_metadata` migrations, `≥ 3h` primary & hardware Ring Burst priority, `< 15m`/all-awake heuristic rejection, cross-restart `0x6A` respiratory rate inheritance, `fetchPreviousDailyEvaluation`, persistent `0x42` clock anchor + clear, `v0.5` recognized tags, contributor JSON, Recovery Index, 14d/60d EMA cascade, 30-day query benchmark (`< 1 ms`) |
-| [`OpenRingAITests`](../Tests/OpenRingAITests) | 1 | **19** | Linked with real `llama.xcframework` `b13556`; memory-warning interruption notice & `raw_sensors`/`ring_burst` synthesis metadata, `ProcessMemorySampler` & `InferencePerformanceMetrics` live snapshots, `PromptBuilder` `priorEvaluation` pre-night EMA alignment & `v5`/`v6` column preservation, `EdgeModelCatalog`, `ModelDownloadManager` streaming SHA-256, Qwen3 `/no_think`, dynamic Mock fallback |
-| [`OpenRingUITests`](../Tests/OpenRingUITests) | 1 | **33** | `OpenRingVersion` (`0.6.0` / `v0.6`), `SleepViewModel.refresh(for:)` date auto-advance, `CoachViewModel` stale Ring Burst coaching detection, Ring Charging updates & disconnect reset, `EdgeAIManagerView` Active Model dropdown & fallback switching, atomic `SleepViewModel` reload & deterministic epoch IDs, `InferencePerformanceMetrics`, `parseCoachingSections`, `TrendRange`, `OvernightDataSource`, `ScoreTier` |
-| **SwiftPM Total (`swift test`)** | **9** | **179** | **0 errors, 0 warnings** on Swift `6.1.2` & Swift `6.4.4` |
+| [`OpenRingStorageTests`](../Tests/OpenRingStorageTests) | 1 | **47** | SQLite WAL `v1`–`v7_activity_steps` (`activity_intervals`, per-minute & day-level `activity_0x50` > `motion_0x47` precedence, 24h `DailyActivitySummary`, `DatabaseStats.activityCount`, `deleteAllActivityIntervals()` purge + lossless raw backfill `rawReprocessVersion = 8`); `≥ 3h` primary & Ring Burst priority, `< 15m`/all-awake heuristic rejection, cross-restart `0x6A` respiratory rate inheritance, `fetchPreviousDailyEvaluation`, persistent `0x42` clock anchor, `DEC-024` 14d/60d EMA cascade, 30-day query benchmark (`< 1 ms`) |
+| [`OpenRingAITests`](../Tests/OpenRingAITests) | 1 | **21** | Linked with real `llama.xcframework` `b13556`; `PromptBuilder` + `LLMInferenceService` daily activity load injection (Yesterday's Steps & Distance `mi`/`km`, Active Burn kcal + Med/High min, non-trivial Today's Activity `>= 500` steps / `>= 50` kcal); memory-warning interruption notice & `raw_sensors`/`ring_burst` synthesis metadata, `ProcessMemorySampler` & `InferencePerformanceMetrics` live snapshots, `PromptBuilder` `priorEvaluation` pre-night EMA alignment & `v5`/`v6` column preservation, `EdgeModelCatalog`, `ModelDownloadManager` streaming SHA-256, Qwen3 `/no_think`, dynamic Mock fallback |
+| [`OpenRingUITests`](../Tests/OpenRingUITests) | 1 | **36** | `OpenRingVersion` (`0.7.0` / `v0.7`), `DailyStepGoalPreference` & `TemperatureUnit.formatDistance`, `SettingsViewModel` `totalActivityIntervals` & activity CSV/JSON exports, `DashboardViewModel` `dailyActivitySummary` / `trendActivitySummaries` / goal refresh, `TrendChartsView` `+1 day` clipped Steps bar chart (`barWindowDomain`, compact `k` Y-axis), `SleepViewModel.refresh(for:)` date auto-advance, `CoachViewModel` stale Ring Burst banner, Ring Charging, Active Model dropdown, atomic `SleepViewModel`, `TrendRange`, `ScoreTier` |
+| **SwiftPM Total (`swift test`)** | **9** | **191** | **0 errors, 0 warnings** on Swift `6.1.2` & Swift `6.4.4` *(final full-suite run verified ahead of `v0.7` tag)* |
 | [`TestRunner`](../Tests/TestRunner/main.swift) | 11 sections | **58** | Consolidated end-to-end Swift 6 runner (`expect()`/`fail()`, Qwen3 `/no_think` & `.llama3` prompts, `DEC-024` contributors & `ScoreTier`, `InMemoryAuthKeyStore`) |
 
 ---
 
-## 1. Run SwiftPM Tests (`swift test` — 179 Tests)
+## 1. Run SwiftPM Tests (`swift test` — 191 Tests)
 
 Run the full Swift Testing suite from the repository root:
 
@@ -133,7 +133,7 @@ Before tagging a release or pushing changes, run OpenRing's local verification a
    xmllint --noout OpenRing.xcodeproj/xcshareddata/xcschemes/OpenRing.xcscheme
    bash -n scripts/download_model.sh
    ```
-3. **Full Dual-Toolchain Swift Testing Suite:** Execute `swift test` (**174/174**, linking `llama.xcframework` `b13556`) on both Apple CLT Swift `6.1.2` and Xcode 27.3 / Swift `6.4.4`, plus standalone `Tests/TestRunner/main.swift` (**58/58**).
+3. **Full Dual-Toolchain Swift Testing Suite:** Execute `swift test` (**191/191**, linking `llama.xcframework` `b13556`) on both Apple CLT Swift `6.1.2` and Xcode 27.3 / Swift `6.4.4`, plus standalone `Tests/TestRunner/main.swift` (**58/58**).
 4. **iOS Device Build (`ios-arm64`):**
    ```bash
    xcodebuild -project OpenRing.xcodeproj -scheme OpenRing \
@@ -148,7 +148,7 @@ Before tagging a release or pushing changes, run OpenRing's local verification a
 ### 5.1 Build & Deploy to iPhone (Xcode Sideload)
 1. **Enable iOS Developer Mode:** On your iPhone, go to **Settings → Privacy & Security → Developer Mode**, toggle it ON, and restart if prompted.
 2. **Sign & Run in Xcode:** Open [`OpenRing.xcodeproj`](../OpenRing.xcodeproj), select the **`OpenRing`** target → **Signing & Capabilities**, check **Automatically manage signing**, and select your Apple ID / Personal Team *(keep personal `DEVELOPMENT_TEAM` changes uncommitted)*.
-3. Connect your physical iPhone (`ios-arm64`) via USB, select it as the run destination, and press **`Cmd+R`**. **No `.gguf` download is required** to build or launch `v0.5.5` (automatic `MockInferenceBackend` fallback is active until you opt in to downloading a Qwen3 model). *(If prompted on first launch, trust your developer certificate under iPhone **Settings → General → VPN & Device Management**.)*
+3. Connect your physical iPhone (`ios-arm64`) via USB, select it as the run destination, and press **`Cmd+R`**. **No `.gguf` download is required** to build or launch `v0.7` (automatic `MockInferenceBackend` fallback is active until you opt in to downloading a Qwen3 model). *(If prompted on first launch, trust your developer certificate under iPhone **Settings → General → VPN & Device Management**.)*
 
 ### 5.2 Re-Pairing a Ring Previously Used with the Official Oura App
 If your Gen 3 ring is still bonded to the official Oura app, iOS CoreBluetooth can reject reads/writes with **`CBError 14` (`peerRemovedPairingInformation`)** or auth failures (`inFactoryReset`):

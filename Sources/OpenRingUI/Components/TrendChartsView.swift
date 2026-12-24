@@ -7,17 +7,20 @@ public struct TrendChartsView: View {
     public let evaluations: [DailyEvaluationRecord]
     @Binding public var selectedRange: TrendRange
     public let temperatureUnit: TemperatureUnit
+    public let activitySummaries: [DailyActivitySummary]
     public let onRangeChanged: ((TrendRange) -> Void)?
 
     public init(
         evaluations: [DailyEvaluationRecord],
         selectedRange: Binding<TrendRange>,
         temperatureUnit: TemperatureUnit = .fahrenheit,
+        activitySummaries: [DailyActivitySummary] = [],
         onRangeChanged: ((TrendRange) -> Void)? = nil
     ) {
         self.evaluations = evaluations
         self._selectedRange = selectedRange
         self.temperatureUnit = temperatureUnit
+        self.activitySummaries = activitySummaries
         self.onRangeChanged = onRangeChanged
     }
 
@@ -52,17 +55,60 @@ public struct TrendChartsView: View {
         .sorted { $0.date < $1.date }
     }
 
+    private struct ActivityTrendPoint: Identifiable {
+        let id: String
+        let date: Date
+        let totalSteps: Int
+        let stepGoal: Int
+    }
+
+    private var allActivityPoints: [ActivityTrendPoint] {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        formatter.timeZone = .current
+        return activitySummaries.compactMap { summary in
+            guard let date = formatter.date(from: summary.dateString) else { return nil }
+            return ActivityTrendPoint(
+                id: summary.dateString,
+                date: date,
+                totalSteps: summary.totalSteps,
+                stepGoal: summary.stepGoal
+            )
+        }
+        .sorted { $0.date < $1.date }
+    }
+
     private var windowEndDate: Date {
-        allPoints.last?.date ?? Date()
+        if let evalLast = allPoints.last?.date, let actLast = allActivityPoints.last?.date {
+            return max(evalLast, actLast)
+        }
+        return allPoints.last?.date ?? allActivityPoints.last?.date ?? Date()
     }
 
     private var windowDomain: ClosedRange<Date> {
         selectedRange.dateDomain(endingAt: windowEndDate)
     }
 
+    /// Extends the upper bound by 1 day so `BarMark(..., unit: .day)` for the latest day
+    /// sits completely inside the plot area without overlapping trailing Y-axis labels.
+    private var barWindowDomain: ClosedRange<Date> {
+        let domain = windowDomain
+        let extendedUpper = Calendar.current.date(byAdding: .day, value: 1, to: domain.upperBound) ?? domain.upperBound
+        return domain.lowerBound...extendedUpper
+    }
+
     private var visiblePoints: [TrendPoint] {
         let domain = windowDomain
         return allPoints.filter { $0.date >= domain.lowerBound && $0.date <= domain.upperBound }
+    }
+
+    private var visibleActivityPoints: [ActivityTrendPoint] {
+        let domain = windowDomain
+        return allActivityPoints.filter { $0.date >= domain.lowerBound && $0.date <= domain.upperBound }
+    }
+
+    private var activeStepGoal: Int {
+        visibleActivityPoints.last?.stepGoal ?? activitySummaries.last?.stepGoal ?? DailyStepGoalPreference.current
     }
 
     private var temperaturePoints: [(date: Date, deltaDisplay: Double)] {
@@ -120,6 +166,10 @@ public struct TrendChartsView: View {
                 if !temperaturePoints.isEmpty {
                     Divider().background(Theme.cardBorder)
                     temperatureTrendSection
+                }
+                if !visibleActivityPoints.isEmpty {
+                    Divider().background(Theme.cardBorder)
+                    dailyStepsTrendSection
                 }
             }
         }
@@ -329,6 +379,81 @@ public struct TrendChartsView: View {
         }
     }
 
+    private var dailyStepsTrendSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                Text("Daily Steps")
+                    .font(.subheadline)
+                    .fontWeight(.semibold)
+                    .foregroundColor(.primary)
+                Spacer()
+                legendPill(title: "Goal \(DailyStepGoalPreference.formattedGoal(activeStepGoal))", color: Theme.optimal)
+            }
+
+            Chart {
+                if activeStepGoal > 0 {
+                    RuleMark(y: .value("Goal", activeStepGoal))
+                        .foregroundStyle(Color.secondary.opacity(0.45))
+                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                }
+
+                ForEach(visibleActivityPoints) { pt in
+                    BarMark(
+                        x: .value("Date", pt.date, unit: .day),
+                        y: .value("Steps", pt.totalSteps)
+                    )
+                    .foregroundStyle(pt.totalSteps >= pt.stepGoal && pt.stepGoal > 0 ? Theme.optimal : Theme.nominal)
+                    .cornerRadius(3)
+                }
+            }
+            .chartXScale(domain: barWindowDomain)
+            .chartPlotStyle { plotArea in
+                plotArea.clipped()
+            }
+            .chartYAxis {
+                AxisMarks(position: .trailing, values: .automatic(desiredCount: 4)) { value in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 2]))
+                        .foregroundStyle(Color.secondary.opacity(0.15))
+                    AxisValueLabel {
+                        if let steps = value.as(Int.self) {
+                            Text(Self.compactStepAxisLabel(steps))
+                                .font(.caption2)
+                                .monospacedDigit()
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+            }
+            .chartXAxis {
+                AxisMarks(values: .stride(by: .day, count: selectedRange.xAxisStrideDays)) { value in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                        .foregroundStyle(Color.secondary.opacity(0.15))
+                    AxisValueLabel {
+                        if let date = value.as(Date.self) {
+                            Text(date, format: .dateTime.month(.abbreviated).day())
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+            }
+            .frame(height: 110)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Daily steps \(selectedRange.label) trend")
+            .accessibilityValue(stepsAccessibilitySummary)
+        }
+    }
+
+    private static func compactStepAxisLabel(_ steps: Int) -> String {
+        if steps >= 1000 {
+            if steps % 1000 == 0 {
+                return "\(steps / 1000)k"
+            }
+            return String(format: "%.1fk", Double(steps) / 1000.0)
+        }
+        return "\(steps)"
+    }
+
     private func legendPill(title: String, color: Color) -> some View {
         HStack(spacing: 4) {
             Circle()
@@ -348,5 +473,10 @@ public struct TrendChartsView: View {
     private var baselinesAccessibilitySummary: String {
         guard let latest = visiblePoints.last else { return "No baseline points" }
         return "Latest 14-day resting heart rate baseline \(Int(round(latest.rhrBaseline))) bpm, HRV baseline \(Int(round(latest.hrvBaseline))) milliseconds."
+    }
+
+    private var stepsAccessibilitySummary: String {
+        guard let latest = visibleActivityPoints.last else { return "No step trend points" }
+        return "\(visibleActivityPoints.count) days of step counts shown. Latest day \(DailyStepGoalPreference.formattedGoal(latest.totalSteps)) steps against a \(DailyStepGoalPreference.formattedGoal(activeStepGoal)) step goal."
     }
 }

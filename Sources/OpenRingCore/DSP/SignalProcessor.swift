@@ -1,6 +1,14 @@
 import Foundation
 import Accelerate
 
+/// Qualitative activity intensity zone derived from Metabolic Equivalent of Task (MET) (`v0.7` / DEC-022).
+public enum ActivityIntensityZone: String, Codable, Sendable, Equatable {
+    case inactive
+    case low
+    case medium
+    case high
+}
+
 /// Qualitative score tier shared across Sleep and Readiness (v0.3.2 / DEC-024).
 public enum ScoreTier: String, Sendable, Codable, Equatable {
     case optimal
@@ -698,6 +706,66 @@ public enum SignalProcessor {
         let avgHr = validHr.isEmpty ? nil : validHr.reduce(0.0, +) / Double(validHr.count)
         let avgRmssd = validRmssd.isEmpty ? nil : validRmssd.reduce(0.0, +) / Double(validRmssd.count)
         return (lowestHr, avgHr, avgRmssd)
+    }
+
+    // MARK: - v0.7 / DEC-022 Piecewise MET & Activity DSP
+
+    /// Decodes a Gen 3 activity MET byte using the piecewise firmware encoding:
+    /// - `0` -> `0.0` (non-wear / no sample)
+    /// - `1..<128` -> `byte * 0.1` (`0.1...12.7 MET`)
+    /// - `128...255` -> `12.8 + (byte - 128) * 0.2` (`12.8...38.2 MET`)
+    public static func decodeMetByte(_ byte: UInt8) -> Double {
+        if byte == 0 {
+            return 0.0
+        } else if byte < 128 {
+            return round(Double(byte) * 0.1 * 10.0) / 10.0
+        } else {
+            return round((12.8 + Double(byte - 128) * 0.2) * 10.0) / 10.0
+        }
+    }
+
+    /// Classifies a Metabolic Equivalent of Task (MET) value into a qualitative activity intensity zone.
+    public static func classifyActivityZone(met: Double) -> ActivityIntensityZone {
+        if met < 1.5 {
+            return .inactive
+        } else if met < 3.0 {
+            return .low
+        } else if met < 6.0 {
+            return .medium
+        } else {
+            return .high
+        }
+    }
+
+    /// Estimates step count for a duration window from MET intensity.
+    /// Returns `0` below `1.5 MET` (sitting/rest) to prevent phantom desk steps.
+    public static func estimateStepsFromMet(_ met: Double, durationSeconds: Int = 60) -> Int {
+        guard durationSeconds > 0, met >= 1.5 else { return 0 }
+        let stepsPerMinute: Double
+        if met < 3.0 {
+            stepsPerMinute = ((met - 1.5) / 1.5) * 90.0
+        } else if met < 6.0 {
+            stepsPerMinute = 90.0 + ((met - 3.0) / 3.0) * 45.0
+        } else {
+            stepsPerMinute = min(190.0, 135.0 + (met - 6.0) * 11.0)
+        }
+        return Int(round(stepsPerMinute * (Double(durationSeconds) / 60.0)))
+    }
+
+    /// Estimates walking/running distance in meters from step count and stride length (default `0.762 m` / 30 in).
+    public static func estimateDistanceMeters(steps: Int, strideMeters: Double = 0.762) -> Double {
+        max(0.0, Double(max(0, steps)) * strideMeters)
+    }
+
+    /// Estimates active energy expenditure (above 1.0 MET resting baseline) in kcal using the ACSM MET equation.
+    public static func estimateActiveCalories(
+        met: Double,
+        durationSeconds: Int = 60,
+        bodyWeightKg: Double = 70.0
+    ) -> Double {
+        guard durationSeconds > 0, met >= 1.5, bodyWeightKg > 0 else { return 0.0 }
+        let kcal = (((met - 1.0) * 3.5 * bodyWeightKg) / 200.0) * (Double(durationSeconds) / 60.0)
+        return round(kcal * 100.0) / 100.0
     }
 }
 

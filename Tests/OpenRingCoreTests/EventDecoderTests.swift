@@ -459,5 +459,177 @@ struct EventDecoderTests {
         let shortBody = Data([98])
         #expect(RingEvent.decodeEventBody(tag: 0x6F, body: shortBody).1 == .raw(bytes: shortBody))
     }
+
+    @Test("Decode Activity Info (Tag 0x50) quiet MET sequence, active (steps, met) pairs, and header skip from real Gen 3 fw 2.10.4 captures")
+    func testDecodeActivityInfo0x50() {
+        // 1. Real captured quiet 0x50 payload: 1a 0e 0e 10 0d 0e 0d 0e 0e 0e 10 10 10 17 (with non-zero slice)
+        let prefixed = Data([0xAA, 0xBB, 0x1A, 0x0E, 0x0E, 0x10, 0x0D, 0x0E, 0x0D, 0x0E, 0x0E, 0x0E, 0x10, 0x10, 0x10, 0x17])
+        let slice = prefixed[2...]
+        #expect(slice.startIndex == 2)
+
+        let (name, payload) = RingEvent.decodeEventBody(tag: 0x50, body: slice)
+        #expect(name == "activity_info")
+
+        guard case .activityInfo(let activity) = payload else {
+            Issue.record("Expected .activityInfo payload")
+            return
+        }
+        #expect(activity.rawMetBytes == [0x1A, 0x0E, 0x0E, 0x10, 0x0D, 0x0E, 0x0D, 0x0E, 0x0E, 0x0E, 0x10, 0x10, 0x10, 0x17])
+        #expect(activity.samples.count == 14)
+        #expect(activity.metValues == [2.6, 1.4, 1.4, 1.6, 1.3, 1.4, 1.3, 1.4, 1.4, 1.4, 1.6, 1.6, 1.6, 2.3])
+        #expect(activity.intervalSeconds == 60)
+        #expect(activity.totalEstimatedSteps == 0)
+        #expect(activity.activeMinutes == 6)
+        #expect(activity.samples.allSatisfy { !$0.isActivePair })
+        #expect(abs(activity.averageMet - (22.3 / 14.0)) < 1e-6)
+
+        // 2. Real captured Dec 23 walking payload with (steps >= 50, metByte) pairs + trailing burst byte
+        let walkBytes: [UInt8] = [12, 13, 12, 12, 12, 13, 74, 12, 209, 50, 83, 19, 143, 37, 76, 26, 100, 35, 53, 26, 70, 26, 208, 79, 72]
+        let (walkName, walkPayload) = RingEvent.decodeEventBody(tag: 0x50, body: Data(walkBytes))
+        #expect(walkName == "activity_info")
+        guard case .activityInfo(let walkActivity) = walkPayload else {
+            Issue.record("Expected .activityInfo payload for Dec 23 walking capture")
+            return
+        }
+        #expect(walkActivity.totalEstimatedSteps == 1088)
+        #expect(walkActivity.metValues.max() == 7.9)
+        #expect(walkActivity.samples.filter(\.isActivePair).count == 10)
+        #expect(walkActivity.samples.last == ActivitySample(minuteOffset: 24, metValue: 3.3, steps: 72, isActivePair: true))
+
+        // 3. Mode header skip (< 9): 0x07 skipped cleanly while preserving minuteOffset alignment
+        let headerBody = Data([0x07, 0x12, 0x0F, 0x0C, 0x09])
+        let (_, headerPayload) = RingEvent.decodeEventBody(tag: 0x50, body: headerBody)
+        guard case .activityInfo(let headerActivity) = headerPayload else {
+            Issue.record("Expected .activityInfo payload for header skip test")
+            return
+        }
+        #expect(headerActivity.samples.count == 4)
+        #expect(headerActivity.samples[0] == ActivitySample(minuteOffset: 1, metValue: 1.8, steps: 0, isActivePair: false))
+        #expect(headerActivity.samples[3] == ActivitySample(minuteOffset: 4, metValue: 0.9, steps: 0, isActivePair: false))
+
+        // 4. Empty body falls back to .raw
+        let (emptyName, emptyPayload) = RingEvent.decodeEventBody(tag: 0x50, body: Data())
+        #expect(emptyName == "activity_info")
+        #expect(emptyPayload == .raw(bytes: Data()))
+    }
+
+    @Test("Decode Motion Event (Tag 0x47) from real Gen 3 fw 2.10.4 4B/5B/6B captures and short fallback")
+    func testDecodeMotionEvent0x47() {
+        // 1. 4B idle capture: 42 64 29 ce (with non-zero startIndex slice)
+        let idlePrefixed = Data([0xDE, 0xAD, 0x42, 0x64, 0x29, 0xCE])
+        let idleSlice = idlePrefixed[2...]
+        #expect(idleSlice.startIndex == 2)
+
+        let (idleName, idlePayload) = RingEvent.decodeEventBody(tag: 0x47, body: idleSlice)
+        #expect(idleName == "motion_event")
+        let expectedIdle = MotionEvent(
+            motionState: 2,
+            motionSeconds: 2,
+            axisX: 100,
+            axisY: 41,
+            axisZ: -50,
+            stepSignal: nil,
+            highActivityFlag: false,
+            secondarySignal: nil
+        )
+        #expect(idlePayload == .motionEvent(expectedIdle))
+        #expect(expectedIdle.estimatedMet == 1.2)
+        #expect(expectedIdle.estimatedSteps == 0)
+
+        // 4B payload with motionSeconds == 9 (< 10 threshold) still yields 0 steps / 1.2 MET
+        let briefMotion = MotionEvent(motionState: 2, motionSeconds: 9, axisX: 10, axisY: 10, axisZ: 10)
+        #expect(briefMotion.estimatedMet == 1.2)
+        #expect(briefMotion.estimatedSteps == 0)
+
+        // 2. 5B light movement capture: 4b 5c 3c d6 01
+        let (lightName, lightPayload) = RingEvent.decodeEventBody(tag: 0x47, body: Data([0x4B, 0x5C, 0x3C, 0xD6, 0x01]))
+        #expect(lightName == "motion_event")
+        guard case .motionEvent(let light) = lightPayload else {
+            Issue.record("Expected .motionEvent for 5B light capture")
+            return
+        }
+        #expect(light.motionState == 2)
+        #expect(light.motionSeconds == 11)
+        #expect(light.axisX == 92)
+        #expect(light.axisY == 60)
+        #expect(light.axisZ == -42)
+        #expect(light.stepSignal == 1)
+        #expect(light.highActivityFlag == false)
+        #expect(light.secondarySignal == nil)
+        #expect(light.estimatedMet == 1.6)
+        #expect(light.estimatedSteps == 1)
+
+        // 3. 6B active walking capture: 7b 25 af 00 0e 04
+        let (walkName, walkPayload) = RingEvent.decodeEventBody(tag: 0x47, body: Data([0x7B, 0x25, 0xAF, 0x00, 0x0E, 0x04]))
+        #expect(walkName == "motion_event")
+        guard case .motionEvent(let walk) = walkPayload else {
+            Issue.record("Expected .motionEvent for 6B active walking capture")
+            return
+        }
+        #expect(walk.motionState == 3)
+        #expect(walk.motionSeconds == 27)
+        #expect(walk.axisX == 37)
+        #expect(walk.axisY == -81)
+        #expect(walk.axisZ == 0)
+        #expect(walk.stepSignal == 14)
+        #expect(walk.highActivityFlag == false)
+        #expect(walk.secondarySignal == 4)
+        #expect(walk.estimatedMet == 2.9)
+        #expect(walk.estimatedSteps == 14)
+        #expect(walk.estimatedSteps <= Int(walk.motionSeconds))
+
+        // 4. High-activity flag (bit 7 of b[4])
+        let (_, highPayload) = RingEvent.decodeEventBody(tag: 0x47, body: Data([0x9E, 0x10, 0xF0, 0x05, 0x9E]))
+        guard case .motionEvent(let high) = highPayload else {
+            Issue.record("Expected .motionEvent for high-activity payload")
+            return
+        }
+        #expect(high.motionSeconds == 30)
+        #expect(high.stepSignal == 30)
+        #expect(high.highActivityFlag == true)
+        #expect(high.estimatedMet == 5.7)
+        #expect(high.estimatedSteps == 42)
+
+        // 5. Short (< 4B) payload falls back cleanly to .motion
+        let shortBody = Data([0x42, 0x64, 0x29])
+        let (shortName, shortPayload) = RingEvent.decodeEventBody(tag: 0x47, body: shortBody)
+        #expect(shortName == "motion_event")
+        #expect(shortPayload == .motion(intensityValues: [66.0, 100.0, 41.0]))
+    }
+
+    @Test("Decode Motion Period (Tag 0x6B) with 12-bit periodCode, 2-bit symbols, slice safety, and short fallback")
+    func testDecodeMotionPeriod0x6B() {
+        // b[0] = 0x2A -> leadingSymbolCount = (0x2A >> 4) & 0x03 = 2, periodCode high nibble = 0xA
+        // b[1] = 0x34 -> periodCode = 0xA34
+        // b[2] = 0x1B = 0b00_01_10_11 -> symbols [0, 1, 2, 3]
+        // b[3] = 0xE4 = 0b11_10_01_00 -> symbols [3, 2, 1, 0]
+        let prefixed = Data([0xFE, 0xED, 0x2A, 0x34, 0x1B, 0xE4])
+        let slice = prefixed[2...]
+        #expect(slice.startIndex == 2)
+
+        let (name, payload) = RingEvent.decodeEventBody(tag: 0x6B, body: slice)
+        #expect(name == "motion_period")
+        let expected = MotionPeriod(
+            periodCode: 0x0A34,
+            leadingSymbolCount: 2,
+            motionSymbols: [0, 1, 2, 3, 3, 2, 1, 0],
+            rawBody: Data([0x2A, 0x34, 0x1B, 0xE4])
+        )
+        #expect(payload == .motionPeriod(expected))
+
+        // 2-byte header-only payload decodes cleanly with empty motionSymbols
+        let (_, headerOnly) = RingEvent.decodeEventBody(tag: 0x6B, body: Data([0x13, 0x05]))
+        #expect(headerOnly == .motionPeriod(MotionPeriod(
+            periodCode: 0x0305,
+            leadingSymbolCount: 1,
+            motionSymbols: [],
+            rawBody: Data([0x13, 0x05])
+        )))
+
+        // Short (< 2B) payload falls back cleanly to .motion
+        let (shortName, shortPayload) = RingEvent.decodeEventBody(tag: 0x6B, body: Data([0x3A]))
+        #expect(shortName == "motion_period")
+        #expect(shortPayload == .motion(intensityValues: [58.0]))
+    }
 }
 

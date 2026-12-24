@@ -90,12 +90,12 @@ struct OpenRingUITests {
         #expect(TemperatureUnit.current == .celsius)
     }
 
-    @Test("OpenRingVersion exposes canonical v0.6 app version, release tag, and GitHub release URL")
+    @Test("OpenRingVersion exposes canonical v0.7 app version, release tag, and GitHub release URL")
     func testOpenRingVersionMetadata() {
-        #expect(OpenRingVersion.appVersion == "0.6.0")
-        #expect(OpenRingVersion.releaseTag == "v0.6")
+        #expect(OpenRingVersion.appVersion == "0.7.0")
+        #expect(OpenRingVersion.releaseTag == "v0.7")
         #expect(OpenRingVersion.githubRepoURL.absoluteString == "https://github.com/AMathur20/OpenRing")
-        #expect(OpenRingVersion.githubReleaseURL.absoluteString == "https://github.com/AMathur20/OpenRing/releases/tag/v0.6")
+        #expect(OpenRingVersion.githubReleaseURL.absoluteString == "https://github.com/AMathur20/OpenRing/releases/tag/v0.7")
     }
 
     @Test("SettingsViewModel observes live LLMInferenceService runtime snapshots without app restart")
@@ -1139,7 +1139,7 @@ struct OpenRingUITests {
 
         let report = vm.formattedRawTagInspectorReport()
         #expect(report.contains("OpenRing Raw Event Tag Inspector Report"))
-        #expect(report.contains("Release Tag: v0.6"))
+        #expect(report.contains("Release Tag: v0.7"))
         #expect(report.contains("Ring Firmware: 3.0.1 | Battery: 84%"))
         #expect(report.contains("=== Observed Packet Tags (2) ==="))
         #expect(report.contains("0x80 green_ibi_quality [Recognized] | 2x"))
@@ -1645,5 +1645,173 @@ struct OpenRingUITests {
         #expect(!vm.synthesisText.isEmpty)
         let persisted = try #require(try await db.fetchDailyEvaluation(for: "2026-12-23"))
         #expect(persisted.aiSynthesisSource == "ring_burst")
+    }
+
+    // MARK: - v0.7 Daily Steps Counter UI & Preferences Tests
+
+    @Test("DailyStepGoalPreference and DistanceUnit default/persist cleanly and format US miles vs metric km")
+    func testDailyStepGoalPreferenceAndDistanceFormatting() {
+        let previousGoal = UserDefaults.standard.object(forKey: DailyStepGoalPreference.defaultsKey)
+        let previousDistanceUnit = UserDefaults.standard.object(forKey: DistanceUnit.defaultsKey)
+        defer {
+            if let previousGoal {
+                UserDefaults.standard.set(previousGoal, forKey: DailyStepGoalPreference.defaultsKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: DailyStepGoalPreference.defaultsKey)
+            }
+            if let previousDistanceUnit {
+                UserDefaults.standard.set(previousDistanceUnit, forKey: DistanceUnit.defaultsKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: DistanceUnit.defaultsKey)
+            }
+        }
+
+        #expect(DailyStepGoalPreference.defaultGoal == 8_000)
+        #expect(DailyStepGoalPreference.presets == [4_000, 5_000, 6_000, 7_000, 8_000, 10_000, 12_000, 15_000, 20_000])
+
+        // Unset, zero, or negative falls back to defaultGoal (8,000)
+        UserDefaults.standard.removeObject(forKey: DailyStepGoalPreference.defaultsKey)
+        #expect(DailyStepGoalPreference.current == 8_000)
+
+        UserDefaults.standard.set(0, forKey: DailyStepGoalPreference.defaultsKey)
+        #expect(DailyStepGoalPreference.current == 8_000)
+
+        UserDefaults.standard.set(-500, forKey: DailyStepGoalPreference.defaultsKey)
+        #expect(DailyStepGoalPreference.current == 8_000)
+
+        // Valid stored goal persists
+        UserDefaults.standard.set(12_000, forKey: DailyStepGoalPreference.defaultsKey)
+        #expect(DailyStepGoalPreference.current == 12_000)
+
+        // Grouping formatting
+        #expect(DailyStepGoalPreference.formattedGoal(8_000) == "8,000")
+        #expect(DailyStepGoalPreference.formattedGoal(15_000) == "15,000")
+        #expect(DailyStepGoalPreference.formattedGoal(0) == "0")
+
+        // Independent DistanceUnit preference (defaults to US miles, toggles to km)
+        UserDefaults.standard.removeObject(forKey: DistanceUnit.defaultsKey)
+        #expect(DistanceUnit.current == .miles)
+        UserDefaults.standard.set("km", forKey: DistanceUnit.defaultsKey)
+        #expect(DistanceUnit.current == .kilometers)
+        UserDefaults.standard.set("invalid", forKey: DistanceUnit.defaultsKey)
+        #expect(DistanceUnit.current == .miles)
+
+        #expect(DistanceUnit.miles.formatDistance(meters: 1_609.344) == "1.00 mi")
+        #expect(DistanceUnit.kilometers.formatDistance(meters: 2_500.0) == "2.50 km")
+        #expect(DistanceUnit.miles.formatDistance(meters: -50.0) == "0.00 mi")
+        #expect(DistanceUnit.kilometers.formatDistance(meters: -50.0) == "0.00 km")
+
+        // Backwards-compatible TemperatureUnit helper
+        #expect(TemperatureUnit.fahrenheit.formatDistance(meters: 1_609.344) == "1.00 mi")
+        #expect(TemperatureUnit.celsius.formatDistance(meters: 2_500.0) == "2.50 km")
+    }
+
+    @Test("SettingsViewModel refreshes totalActivityIntervals and exports Activity & Steps CSV/JSON temp files")
+    @MainActor
+    func testSettingsActivityStatsAndFileBasedExports() async throws {
+        let db = try DatabaseService(inMemory: true, logger: DiagnosticLogger(capacity: 50))
+        let vm = SettingsViewModel(database: db, keyStore: InMemoryAuthKeyStore())
+
+        let baseTs: Int64 = 1_751_000_040_000
+        try await db.saveActivityIntervals([
+            ActivityIntervalRecord(
+                timestampMs: baseTs,
+                metValue: 3.2,
+                estimatedSteps: 93,
+                activeSeconds: 60,
+                activeCalories: 2.7,
+                source: "activity_0x50"
+            ),
+            ActivityIntervalRecord(
+                timestampMs: baseTs + 60_000,
+                metValue: 2.1,
+                estimatedSteps: 36,
+                activeSeconds: 60,
+                activeCalories: 1.35,
+                source: "motion_0x47"
+            )
+        ])
+
+        await vm.refreshDatabaseStats()
+        #expect(vm.totalActivityIntervals == 2)
+
+        // CSV export
+        let csv = await vm.exportActivityToCSV()
+        #expect(csv.contains("timestampMs,metValue,estimatedSteps,activeSeconds,activeCalories,source"))
+        #expect(csv.contains("\(baseTs),3.2,93,60,2.7,activity_0x50"))
+        #expect(csv.contains("\(baseTs + 60_000),2.1,36,60,1.35,motion_0x47"))
+        #expect(vm.exportFormat == "CSV")
+        #expect(vm.exportTitle == "Activity & Steps (CSV)")
+        let csvURL = try #require(vm.exportFileURL)
+        #expect(csvURL.lastPathComponent == "openring-activity.csv")
+        #expect(try String(contentsOf: csvURL, encoding: .utf8) == csv)
+
+        // JSON export
+        let json = await vm.exportActivityToJSON()
+        #expect(json.contains("\"source\" : \"activity_0x50\""))
+        #expect(json.contains("\"estimatedSteps\" : 93"))
+        #expect(vm.exportFormat == "JSON")
+        #expect(vm.exportTitle == "Activity & Steps (JSON)")
+        let jsonURL = try #require(vm.exportFileURL)
+        #expect(jsonURL.lastPathComponent == "openring-activity.json")
+        #expect(try String(contentsOf: jsonURL, encoding: .utf8) == json)
+    }
+
+    @Test("DashboardViewModel loads dailyActivitySummary, trendActivitySummaries, and updates on step goal refresh")
+    @MainActor
+    func testDashboardDailyActivitySummaryTrendAndGoalRefresh() async throws {
+        let db = try DatabaseService(inMemory: true, logger: DiagnosticLogger(capacity: 50))
+        let vm = DashboardViewModel(database: db)
+
+        let day1NoonMs = try wakeTimestampMs(forDate: "2026-06-27", hour: 12, minute: 0)
+        let day2MorningMs = try wakeTimestampMs(forDate: "2026-06-28", hour: 9, minute: 0)
+
+        try await db.saveActivityIntervals([
+            ActivityIntervalRecord(
+                timestampMs: day1NoonMs,
+                metValue: 3.5,
+                estimatedSteps: 100,
+                activeSeconds: 60,
+                activeCalories: 3.1,
+                source: "activity_0x50"
+            ),
+            ActivityIntervalRecord(
+                timestampMs: day2MorningMs,
+                metValue: 4.0,
+                estimatedSteps: 105,
+                activeSeconds: 60,
+                activeCalories: 3.7,
+                source: "activity_0x50"
+            ),
+            ActivityIntervalRecord(
+                timestampMs: day2MorningMs + 60_000,
+                metValue: 2.5,
+                estimatedSteps: 60,
+                activeSeconds: 60,
+                activeCalories: 1.8,
+                source: "activity_0x50"
+            )
+        ])
+
+        try await db.saveDailyEvaluation(DailyEvaluationRecord(
+            evaluationDate: "2026-06-28",
+            readinessScore: 85,
+            sleepScore: 86,
+            rhrBaseline: 52.0,
+            hrvBaseline: 64.0,
+            generatedAt: day2MorningMs
+        ))
+
+        await vm.refresh(for: "2026-06-28")
+        #expect(vm.hasDailyActivity == true)
+        let summary = try #require(vm.dailyActivitySummary)
+        #expect(summary.dateString == "2026-06-28")
+        #expect(summary.totalSteps == 165)
+        #expect(summary.usesActivityMetPackets == true)
+        #expect(vm.trendActivitySummaries.count == 2)
+
+        await vm.refreshDailyActivity(forDate: "2026-06-28", stepGoal: 10_000)
+        #expect(vm.dailyActivitySummary?.stepGoal == 10_000)
+        #expect(vm.trendActivitySummaries.allSatisfy { $0.stepGoal == 10_000 })
     }
 }

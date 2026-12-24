@@ -7,11 +7,17 @@ import OpenRingStorage
 public struct ReadinessDashboardView: View {
     @ObservedObject public var viewModel: DashboardViewModel
     @AppStorage(TemperatureUnit.defaultsKey) private var temperatureUnitRaw: String = TemperatureUnit.fahrenheit.rawValue
+    @AppStorage(DistanceUnit.defaultsKey) private var distanceUnitRaw: String = DistanceUnit.miles.rawValue
+    @AppStorage(DailyStepGoalPreference.defaultsKey) private var dailyStepGoal: Int = DailyStepGoalPreference.defaultGoal
     private let observeBLE: Bool
     private let onNavigateToSettings: (() -> Void)?
 
     private var temperatureUnit: TemperatureUnit {
         TemperatureUnit(rawValue: temperatureUnitRaw) ?? .fahrenheit
+    }
+
+    private var distanceUnit: DistanceUnit {
+        DistanceUnit(rawValue: distanceUnitRaw) ?? .miles
     }
 
     public init(
@@ -42,6 +48,9 @@ public struct ReadinessDashboardView: View {
                     }
 
                     if !viewModel.hasEvaluation {
+                        if let activity = viewModel.dailyActivitySummary {
+                            DailyStepsCard(summary: activity, distanceUnit: distanceUnit)
+                        }
                         if viewModel.hasDaytimeTelemetry, let summary = viewModel.daytimeSummary {
                             daytimeVitalsCard(summary)
                         }
@@ -122,6 +131,11 @@ public struct ReadinessDashboardView: View {
                             readinessContributorsCard(contributors)
                         }
 
+                        // Daily Steps & Activity Summary (v0.7)
+                        if let activity = viewModel.dailyActivitySummary {
+                            DailyStepsCard(summary: activity, distanceUnit: distanceUnit)
+                        }
+
                         // Live Daytime Vitals (0x80 IBI & 0x46 Temp)
                         if viewModel.hasDaytimeTelemetry, let summary = viewModel.daytimeSummary {
                             daytimeVitalsCard(summary)
@@ -133,6 +147,7 @@ public struct ReadinessDashboardView: View {
                                 evaluations: viewModel.trendEvaluations,
                                 selectedRange: $viewModel.selectedTrendRange,
                                 temperatureUnit: temperatureUnit,
+                                activitySummaries: viewModel.trendActivitySummaries,
                                 onRangeChanged: { newRange in
                                     Task { await viewModel.setTrendRange(newRange) }
                                 }
@@ -154,6 +169,14 @@ public struct ReadinessDashboardView: View {
                     viewModel.startObservingBLE()
                 }
                 await viewModel.refresh()
+            }
+            .onChange(of: dailyStepGoal) { _, newGoal in
+                Task {
+                    await viewModel.refreshDailyActivity(
+                        forDate: viewModel.selectedDateString,
+                        stepGoal: newGoal
+                    )
+                }
             }
         }
     }

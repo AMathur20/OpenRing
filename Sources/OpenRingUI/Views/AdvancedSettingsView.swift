@@ -115,6 +115,26 @@ public struct AdvancedSettingsView: View {
                     exportRowLabel(title: "Daily Evaluations (JSON)", icon: "doc.text")
                 }
                 .disabled(viewModel.isExporting)
+
+                Button {
+                    Task {
+                        _ = await viewModel.exportActivityToCSV()
+                        viewModel.showingExportSheet = true
+                    }
+                } label: {
+                    exportRowLabel(title: "Activity & Steps (CSV)", icon: "figure.walk")
+                }
+                .disabled(viewModel.isExporting)
+
+                Button {
+                    Task {
+                        _ = await viewModel.exportActivityToJSON()
+                        viewModel.showingExportSheet = true
+                    }
+                } label: {
+                    exportRowLabel(title: "Activity & Steps (JSON)", icon: "figure.walk.circle")
+                }
+                .disabled(viewModel.isExporting)
             }
 
             // Section 3: Diagnostics & Hardware Triage
@@ -209,6 +229,14 @@ public struct AdvancedSettingsView: View {
                     Text("Daily Evaluations")
                     Spacer()
                     Text("\(viewModel.totalDailyEvaluations)")
+                        .fontWeight(.medium)
+                        .foregroundColor(.secondary)
+                }
+
+                HStack {
+                    Text("Activity Intervals")
+                    Spacer()
+                    Text("\(viewModel.totalActivityIntervals)")
                         .fontWeight(.medium)
                         .foregroundColor(.secondary)
                 }

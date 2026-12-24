@@ -341,10 +341,12 @@ public actor LLMInferenceService {
         let evaluation: DailyEvaluationRecord
         let priorEvaluation: DailyEvaluationRecord?
         let episode: SleepEpisodeRecord?
+        let priorDayActivity: DailyActivitySummary?
+        let todayActivity: DailyActivitySummary?
         let rawStream: AsyncStream<String>
 
         do {
-            // 3. Retrieve Date-Matched Records & Pre-Night Baseline from Storage
+            // 3. Retrieve Date-Matched Records, Pre-Night Baseline, & Contextual Daily Activity from Storage
             guard let db = self.database else {
                 throw InferenceError.evaluationRecordNotFound("DatabaseService dependency not provided")
             }
@@ -356,6 +358,25 @@ public actor LLMInferenceService {
             evaluation = fetchedEval
             priorEvaluation = try await database.fetchPreviousDailyEvaluation(before: date)
             episode = try await database.fetchSleepEpisode(forDate: date)
+
+            let savedGoal = UserDefaults.standard.integer(forKey: "org.openring.preferences.dailyStepGoal")
+            let stepGoal = savedGoal > 0 ? savedGoal : 8_000
+            let useMetricDistance = (UserDefaults.standard.string(forKey: "org.openring.preferences.distanceUnit") == "km")
+
+            if let prevDate = Self.previousCalendarDate(before: date),
+               let fetchedPrior = try? await database.fetchDailyActivitySummary(forDate: prevDate, stepGoal: stepGoal),
+               fetchedPrior.intervalCount > 0 {
+                priorDayActivity = fetchedPrior
+            } else {
+                priorDayActivity = nil
+            }
+
+            if let fetchedToday = try? await database.fetchDailyActivitySummary(forDate: date, stepGoal: stepGoal),
+               fetchedToday.intervalCount > 0 {
+                todayActivity = fetchedToday
+            } else {
+                todayActivity = nil
+            }
 
             // 4. Lazy-load configured GGUF model if not currently resident in memory
             if !(await activeBackend.isLoaded), let configuredURL = self.configuredModelFileURL {
@@ -371,14 +392,17 @@ public actor LLMInferenceService {
             await serviceLogger.log(
                 .ai,
                 level: .info,
-                "Starting synthesis for \(date) (backend=\(backendTag), simulated=\(backendIsSimulated), hasSleepEpisode=\(episode != nil), hasPriorBaseline=\(priorEvaluation != nil))"
+                "Starting synthesis for \(date) (backend=\(backendTag), simulated=\(backendIsSimulated), hasSleepEpisode=\(episode != nil), hasPriorBaseline=\(priorEvaluation != nil), hasPriorActivity=\(priorDayActivity != nil))"
             )
 
-            // 5. Construct Formatted Qwen3 ChatML Prompt (using pre-night EMA baselines when available) & Start Generation
+            // 5. Construct Formatted Qwen3 ChatML Prompt (using pre-night EMA baselines & daily activity context when available) & Start Generation
             let prompt = PromptBuilder.buildPrompt(
                 evaluation: evaluation,
                 episode: episode,
                 priorEvaluation: priorEvaluation,
+                priorDayActivity: priorDayActivity,
+                todayActivity: todayActivity,
+                useMetricDistance: useMetricDistance,
                 format: .qwen3NoThink
             )
             rawStream = try await activeBackend.generate(prompt: prompt, maxTokens: maxTokens)
@@ -595,5 +619,18 @@ public actor LLMInferenceService {
             self.activeStreamTask = nil
             self.isBusy = false
         }
+    }
+
+    private static func previousCalendarDate(before dateString: String) -> String? {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar.current
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .current
+        formatter.dateFormat = "yyyy-MM-dd"
+        guard let date = formatter.date(from: dateString),
+              let prev = Calendar.current.date(byAdding: .day, value: -1, to: date) else {
+            return nil
+        }
+        return formatter.string(from: prev)
     }
 }

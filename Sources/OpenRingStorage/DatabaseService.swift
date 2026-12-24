@@ -502,6 +502,41 @@ public actor DatabaseService {
                 throw DatabaseError.migrationFailed("v6_ai_synthesis_metadata: \(error.localizedDescription)")
             }
         }
+
+        // Migration v7: Daily Steps Counter & 1-minute activity MET intervals (DEC-022, DEC-027)
+        if !(try hasMigration("v7_activity_steps", db: db, logger: logger)) {
+            try execute(sql: "BEGIN TRANSACTION;", db: db, logger: logger)
+            do {
+                try execute(sql: """
+                    CREATE TABLE IF NOT EXISTS \(ActivityIntervalRecord.databaseTableName) (
+                        timestampMs INTEGER PRIMARY KEY,
+                        metValue REAL NOT NULL,
+                        estimatedSteps INTEGER NOT NULL,
+                        activeSeconds INTEGER NOT NULL,
+                        activeCalories REAL NOT NULL,
+                        source TEXT NOT NULL
+                    );
+                """, db: db, logger: logger)
+                try execute(
+                    sql: "CREATE INDEX IF NOT EXISTS idx_activity_ts ON \(ActivityIntervalRecord.databaseTableName) (timestampMs);",
+                    db: db,
+                    logger: logger
+                )
+
+                let now = Int64(Date().timeIntervalSince1970 * 1000)
+                try execute(
+                    sql: "INSERT INTO schema_migrations (version, applied_at) VALUES ('v7_activity_steps', \(now));",
+                    db: db,
+                    logger: logger
+                )
+                try execute(sql: "COMMIT;", db: db, logger: logger)
+                logger.logAsync(.database, level: .info, "Applied migration v7_activity_steps")
+            } catch {
+                try? execute(sql: "ROLLBACK;", db: db, logger: logger)
+                logger.logAsync(.database, level: .error, "Migration v7_activity_steps rolled back: \(error.localizedDescription)")
+                throw DatabaseError.migrationFailed("v7_activity_steps: \(error.localizedDescription)")
+            }
+        }
     }
 
     // MARK: - Transaction Management
@@ -740,13 +775,58 @@ public actor DatabaseService {
         }
     }
 
-    /// Atomically persists an entire sync batch (raw packets, biometrics, temperatures, and sleep episodes)
+    /// Persists 1-minute activity intervals atomically, enforcing `activity_0x50` precedence over `motion_0x47`.
+    public func saveActivityIntervals(_ intervals: [ActivityIntervalRecord]) throws {
+        guard !intervals.isEmpty else { return }
+        try performTransaction {
+            guard let db = self.db else { throw DatabaseError.connectionFailed("Database closed") }
+            let sql = """
+                INSERT INTO \(ActivityIntervalRecord.databaseTableName)
+                (timestampMs, metValue, estimatedSteps, activeSeconds, activeCalories, source)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(timestampMs) DO UPDATE SET
+                    metValue = excluded.metValue,
+                    estimatedSteps = excluded.estimatedSteps,
+                    activeSeconds = excluded.activeSeconds,
+                    activeCalories = excluded.activeCalories,
+                    source = excluded.source
+                WHERE excluded.source = 'activity_0x50' OR \(ActivityIntervalRecord.databaseTableName).source != 'activity_0x50';
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                let msg = String(cString: sqlite3_errmsg(db))
+                logger.logAsync(.database, level: .error, "saveActivityIntervals prepare failed: \(msg)")
+                throw DatabaseError.prepareFailed(msg)
+            }
+            defer { sqlite3_finalize(stmt) }
+
+            for interval in intervals {
+                sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
+                sqlite3_bind_int64(stmt, 1, interval.timestampMs)
+                sqlite3_bind_double(stmt, 2, interval.metValue)
+                sqlite3_bind_int(stmt, 3, Int32(interval.estimatedSteps))
+                sqlite3_bind_int(stmt, 4, Int32(interval.activeSeconds))
+                sqlite3_bind_double(stmt, 5, interval.activeCalories)
+                sqlite3_bind_text(stmt, 6, (interval.source as NSString).utf8String, -1, SQLITE_TRANSIENT)
+
+                guard sqlite3_step(stmt) == SQLITE_DONE else {
+                    let msg = String(cString: sqlite3_errmsg(db))
+                    logger.logAsync(.database, level: .error, "saveActivityIntervals step failed: \(msg)")
+                    throw DatabaseError.stepFailed(msg)
+                }
+            }
+        }
+    }
+
+    /// Atomically persists an entire sync batch (raw packets, biometrics, temperatures, sleep episodes, and activity intervals)
     /// inside a single SQLite WAL transaction with zero actor suspension between statements.
     public func saveSyncBatch(
         rawPackets: [RawIngestionRecord],
         biometrics: [BiometricSampleRecord],
         temperatures: [TemperatureTelemetryRecord],
-        sleepEpisodes: [SleepEpisodeRecord]
+        sleepEpisodes: [SleepEpisodeRecord],
+        activityIntervals: [ActivityIntervalRecord] = []
     ) throws {
         try performTransaction {
             if !rawPackets.isEmpty {
@@ -760,6 +840,9 @@ public actor DatabaseService {
             }
             if !sleepEpisodes.isEmpty {
                 try saveSleepEpisodes(sleepEpisodes)
+            }
+            if !activityIntervals.isEmpty {
+                try saveActivityIntervals(activityIntervals)
             }
         }
     }
@@ -1405,6 +1488,12 @@ public actor DatabaseService {
         try execute(sql: "DELETE FROM \(SleepEpisodeRecord.databaseTableName);")
     }
 
+    /// Deletes all persisted 1-minute activity intervals prior to full lossless raw reprocessing so stale
+    /// or pre-calibration activity rows are cleanly rebuilt from `raw_ingestion_log`.
+    public func deleteAllActivityIntervals() throws {
+        try execute(sql: "DELETE FROM \(ActivityIntervalRecord.databaseTableName);")
+    }
+
     /// Deletes stale `daily_evaluations` rows whose `evaluationDate` is not in `dates`
     /// while preserving all valid dates' rows (including their `aiSynthesisMarkdown` and `aiModelTag`).
     public func deleteDailyEvaluationsNotIn(dates: Set<String>) throws {
@@ -1569,6 +1658,219 @@ public actor DatabaseService {
         return results
     }
 
+    // MARK: - Activity & Steps Queries
+
+    /// Queries 1-minute activity intervals within `[startMs, endMs]`, ordered chronologically ASC.
+    public func fetchActivityIntervals(from startMs: Int64, to endMs: Int64) throws -> [ActivityIntervalRecord] {
+        guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
+        let sql = """
+            SELECT timestampMs, metValue, estimatedSteps, activeSeconds, activeCalories, source
+            FROM \(ActivityIntervalRecord.databaseTableName)
+            WHERE timestampMs >= ? AND timestampMs <= ?
+            ORDER BY timestampMs ASC;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchActivityIntervals prepare failed: \(msg)")
+            throw DatabaseError.prepareFailed(msg)
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_int64(stmt, 1, startMs)
+        sqlite3_bind_int64(stmt, 2, endMs)
+
+        var results: [ActivityIntervalRecord] = []
+        var rc = sqlite3_step(stmt)
+        while rc == SQLITE_ROW {
+            results.append(Self.decodeActivityInterval(from: stmt))
+            rc = sqlite3_step(stmt)
+        }
+        guard rc == SQLITE_DONE else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchActivityIntervals step failed (rc=\(rc)): \(msg)")
+            throw DatabaseError.queryFailed(msg)
+        }
+        return results
+    }
+
+    /// Queries all persisted activity intervals ordered chronologically ASC.
+    public func fetchAllActivityIntervals() throws -> [ActivityIntervalRecord] {
+        guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
+        let sql = """
+            SELECT timestampMs, metValue, estimatedSteps, activeSeconds, activeCalories, source
+            FROM \(ActivityIntervalRecord.databaseTableName)
+            ORDER BY timestampMs ASC;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchAllActivityIntervals prepare failed: \(msg)")
+            throw DatabaseError.prepareFailed(msg)
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        var results: [ActivityIntervalRecord] = []
+        var rc = sqlite3_step(stmt)
+        while rc == SQLITE_ROW {
+            results.append(Self.decodeActivityInterval(from: stmt))
+            rc = sqlite3_step(stmt)
+        }
+        guard rc == SQLITE_DONE else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchAllActivityIntervals step failed (rc=\(rc)): \(msg)")
+            throw DatabaseError.queryFailed(msg)
+        }
+        return results
+    }
+
+    /// Aggregates daily steps, distance, active calories, intensity zones, and 24-hour distribution for `evaluationDate` (`'YYYY-MM-DD'`).
+    /// Returns `nil` when zero activity intervals exist for that date.
+    public func fetchDailyActivitySummary(
+        forDate evaluationDate: String,
+        stepGoal: Int = 8_000,
+        timeZone: TimeZone = .current
+    ) throws -> DailyActivitySummary? {
+        guard let (dayStartMs, nextDayStartMs) = Self.dayBoundsMs(for: evaluationDate, timeZone: timeZone) else {
+            logger.logAsync(.database, level: .warning, "fetchDailyActivitySummary(forDate:) received invalid date '\(evaluationDate)'")
+            return nil
+        }
+
+        let intervals = try fetchActivityIntervals(from: dayStartMs, to: nextDayStartMs - 1)
+        guard !intervals.isEmpty else { return nil }
+        return Self.buildDailyActivitySummary(
+            dateString: evaluationDate,
+            intervals: intervals,
+            stepGoal: stepGoal,
+            timeZone: timeZone
+        )
+    }
+
+    /// Aggregates daily activity summaries across an inclusive date range `[startDate, endDate]` (`'YYYY-MM-DD'`), sorted ascending by `dateString`.
+    public func fetchDailyActivitySummaries(
+        from startDate: String,
+        to endDate: String,
+        stepGoal: Int = 8_000,
+        timeZone: TimeZone = .current
+    ) throws -> [DailyActivitySummary] {
+        guard let (rangeStartMs, _) = Self.dayBoundsMs(for: startDate, timeZone: timeZone),
+              let (_, nextEndDayMs) = Self.dayBoundsMs(for: endDate, timeZone: timeZone),
+              rangeStartMs < nextEndDayMs else {
+            return []
+        }
+
+        let intervals = try fetchActivityIntervals(from: rangeStartMs, to: nextEndDayMs - 1)
+        guard !intervals.isEmpty else { return [] }
+
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+
+        var grouped: [String: [ActivityIntervalRecord]] = [:]
+        for interval in intervals {
+            let dateKey = formatter.string(from: Date(timeIntervalSince1970: Double(interval.timestampMs) / 1000.0))
+            grouped[dateKey, default: []].append(interval)
+        }
+
+        return grouped.keys.sorted().compactMap { dateKey in
+            guard let dayIntervals = grouped[dateKey], !dayIntervals.isEmpty else { return nil }
+            return Self.buildDailyActivitySummary(
+                dateString: dateKey,
+                intervals: dayIntervals,
+                stepGoal: stepGoal,
+                timeZone: timeZone
+            )
+        }
+    }
+
+    private static func decodeActivityInterval(from stmt: OpaquePointer?) -> ActivityIntervalRecord {
+        let timestampMs = sqlite3_column_int64(stmt, 0)
+        let metValue = sqlite3_column_double(stmt, 1)
+        let estimatedSteps = Int(sqlite3_column_int(stmt, 2))
+        let activeSeconds = Int(sqlite3_column_int(stmt, 3))
+        let activeCalories = sqlite3_column_double(stmt, 4)
+        let source = sqlite3_column_text(stmt, 5).map { String(cString: $0) } ?? "motion_0x47"
+        return ActivityIntervalRecord(
+            timestampMs: timestampMs,
+            metValue: metValue,
+            estimatedSteps: estimatedSteps,
+            activeSeconds: activeSeconds,
+            activeCalories: activeCalories,
+            source: source
+        )
+    }
+
+    private static func buildDailyActivitySummary(
+        dateString: String,
+        intervals: [ActivityIntervalRecord],
+        stepGoal: Int,
+        timeZone: TimeZone
+    ) -> DailyActivitySummary {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+
+        // Day-level precedence: when authoritative 0x50 MET summaries exist on this date, compute all daily
+        // totals strictly from `activity_0x50` so noisy `motion_0x47` sleep/gap rows cannot contaminate totals.
+        let authoritative = intervals.filter { $0.source == "activity_0x50" }
+        let usesActivityMetPackets = !authoritative.isEmpty
+        let effectiveIntervals = usesActivityMetPackets ? authoritative : intervals
+
+        var totalSteps = 0
+        var totalCalories = 0.0
+        var lowMinutes = 0
+        var mediumMinutes = 0
+        var highMinutes = 0
+        var peakMet = 0.0
+        var hourlySteps = Array(repeating: 0, count: 24)
+
+        for interval in effectiveIntervals {
+            totalSteps += max(0, interval.estimatedSteps)
+            totalCalories += max(0.0, interval.activeCalories)
+            if interval.metValue > peakMet {
+                peakMet = interval.metValue
+            }
+
+            switch SignalProcessor.classifyActivityZone(met: interval.metValue) {
+            case .inactive:
+                break
+            case .low:
+                lowMinutes += 1
+            case .medium:
+                mediumMinutes += 1
+            case .high:
+                highMinutes += 1
+            }
+
+            let date = Date(timeIntervalSince1970: Double(interval.timestampMs) / 1000.0)
+            let hour = calendar.component(.hour, from: date)
+            if (0..<24).contains(hour) {
+                hourlySteps[hour] += max(0, interval.estimatedSteps)
+            }
+        }
+
+        let totalActiveMinutes = lowMinutes + mediumMinutes + highMinutes
+        let distanceMeters = SignalProcessor.estimateDistanceMeters(steps: totalSteps)
+        let roundedCalories = round(totalCalories * 10.0) / 10.0
+
+        return DailyActivitySummary(
+            dateString: dateString,
+            totalSteps: totalSteps,
+            stepGoal: stepGoal,
+            estimatedDistanceMeters: distanceMeters,
+            activeCalories: roundedCalories,
+            lowActivityMinutes: lowMinutes,
+            mediumActivityMinutes: mediumMinutes,
+            highActivityMinutes: highMinutes,
+            totalActiveMinutes: totalActiveMinutes,
+            peakMet: peakMet,
+            intervalCount: effectiveIntervals.count,
+            hourlySteps: hourlySteps,
+            usesActivityMetPackets: usesActivityMetPackets
+        )
+    }
+
     // MARK: - Database Diagnostics & Sovereignty Statistics
 
     public struct DatabaseStats: Sendable, Equatable {
@@ -1577,6 +1879,7 @@ public actor DatabaseService {
         public let sleepCount: Int
         public let evalCount: Int
         public let rawPacketCount: Int
+        public let activityCount: Int
         public let sizeKB: Int
 
         public init(
@@ -1585,6 +1888,7 @@ public actor DatabaseService {
             sleepCount: Int,
             evalCount: Int,
             rawPacketCount: Int = 0,
+            activityCount: Int = 0,
             sizeKB: Int
         ) {
             self.biometricCount = biometricCount
@@ -1592,6 +1896,7 @@ public actor DatabaseService {
             self.sleepCount = sleepCount
             self.evalCount = evalCount
             self.rawPacketCount = rawPacketCount
+            self.activityCount = activityCount
             self.sizeKB = sizeKB
         }
     }
@@ -1602,6 +1907,7 @@ public actor DatabaseService {
         let sleeps = try countRows(table: SleepEpisodeRecord.databaseTableName)
         let evals = try countRows(table: DailyEvaluationRecord.databaseTableName)
         let rawPackets = try countRows(table: RawIngestionRecord.databaseTableName)
+        let activities = try countRows(table: ActivityIntervalRecord.databaseTableName)
 
         var sizeKB = 0
         if databasePath != ":memory:" {
@@ -1621,6 +1927,7 @@ public actor DatabaseService {
             sleepCount: sleeps,
             evalCount: evals,
             rawPacketCount: rawPackets,
+            activityCount: activities,
             sizeKB: sizeKB
         )
     }

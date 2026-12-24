@@ -110,6 +110,7 @@ public struct RawTagSummary: Sendable, Identifiable, Equatable {
         case 0x58: return ("sleep_summary_4", true)
         case 0x5A: return ("sleep_phase_data", true)
         case 0x47: return ("motion_event", true)
+        case 0x50: return ("activity_info", true)
         case 0x6B: return ("motion_period", true)
         case 0x72: return ("sleep_acm_period", true)
         case 0x5D: return ("hrv_event", true)
@@ -124,7 +125,6 @@ public struct RawTagSummary: Sendable, Identifiable, Equatable {
         case 0x43: return ("debug_log (raw)", false)
         case 0x45: return ("debug_state (raw)", false)
         case 0x4A: return ("ppg_amplitude (raw)", false)
-        case 0x50: return ("activity_info (raw)", false)
         case 0x5B: return ("ble_connection (raw)", false)
         case 0x5C: return ("sleep_session_meta (raw)", false)
         case 0x61: return ("debug_data (raw)", false)
@@ -374,6 +374,91 @@ public struct DaytimeBiometricsSummary: Sendable, Equatable {
     }
 }
 
+/// 1-minute aligned daytime/activity MET & estimated step interval stored in `activity_intervals` (`v7_activity_steps`).
+public struct ActivityIntervalRecord: Codable, Sendable, Equatable, Identifiable {
+    public static let databaseTableName = "activity_intervals"
+
+    public var id: Int64 { timestampMs }
+    public let timestampMs: Int64
+    public let metValue: Double
+    public let estimatedSteps: Int
+    public let activeSeconds: Int
+    public let activeCalories: Double
+    /// Telemetry source tag (`"activity_0x50"` preferred over `"motion_0x47"` fallback).
+    public let source: String
+
+    public init(
+        timestampMs: Int64,
+        metValue: Double,
+        estimatedSteps: Int,
+        activeSeconds: Int,
+        activeCalories: Double,
+        source: String
+    ) {
+        self.timestampMs = timestampMs
+        self.metValue = metValue
+        self.estimatedSteps = estimatedSteps
+        self.activeSeconds = activeSeconds
+        self.activeCalories = activeCalories
+        self.source = source
+    }
+}
+
+/// Aggregated daily steps, distance, active calories, intensity zones, and 24-hour breakdown for a local calendar date.
+public struct DailyActivitySummary: Sendable, Codable, Equatable, Identifiable {
+    public var id: String { dateString }
+    public let dateString: String // 'YYYY-MM-DD'
+    public let totalSteps: Int
+    public let stepGoal: Int
+    public let estimatedDistanceMeters: Double
+    public let activeCalories: Double
+    public let lowActivityMinutes: Int
+    public let mediumActivityMinutes: Int
+    public let highActivityMinutes: Int
+    public let totalActiveMinutes: Int
+    public let peakMet: Double
+    public let intervalCount: Int
+    /// 24-element hourly step totals (`0...23`) in the requested local `TimeZone`.
+    public let hourlySteps: [Int]
+    /// `true` when at least one `0x50` (`activity_0x50`) MET interval contributed to this date's totals.
+    public let usesActivityMetPackets: Bool
+
+    /// Fractional progress (`0.0...1.0`) toward `stepGoal`.
+    public var goalProgress: Double {
+        stepGoal > 0 ? min(1.0, max(0.0, Double(totalSteps) / Double(stepGoal))) : 0.0
+    }
+
+    public init(
+        dateString: String,
+        totalSteps: Int,
+        stepGoal: Int,
+        estimatedDistanceMeters: Double,
+        activeCalories: Double,
+        lowActivityMinutes: Int,
+        mediumActivityMinutes: Int,
+        highActivityMinutes: Int,
+        totalActiveMinutes: Int,
+        peakMet: Double,
+        intervalCount: Int,
+        hourlySteps: [Int],
+        usesActivityMetPackets: Bool
+    ) {
+        self.dateString = dateString
+        self.totalSteps = totalSteps
+        self.stepGoal = stepGoal
+        self.estimatedDistanceMeters = estimatedDistanceMeters
+        self.activeCalories = activeCalories
+        self.lowActivityMinutes = lowActivityMinutes
+        self.mediumActivityMinutes = mediumActivityMinutes
+        self.highActivityMinutes = highActivityMinutes
+        self.totalActiveMinutes = totalActiveMinutes
+        self.peakMet = peakMet
+        self.intervalCount = intervalCount
+        self.hourlySteps = hourlySteps
+        self.usesActivityMetPackets = usesActivityMetPackets
+    }
+}
+
 /// Summary returned by `SyncCoordinator.reprocessStoredRawPackets(recomputeEvaluations:)`.
 public struct RawReprocessSummary: Sendable, Equatable {
     public let rawPacketsScanned: Int
@@ -381,18 +466,21 @@ public struct RawReprocessSummary: Sendable, Equatable {
     public let temperatureSamplesUpdated: Int
     public let sleepEpisodesSynthesized: Int
     public let dailyEvaluationsUpdated: Int
+    public let activityIntervalsUpdated: Int
 
     public init(
         rawPacketsScanned: Int,
         biometricSamplesUpdated: Int,
         temperatureSamplesUpdated: Int,
         sleepEpisodesSynthesized: Int,
-        dailyEvaluationsUpdated: Int
+        dailyEvaluationsUpdated: Int,
+        activityIntervalsUpdated: Int = 0
     ) {
         self.rawPacketsScanned = rawPacketsScanned
         self.biometricSamplesUpdated = biometricSamplesUpdated
         self.temperatureSamplesUpdated = temperatureSamplesUpdated
         self.sleepEpisodesSynthesized = sleepEpisodesSynthesized
         self.dailyEvaluationsUpdated = dailyEvaluationsUpdated
+        self.activityIntervalsUpdated = activityIntervalsUpdated
     }
 }

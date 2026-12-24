@@ -51,6 +51,7 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var totalTemperatureSamples: Int = 0
     @Published public private(set) var totalSleepEpisodes: Int = 0
     @Published public private(set) var totalDailyEvaluations: Int = 0
+    @Published public private(set) var totalActivityIntervals: Int = 0
     @Published public var totalRawPackets: Int = 0
     @Published public var isReprocessingRawData: Bool = false
     @Published public private(set) var databaseSizeKB: Int = 0
@@ -167,6 +168,7 @@ public final class SettingsViewModel: ObservableObject {
             self.totalTemperatureSamples = stats.temperatureCount
             self.totalSleepEpisodes = stats.sleepCount
             self.totalDailyEvaluations = stats.evalCount
+            self.totalActivityIntervals = stats.activityCount
             self.totalRawPackets = stats.rawPacketCount
             self.databaseSizeKB = stats.sizeKB
             self.lastDatabaseError = nil
@@ -292,7 +294,10 @@ public final class SettingsViewModel: ObservableObject {
             await loadDiagnostics()
             let episodeWord = summary.sleepEpisodesSynthesized == 1 ? "sleep episode" : "sleep episodes"
             let evalWord = summary.dailyEvaluationsUpdated == 1 ? "daily evaluation" : "daily evaluations"
-            let message = "Reprocessed \(summary.rawPacketsScanned) raw packets: \(summary.sleepEpisodesSynthesized) \(episodeWord), \(summary.dailyEvaluationsUpdated) \(evalWord) updated."
+            let activitySuffix = summary.activityIntervalsUpdated > 0
+                ? ", \(summary.activityIntervalsUpdated) activity intervals"
+                : ""
+            let message = "Reprocessed \(summary.rawPacketsScanned) raw packets: \(summary.sleepEpisodesSynthesized) \(episodeWord), \(summary.dailyEvaluationsUpdated) \(evalWord)\(activitySuffix) updated."
             await diagnosticLogger.log(.sync, level: .info, message)
             presentAlert(message)
             return summary
@@ -871,6 +876,71 @@ public final class SettingsViewModel: ObservableObject {
                 filename: "openring-evaluations.json",
                 format: "JSON",
                 title: "Daily Evaluations (JSON)"
+            )
+            return "[]"
+        }
+    }
+
+    public func exportActivityToCSV() async -> String {
+        isExporting = true
+        defer { isExporting = false }
+
+        let header = "timestampMs,metValue,estimatedSteps,activeSeconds,activeCalories,source\n"
+        do {
+            let intervals = try await database.fetchAllActivityIntervals()
+            var csv = header
+            for interval in intervals {
+                csv.append("\(interval.timestampMs),\(interval.metValue),\(interval.estimatedSteps),\(interval.activeSeconds),\(interval.activeCalories),\(interval.source)\n")
+            }
+            await finalizeExport(
+                content: csv,
+                filename: "openring-activity.csv",
+                format: "CSV",
+                title: "Activity & Steps (CSV)"
+            )
+            return csv
+        } catch {
+            let message = "Failed to export activity CSV: \(error.localizedDescription)"
+            await diagnosticLogger.log(.database, level: .error, message)
+            await finalizeExport(
+                content: header,
+                filename: "openring-activity.csv",
+                format: "CSV",
+                title: "Activity & Steps (CSV)"
+            )
+            return header
+        }
+    }
+
+    public func exportActivityToJSON() async -> String {
+        isExporting = true
+        defer { isExporting = false }
+
+        do {
+            let intervals = try await database.fetchAllActivityIntervals()
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let jsonString: String
+            if let data = try? encoder.encode(intervals), let encoded = String(data: data, encoding: .utf8) {
+                jsonString = encoded
+            } else {
+                jsonString = "[]"
+            }
+            await finalizeExport(
+                content: jsonString,
+                filename: "openring-activity.json",
+                format: "JSON",
+                title: "Activity & Steps (JSON)"
+            )
+            return jsonString
+        } catch {
+            let message = "Failed to export activity JSON: \(error.localizedDescription)"
+            await diagnosticLogger.log(.database, level: .error, message)
+            await finalizeExport(
+                content: "[]",
+                filename: "openring-activity.json",
+                format: "JSON",
+                title: "Activity & Steps (JSON)"
             )
             return "[]"
         }

@@ -511,5 +511,60 @@ struct DspMathTests {
         #expect(abs((vitals.averageHr ?? 0) - 49.0) < 0.001)
         #expect(abs((vitals.averageRmssd ?? 0) - 41.0) < 0.001)
     }
+
+    // MARK: - v0.7 / DEC-022 Activity & Step Estimation DSP Tests
+
+    @Test("v0.7 piecewise MET decoding, activity zone boundaries, steps, distance, and active calories (DEC-022)")
+    func testActivityMetDecodingZonesStepsDistanceCalories() {
+        // 1. Piecewise MET byte decoding
+        #expect(SignalProcessor.decodeMetByte(0) == 0.0)
+        #expect(SignalProcessor.decodeMetByte(1) == 0.1)
+        #expect(SignalProcessor.decodeMetByte(15) == 1.5)
+        #expect(SignalProcessor.decodeMetByte(26) == 2.6)
+        #expect(SignalProcessor.decodeMetByte(127) == 12.7)
+        #expect(SignalProcessor.decodeMetByte(128) == 12.8)
+        #expect(SignalProcessor.decodeMetByte(129) == 13.0)
+        #expect(SignalProcessor.decodeMetByte(255) == 38.2)
+
+        // 2. Activity intensity zone boundaries (< 1.5, 1.5..<3.0, 3.0..<6.0, >= 6.0)
+        #expect(SignalProcessor.classifyActivityZone(met: 0.0) == .inactive)
+        #expect(SignalProcessor.classifyActivityZone(met: 1.49) == .inactive)
+        #expect(SignalProcessor.classifyActivityZone(met: 1.5) == .low)
+        #expect(SignalProcessor.classifyActivityZone(met: 2.99) == .low)
+        #expect(SignalProcessor.classifyActivityZone(met: 3.0) == .medium)
+        #expect(SignalProcessor.classifyActivityZone(met: 5.99) == .medium)
+        #expect(SignalProcessor.classifyActivityZone(met: 6.0) == .high)
+        #expect(SignalProcessor.classifyActivityZone(met: 12.8) == .high)
+
+        // 3. Step estimation from MET (zero phantom desk steps below 1.5 MET + piecewise cadence ramp + 190 spm cap)
+        #expect(SignalProcessor.estimateStepsFromMet(0.0) == 0)
+        #expect(SignalProcessor.estimateStepsFromMet(1.4) == 0)
+        #expect(SignalProcessor.estimateStepsFromMet(1.49) == 0)
+        #expect(SignalProcessor.estimateStepsFromMet(3.0, durationSeconds: 0) == 0)
+        #expect(SignalProcessor.estimateStepsFromMet(3.0, durationSeconds: -30) == 0)
+        #expect(SignalProcessor.estimateStepsFromMet(1.5) == 0)
+        #expect(SignalProcessor.estimateStepsFromMet(1.6) == 6)
+        #expect(SignalProcessor.estimateStepsFromMet(2.25) == 45)
+        #expect(SignalProcessor.estimateStepsFromMet(2.6) == 66)
+        #expect(SignalProcessor.estimateStepsFromMet(3.0) == 90)
+        #expect(SignalProcessor.estimateStepsFromMet(4.5) == 113)
+        #expect(SignalProcessor.estimateStepsFromMet(6.0) == 135)
+        #expect(SignalProcessor.estimateStepsFromMet(8.0) == 157)
+        #expect(SignalProcessor.estimateStepsFromMet(15.0) == 190) // capped at 190 steps/min
+        #expect(SignalProcessor.estimateStepsFromMet(3.0, durationSeconds: 30) == 45) // 30s scaling
+
+        // 4. Distance estimation (default 0.762 m stride & non-negative guard)
+        #expect(SignalProcessor.estimateDistanceMeters(steps: 0) == 0.0)
+        #expect(SignalProcessor.estimateDistanceMeters(steps: -50) == 0.0)
+        #expect(abs(SignalProcessor.estimateDistanceMeters(steps: 1000) - 762.0) < 1e-6)
+        #expect(abs(SignalProcessor.estimateDistanceMeters(steps: 1000, strideMeters: 0.80) - 800.0) < 1e-6)
+
+        // 5. ACSM active calories (above 1.0 MET rest, gated at >= 1.5 MET, rounded to 2 decimal places)
+        #expect(SignalProcessor.estimateActiveCalories(met: 1.4) == 0.0)
+        #expect(SignalProcessor.estimateActiveCalories(met: 3.0, durationSeconds: 0) == 0.0)
+        #expect(SignalProcessor.estimateActiveCalories(met: 3.0, durationSeconds: 60, bodyWeightKg: 70.0) == 2.45)
+        #expect(SignalProcessor.estimateActiveCalories(met: 6.0, durationSeconds: 30, bodyWeightKg: 70.0) == 3.06)
+        #expect(SignalProcessor.estimateActiveCalories(met: 1.5, durationSeconds: 60, bodyWeightKg: 80.0) == 0.7)
+    }
 }
 

@@ -383,7 +383,19 @@ public actor SyncCoordinator {
                 _ = try await evaluationEngine.evaluateSleepSession(episode)
             }
 
-        case .sleepSummary1, .sleepSummary2, .sleepSummary3, .rawIBI, .spo2, .sleepSummaryContributors:
+        case .activityInfo(let info):
+            let intervals = Self.makeActivityIntervals(from: info, baseTimestampMs: baseTimestampMs)
+            if !intervals.isEmpty {
+                try await database.saveActivityIntervals(intervals)
+            }
+
+        case .motionEvent(let motion):
+            let minuteMs = Self.alignToMinuteBin(baseTimestampMs)
+            var acc = MotionMinuteAccumulator()
+            acc.add(motion)
+            try await database.saveActivityIntervals([acc.toRecord(minuteMs: minuteMs)])
+
+        case .motionPeriod, .sleepSummary1, .sleepSummary2, .sleepSummary3, .rawIBI, .spo2, .sleepSummaryContributors:
             // Structurally decoded summary/diagnostic events archived losslessly in raw_ingestion_log
             break
 
@@ -465,6 +477,8 @@ public actor SyncCoordinator {
         rawPackets.reserveCapacity(events.count)
         var biometrics: [BiometricSampleRecord] = []
         var temperatures: [TemperatureTelemetryRecord] = []
+        var activityByMinute: [Int64: ActivityIntervalRecord] = [:]
+        var motionMinutesInBatch: [Int64: MotionMinuteAccumulator] = [:]
         var hrvSampleBinsInBatch: Set<Int64> = []
         var nocturnalEpochBins: Set<Int64> = []
         var periodHrBinsInBatch: [Int64: (sum: Double, count: Int)] = [:]
@@ -565,7 +579,20 @@ public actor SyncCoordinator {
                 let dirtyIdx = recordSleepPhaseDataChunk(chunk, summaryTimestampMs: baseTimestampMs)
                 dirtyPhaseSummaryIndices.insert(dirtyIdx)
 
-            case .sleepSummaryContributors, .sleepSummary1, .sleepSummary2, .sleepSummary3, .rawIBI, .spo2:
+            case .activityInfo(let info):
+                recognizedCount += 1
+                for interval in Self.makeActivityIntervals(from: info, baseTimestampMs: baseTimestampMs) {
+                    activityByMinute[interval.timestampMs] = interval
+                }
+
+            case .motionEvent(let motion):
+                recognizedCount += 1
+                let minuteMs = Self.alignToMinuteBin(baseTimestampMs)
+                var acc = motionMinutesInBatch[minuteMs] ?? MotionMinuteAccumulator()
+                acc.add(motion)
+                motionMinutesInBatch[minuteMs] = acc
+
+            case .motionPeriod, .sleepSummaryContributors, .sleepSummary1, .sleepSummary2, .sleepSummary3, .rawIBI, .spo2:
                 recognizedCount += 1
 
             case .sleepPhases(let stages):
@@ -645,12 +672,19 @@ public actor SyncCoordinator {
             .filter { $0.durationSeconds > 0 && $0.durationSeconds <= Self.maxValidSleepDurationSeconds }
             .sorted { $0.startTime < $1.startTime }
 
+        var activityIntervalsToPersist = Array(activityByMinute.values)
+        for (minuteMs, acc) in motionMinutesInBatch where activityByMinute[minuteMs] == nil {
+            activityIntervalsToPersist.append(acc.toRecord(minuteMs: minuteMs))
+        }
+        activityIntervalsToPersist.sort { $0.timestampMs < $1.timestampMs }
+
         // 4. Commit entire batch atomically in a single SQLite WAL transaction
         try await database.saveSyncBatch(
             rawPackets: rawPackets,
             biometrics: biometrics,
             temperatures: temperatures,
-            sleepEpisodes: hardwareEpisodesToPersist
+            sleepEpisodes: hardwareEpisodesToPersist,
+            activityIntervals: activityIntervalsToPersist
         )
 
         // Delete any overlapping heuristic episodes superseded by hardware 0x4B/0x4E stages
@@ -747,7 +781,7 @@ public actor SyncCoordinator {
         logger.logAsync(
             .sync,
             level: .info,
-            "Batch synced: events=\(events.count) (recognized=\(recognizedCount), raw=\(rawFallbackCount)), biometrics=\(biometrics.count), temps=\(temperatures.count), episodes=\(episodesToEvaluate.count), anchor=\(anchorSummary), eval=[\(evalSummary)]"
+            "Batch synced: events=\(events.count) (recognized=\(recognizedCount), raw=\(rawFallbackCount)), biometrics=\(biometrics.count), temps=\(temperatures.count), activity=\(activityIntervalsToPersist.count), episodes=\(episodesToEvaluate.count), anchor=\(anchorSummary), eval=[\(evalSummary)]"
         )
 
         syncCompletionContinuation.yield(
@@ -767,7 +801,7 @@ public actor SyncCoordinator {
     /// and optionally cascading `DailyEvaluationEngine.recomputeEvaluations(from:)` while preserving AI summaries.
     @discardableResult
     public func reprocessStoredRawPackets(recomputeEvaluations: Bool = true) async throws -> RawReprocessSummary {
-        let reprocessTags: [UInt8] = [0x42, 0x46, 0x4B, 0x4E, 0x58, 0x5A, 0x5D, 0x60, 0x69, 0x6A, 0x72, 0x75, 0x76, 0x80]
+        let reprocessTags: [UInt8] = [0x42, 0x46, 0x47, 0x4B, 0x4E, 0x50, 0x58, 0x5A, 0x5D, 0x60, 0x69, 0x6A, 0x6B, 0x72, 0x75, 0x76, 0x80]
         let pageSize = 2000
 
         // 1. Collect all stored 0x42 time-sync anchors in insertion order
@@ -825,6 +859,7 @@ public actor SyncCoordinator {
         var rawPacketsScanned = 0
         var biometricSamplesUpdated = 0
         var temperatureSamplesUpdated = 0
+        var activityIntervalsUpdated = 0
 
         var hardwareAccumulators: [SleepSessionAccumulator] = []
         var modifiedHardwareIndices: Set<Int> = []
@@ -845,6 +880,8 @@ public actor SyncCoordinator {
 
             var pageBiometrics: [BiometricSampleRecord] = []
             var pageTemperatures: [TemperatureTelemetryRecord] = []
+            var pageActivityByMinute: [Int64: ActivityIntervalRecord] = [:]
+            var pageMotionMinutes: [Int64: MotionMinuteAccumulator] = [:]
 
             for record in page {
                 afterId = record.id
@@ -852,6 +889,7 @@ public actor SyncCoordinator {
 
                 if !didClearStaleRecords {
                     try await database.deleteAllSleepEpisodes()
+                    try await database.deleteAllActivityIntervals()
                     try await database.healOutlierBiometricRmssd(maxValidRmssdMs: 300.0)
                     didClearStaleRecords = true
                 }
@@ -947,6 +985,20 @@ public actor SyncCoordinator {
                     let dirtyIdx = recordSleepPhaseDataChunk(chunk, summaryTimestampMs: baseTimestampMs)
                     reprocessDirtyPhaseIndices.insert(dirtyIdx)
 
+                case .activityInfo(let info):
+                    for interval in Self.makeActivityIntervals(from: info, baseTimestampMs: baseTimestampMs) {
+                        pageActivityByMinute[interval.timestampMs] = interval
+                    }
+
+                case .motionEvent(let motion):
+                    let minuteMs = Self.alignToMinuteBin(baseTimestampMs)
+                    var acc = pageMotionMinutes[minuteMs] ?? MotionMinuteAccumulator()
+                    acc.add(motion)
+                    pageMotionMinutes[minuteMs] = acc
+
+                case .motionPeriod:
+                    break
+
                 case .sleepPhases(let stages):
                     guard !stages.isEmpty else { break }
                     if let matchIdx = hardwareAccumulators.lastIndex(where: {
@@ -964,15 +1016,23 @@ public actor SyncCoordinator {
                 }
             }
 
-            if !pageBiometrics.isEmpty || !pageTemperatures.isEmpty {
+            var pageActivityIntervals = Array(pageActivityByMinute.values)
+            for (minuteMs, acc) in pageMotionMinutes where pageActivityByMinute[minuteMs] == nil {
+                pageActivityIntervals.append(acc.toRecord(minuteMs: minuteMs))
+            }
+            pageActivityIntervals.sort { $0.timestampMs < $1.timestampMs }
+
+            if !pageBiometrics.isEmpty || !pageTemperatures.isEmpty || !pageActivityIntervals.isEmpty {
                 try await database.saveSyncBatch(
                     rawPackets: [],
                     biometrics: pageBiometrics,
                     temperatures: pageTemperatures,
-                    sleepEpisodes: []
+                    sleepEpisodes: [],
+                    activityIntervals: pageActivityIntervals
                 )
                 biometricSamplesUpdated += pageBiometrics.count
                 temperatureSamplesUpdated += pageTemperatures.count
+                activityIntervalsUpdated += pageActivityIntervals.count
             }
 
             if page.count < pageSize { break }
@@ -1050,13 +1110,14 @@ public actor SyncCoordinator {
             biometricSamplesUpdated: biometricSamplesUpdated,
             temperatureSamplesUpdated: temperatureSamplesUpdated,
             sleepEpisodesSynthesized: totalEpisodesSynthesized,
-            dailyEvaluationsUpdated: dailyEvaluationsUpdated
+            dailyEvaluationsUpdated: dailyEvaluationsUpdated,
+            activityIntervalsUpdated: activityIntervalsUpdated
         )
 
         logger.logAsync(
             .sync,
             level: .info,
-            "Reprocessed raw_ingestion_log: scanned=\(summary.rawPacketsScanned), biometrics=\(summary.biometricSamplesUpdated), temps=\(summary.temperatureSamplesUpdated), episodes=\(summary.sleepEpisodesSynthesized), evals=\(summary.dailyEvaluationsUpdated)"
+            "Reprocessed raw_ingestion_log: scanned=\(summary.rawPacketsScanned), biometrics=\(summary.biometricSamplesUpdated), temps=\(summary.temperatureSamplesUpdated), activity=\(summary.activityIntervalsUpdated), episodes=\(summary.sleepEpisodesSynthesized), evals=\(summary.dailyEvaluationsUpdated)"
         )
 
         syncCompletionContinuation.yield(
@@ -1354,6 +1415,60 @@ public actor SyncCoordinator {
         let interval = SleepSessionAccumulator.intervalMs
         let remainder = timestampMs % interval
         return remainder >= 0 ? (timestampMs - remainder) : (timestampMs - remainder - interval)
+    }
+
+    private static func alignToMinuteBin(_ timestampMs: Int64) -> Int64 {
+        let interval: Int64 = 60_000
+        let remainder = timestampMs % interval
+        return remainder >= 0 ? (timestampMs - remainder) : (timestampMs - remainder - interval)
+    }
+
+    private struct MotionMinuteAccumulator {
+        var steps: Int = 0
+        var activeSeconds: Int = 0
+        var maxMet: Double = 0.0
+
+        mutating func add(_ motion: MotionEvent) {
+            steps += max(0, motion.estimatedSteps)
+            activeSeconds = min(60, activeSeconds + Int(motion.motionSeconds))
+            maxMet = max(maxMet, motion.estimatedMet)
+        }
+
+        func toRecord(minuteMs: Int64) -> ActivityIntervalRecord {
+            let effectiveActiveSec = maxMet >= 1.5 ? activeSeconds : 0
+            let calories = SignalProcessor.estimateActiveCalories(met: maxMet, durationSeconds: effectiveActiveSec)
+            return ActivityIntervalRecord(
+                timestampMs: minuteMs,
+                metValue: maxMet,
+                estimatedSteps: steps,
+                activeSeconds: effectiveActiveSec,
+                activeCalories: calories,
+                source: "motion_0x47"
+            )
+        }
+    }
+
+    private static func makeActivityIntervals(
+        from info: ActivityInfoEvent,
+        baseTimestampMs: Int64
+    ) -> [ActivityIntervalRecord] {
+        let stepMs = Int64(max(1, info.intervalSeconds)) * 1000
+        var records: [ActivityIntervalRecord] = []
+        records.reserveCapacity(info.samples.count)
+        for sample in info.samples where sample.metValue > 0 || sample.steps > 0 {
+            let minuteMs = alignToMinuteBin(baseTimestampMs + Int64(sample.minuteOffset) * stepMs)
+            let activeSec = sample.metValue >= 1.5 ? info.intervalSeconds : 0
+            let calories = SignalProcessor.estimateActiveCalories(met: sample.metValue, durationSeconds: info.intervalSeconds)
+            records.append(ActivityIntervalRecord(
+                timestampMs: minuteMs,
+                metValue: sample.metValue,
+                estimatedSteps: max(0, sample.steps),
+                activeSeconds: activeSec,
+                activeCalories: calories,
+                source: "activity_0x50"
+            ))
+        }
+        return records
     }
 
     private func recordNocturnalAcmMotion(binMs: Int64, intensity: Double) {

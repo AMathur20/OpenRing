@@ -2,11 +2,13 @@ import SwiftUI
 import OpenRingCore
 import OpenRingStorage
 
-/// Tab 4: Decluttered Settings view (DEC-021, v0.5.5) with 5 compact top-level sections:
+/// Tab 4: Decluttered Settings view (DEC-021, v0.7) with 5 compact top-level sections:
 /// My Oura Ring, Edge AI Engine, Preferences, About OpenRing, and Advanced Options.
 public struct SettingsView: View {
     @ObservedObject public var viewModel: SettingsViewModel
     @AppStorage(TemperatureUnit.defaultsKey) private var temperatureUnitRaw: String = TemperatureUnit.fahrenheit.rawValue
+    @AppStorage(DistanceUnit.defaultsKey) private var distanceUnitRaw: String = DistanceUnit.miles.rawValue
+    @AppStorage(DailyStepGoalPreference.defaultsKey) private var dailyStepGoal: Int = DailyStepGoalPreference.defaultGoal
     private let observeBLE: Bool
 
     public init(viewModel: SettingsViewModel, observeBLE: Bool = true) {
@@ -103,6 +105,33 @@ public struct SettingsView: View {
                         .pickerStyle(.segmented)
                         .labelsHidden()
                         .frame(width: 110)
+                    }
+
+                    HStack(spacing: 12) {
+                        Label("Distance Units", systemImage: "ruler")
+                            .lineLimit(1)
+                        Spacer()
+                        Picker("Distance Units", selection: $distanceUnitRaw) {
+                            ForEach(DistanceUnit.allCases, id: \.rawValue) { unit in
+                                Text(unit.displayName).tag(unit.rawValue)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 110)
+                    }
+
+                    HStack(spacing: 12) {
+                        Label("Daily Step Goal", systemImage: "figure.walk")
+                            .lineLimit(1)
+                        Spacer()
+                        Picker("Daily Step Goal", selection: $dailyStepGoal) {
+                            ForEach(DailyStepGoalPreference.presets, id: \.self) { goal in
+                                Text("\(DailyStepGoalPreference.formattedGoal(goal)) steps").tag(goal)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
                     }
                 }
 

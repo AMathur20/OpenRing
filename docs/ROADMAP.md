@@ -1,10 +1,10 @@
-# OpenRing Roadmap: `v0.6` → `v0.7` / `v0.8` / `v0.9` → `v1.0` (and `v2.0` / `v3.0`)
+# OpenRing Roadmap: `v0.7` → `v0.8` / `v0.9` → `v1.0` (and `v2.0` / `v3.0`)
 
-This roadmap synthesizes every requirement, bug, architectural gap, and release gate across `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`/`OpenRingApp`, `OpenRing.xcodeproj`, and the project docs ([`Implementation Plan.md`](Implementation%20Plan.md), [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md), [`Decisions Log.md`](Decisions%20Log.md), [`RELEASE_v0.6.md`](releases/RELEASE_v0.6.md), [`RELEASE_v0.5.5.md`](releases/RELEASE_v0.5.5.md)).
+This roadmap synthesizes every requirement, bug, architectural gap, and release gate across `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`/`OpenRingApp`, `OpenRing.xcodeproj`, and the project docs ([`Implementation Plan.md`](Implementation%20Plan.md), [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md), [`Decisions Log.md`](Decisions%20Log.md), [`RELEASE_v0.7.md`](releases/RELEASE_v0.7.md), [`RELEASE_v0.6.md`](releases/RELEASE_v0.6.md)).
 
 > [!TIP]
-> **Current Release (`v0.6` / `0.6.0`, build `12`) & Next Up (`v0.7` Daily Steps → `v0.8` Workouts → `v0.9` SpO2/Stress/Gen 3 Decoders → `v1.0` Production Sideload Release):**
-> **[`v0.6`](https://github.com/AMathur20/OpenRing/releases/tag/v0.6)** (`DEC-028`) delivers tighter morning-Raw-Sensors-to-afternoon-Ring-Burst score alignment (percentile + ultradian + 3-epoch smoothed nocturnal heuristic staging & stillness-gated nocturnal vitals aligned with `open_oura`/`ecore`), pulls in the iOS **`com.apple.developer.kernel.increased-memory-limit`** entitlement + explicit memory-warning interruption notices for Qwen3-4B, adds `v6_ai_synthesis_metadata` stale-coaching detection when afternoon Ring Burst arrives, fixes Sleep tab auto-advancing to synced dates, fixes the Metal GPU warming state inside `TypewriterTextCard`, removes Liquid Glass tab bar swipe lag, and polishes Settings subtitle truncation & monospaced sync `%` digits — verified with **179/179 Swift Testing tests across 9 suites (`73/10/44/19/33`)** + **58/58 `TestRunner` tests** (0 errors, 0 warnings on **both** Apple CLT Swift `6.1.2` / Xcode 16 and Xcode 27.3 / Swift `6.4.4`). **Next up:** **`v0.7`** (Daily Steps Counter) → **`v0.8`** (5th Tab — Workout Tracking) → **`v0.9`** (Remaining Gen 3 `.raw` Decoders, Overnight SpO2 & Daytime Stress) → **`v1.0`** (Production Sideload Release).
+> **Current Build (`v0.7` / `0.7.0`, build `13` — Ready for Hardware Testing) & Next Up (`v0.8` Workouts → `v0.9` SpO2/Stress/Gen 3 Decoders → `v1.0` Production Sideload Release):**
+> **[`v0.7`](releases/RELEASE_v0.7.md)** (`DEC-029`, built on shipped [`v0.6`](https://github.com/AMathur20/OpenRing/releases/tag/v0.6) `ebcab70`) ships the **Daily Steps Counter**: calibrated Gen 3 `fw 2.10.4` `0x50` (`activity_info` 2-byte active pairs + quiet MET, validated at `7,230` vs. `6,937` iPhone Fitness steps on Dec 23), tightened `0x47` (`motion_event`), and `0x6B` (`motion_period`) decoders; `SignalProcessor` activity zones, distance & ACSM active-calorie estimators; idempotent SQLite `v7_activity_steps` storage (`activity_intervals`) with day-level `activity_0x50` > `motion_0x47` precedence and automatic `rawReprocessVersion = 8` purge-and-rebuild backfill; Recovery AI prompt enrichment with **Yesterday's Activity Load** & non-trivial **Today's Activity So Far**; Readiness [`DailyStepsCard`](../Sources/OpenRingUI/Components/DailyStepsCard.swift) with 24-hour distribution + clipped multi-day steps trend (`barWindowDomain` + compact `k` Y-axis); configurable **Daily Step Goal** (`4,000`–`20,000`, default `8,000`); and **Activity & Steps** CSV/JSON export — with **191 Swift Testing tests across 9 suites (`77/10/47/21/36`)** + **58 `TestRunner` tests** (0 errors, 0 warnings; pending final dual-toolchain & physical iPhone verification before tagging). **Next up:** **`v0.8`** (5th Tab — Workout Tracking via `0x22`) → **`v0.9`** (Remaining Gen 3 `.raw` Decoders, Overnight SpO2 & Daytime Stress) → **`v1.0`** (Production Sideload Release).
 
 ---
 
@@ -12,9 +12,8 @@ This roadmap synthesizes every requirement, bug, architectural gap, and release 
 
 ```mermaid
 flowchart LR
-    V055["v0.5.5 (6928b88)"] --> V06["v0.6 Alignment, AI Memory & UI Polish (Current)"]
-    V06 --> V07["v0.7 Daily Steps Counter (Next)"]
-    V07 --> V08["v0.8 5th Tab: Workout Tracking"]
+    V06["v0.6 Alignment, AI Memory & UI Polish (ebcab70)"] --> V07["v0.7 Daily Steps Counter (Current — Build 13)"]
+    V07 --> V08["v0.8 5th Tab: Workout Tracking (Next)"]
     V08 --> V09["v0.9 Gen 3 Decoders, SpO2 & Stress"]
     V09 --> V10["v1.0 Production Sideload Release"]
     V10 --> V20["v2.0 Model Updater & Platforms"]
@@ -163,7 +162,7 @@ flowchart LR
 
 ---
 
-## Phase C.3 — `v0.6`: Morning-to-Burst Alignment, Edge AI Memory Protection & UI Polish (SHIPPED — Current Release `0.6.0`, build `12`, `DEC-028`)
+## Phase C.3 — `v0.6`: Morning-to-Burst Alignment, Edge AI Memory Protection & UI Polish (COMPLETED — `ebcab70`, `DEC-028`)
 
 - [x] **Tighter Morning-vs-Afternoon Score Alignment (`open_oura` / `ecore` inspired, [`SignalProcessor.swift`](../Sources/OpenRingCore/DSP/SignalProcessor.swift), [`SyncCoordinator.swift`](../Sources/OpenRingStorage/SyncCoordinator.swift), [`DailyEvaluationEngine.swift`](../Sources/OpenRingStorage/DailyEvaluationEngine.swift)):**
   - Replaced fixed `±5%` HR heuristic bands with `SignalProcessor.classifyNocturnalSleepStages(epochs:)` (within-night HR percentiles `p18/p25/p28/p50/p70/p78/p92`, circadian Deep/REM timing bias, optional HRV confirmation, and 3-epoch interior temporal smoothing).
@@ -181,16 +180,25 @@ flowchart LR
 
 ---
 
-## Phase C.4 — `v0.7`: Daily Steps Counter (PLANNED — NEXT UP, `DEC-022`, `DEC-027`)
-*Pulled forward from `v2.0` to bring daily step and activity visibility ahead of `v1.0`. Future reference blueprint: [`Th0rgal/open_oura`](https://github.com/Th0rgal/open_oura) (`docs/horizon-ring3-protocol-cheatsheet.md`, `crates/oura-protocol`, `crates/oura-analysis` motion/activity/MET packet mappings).*
+## Phase C.4 — `v0.7`: Daily Steps Counter (CURRENT BUILD — `0.7.0`, build `13`, Ready for Hardware Testing, `DEC-022`, `DEC-027`, `DEC-029`)
+*Pulled forward from `v2.0` to bring daily step and activity visibility ahead of `v1.0` (verified against real physical Gen 3 `fw 2.10.4` captures & [`Th0rgal/open_oura`](https://github.com/Th0rgal/open_oura) `docs/native-decoder.md`).*
 
-- [ ] **Activity & Motion Packet Decoding (`OpenRingCore`):** Decode daily step counts, distance, and MET activity totals from ring motion/activity packets (`0x50` `activity_info` MET/step bins, `0x47` `motion_event`, `0x6B` `motion_period`) with slice-safe parsers and lossless raw fallback.
-- [ ] **Local SQLite Persistence (`OpenRingStorage`):** Add additive idempotent migration storing daily/interval step counts and activity totals locally in SQLite WAL (with lossless raw-log reprocessing support for previously captured `0x50`/`0x47`/`0x6B` packets).
-- [ ] **Readiness / Activity UI (`OpenRingUI`):** Surface daily step count, activity progress, and historical step trends inside Readiness / Activity views without introducing a direct previous-day step penalty into Readiness scoring (`DEC-024`).
+- [x] **Calibrated Activity & Motion Decoders + Activity DSP (`OpenRingCore`, [`EventPayloads.swift`](../Sources/OpenRingCore/Decoders/EventPayloads.swift), [`RingEvent.swift`](../Sources/OpenRingCore/Decoders/RingEvent.swift), [`SignalProcessor.swift`](../Sources/OpenRingCore/DSP/SignalProcessor.swift)):**
+  - Decoded `0x50` (`activity_info` → `ActivityInfoEvent` + `ActivitySample`, calibrated against 6-day physical Gen 3 `fw 2.10.4` wear: `b >= 50` 2-byte `(steps, met)` active pairs, `9...49` quiet MET / `0` steps, `< 9` mode header skip; `7,230` vs. `6,937` iPhone Fitness steps on Dec 23 and `1,088` steps / `7.9` peak MET on captured 25B walk), tightened `0x47` (`motion_event` → `MotionEvent` conservative 30s fallback), and `0x6B` (`motion_period` → `MotionPeriod`) with slice-safe parsing and `.motion` fallback preserved.
+  - Added `ActivityIntensityZone` (`.inactive`/`.low`/`.medium`/`.high`), `decodeMetByte`, `classifyActivityZone`, `estimateStepsFromMet` (`0` below `1.5 MET`), `estimateDistanceMeters` (`0.762 m` stride), and `estimateActiveCalories` (ACSM active kcal above rest).
+- [x] **Local SQLite `v7_activity_steps` Storage, Day-Level Precedence & Launch Auto-Heal (`OpenRingStorage`, `OpenRingApp`, [`Models.swift`](../Sources/OpenRingStorage/Models.swift), [`DatabaseService.swift`](../Sources/OpenRingStorage/DatabaseService.swift), [`SyncCoordinator.swift`](../Sources/OpenRingStorage/SyncCoordinator.swift), [`OpenRingApp.swift`](../Sources/OpenRingApp/OpenRingApp.swift)):**
+  - Promoted `0x50` to **Recognized** in `RawTagSummary`, added `ActivityIntervalRecord`, `DailyActivitySummary` (24-bin `hourlySteps`, `goalProgress`, zone minutes, `usesActivityMetPackets`), `DatabaseStats.activityCount`, `RawReprocessSummary.activityIntervalsUpdated`, and `deleteAllActivityIntervals()`.
+  - Added idempotent migration `v7_activity_steps` (`activity_intervals` + `idx_activity_ts`) with per-minute `ON CONFLICT` and **day-level `activity_0x50` precedence** over `motion_0x47` (eliminating overnight/gap motion noise on `0x50` days), 1-minute binning & 30s coalescing in `SyncCoordinator`, and full purge-and-rebuild auto-heal via `org.openring.rawReprocessVersion = 8` (preserving zero Readiness step penalty per `DEC-024`).
+- [x] **Recovery AI Prompt Activity Load (`OpenRingAI`, [`PromptBuilder.swift`](../Sources/OpenRingAI/Prompt/PromptBuilder.swift), [`LLMInferenceService.swift`](../Sources/OpenRingAI/Service/LLMInferenceService.swift)):**
+  - Injected optional **Yesterday's Steps & Distance** (`mi`/`km` synced with `°F`/`°C`), **Yesterday's Active Burn** (kcal + Med/High minutes), and non-trivial **Today's Activity So Far** (`>= 500` steps or `>= 50` kcal) into the coaching Biometric Status Table to enrich the *Actionable Recovery Protocol*.
+- [x] **Readiness Steps UI, Clipped Multi-Day Steps Trend, Configurable Goal & Data Export (`OpenRingUI`, [`DailyStepsCard.swift`](../Sources/OpenRingUI/Components/DailyStepsCard.swift), [`DashboardViewModel.swift`](../Sources/OpenRingUI/ViewModels/DashboardViewModel.swift), [`ReadinessDashboardView.swift`](../Sources/OpenRingUI/Views/ReadinessDashboardView.swift), [`TrendChartsView.swift`](../Sources/OpenRingUI/Components/TrendChartsView.swift), [`SettingsView.swift`](../Sources/OpenRingUI/Views/SettingsView.swift), [`AdvancedSettingsView.swift`](../Sources/OpenRingUI/Views/AdvancedSettingsView.swift)):**
+  - Built [`DailyStepsCard.swift`](../Sources/OpenRingUI/Components/DailyStepsCard.swift) (monospaced steps, zero-`GeometryReader` `StepsProgressBarShape`, `mi`/`km` distance synced with `°F`/`°C`, Active Minutes, Active Burn kcal, 24-hour `BarMark` distribution, `"Ring Activity"` vs. `"Motion Est."` badge, intensity footer, VoiceOver) rendered on Readiness in both evaluated and daytime-only states + **Daily Steps** bar chart inside [`TrendChartsView.swift`](../Sources/OpenRingUI/Components/TrendChartsView.swift) (`+1 day` `barWindowDomain`, `.clipped()` plot area, compact `k` Y-axis labels, and dashed goal `RuleMark`).
+  - Added `DailyStepGoalPreference` (`4,000`–`20,000`, default `8,000`) under **Settings → Preferences**, **Activity Intervals** count and **Activity & Steps** CSV/JSON export under **Settings → Advanced Options**, and bumped app version to **`0.7.0` / `v0.7`** (build `13`).
+- [ ] **Final Verification & Hardware Sign-Off:** Confirm full dual-toolchain `swift test` (**191/191** across 9 suites: `77/10/47/21/36`) + `58/58` `TestRunner` + physical iPhone Gen 3 sync re-validation before committing and tagging `v0.7`.
 
 ---
 
-## Phase C.5 — `v0.8`: 5th Tab — Workout Tracking (PLANNED, `DEC-018`, `DEC-027`)
+## Phase C.5 — `v0.8`: 5th Tab — Workout Tracking (PLANNED — NEXT UP, `DEC-018`, `DEC-027`)
 *Pulled forward from `v2.0` to unlock live exercise sessions before `v1.0` sideload hardening. Future reference blueprint: [`Th0rgal/open_oura`](https://github.com/Th0rgal/open_oura) (`0x22` real-time feature streaming & `tools/oura_realtime_listener.py`).*
 
 - [ ] **Live HR Streaming (`0x22` Feature Mode, `OpenRingCore`):** Implement BLE `0x22` feature-mode activation/teardown to stream real-time heart rate during active workouts with clean disconnect/stop recovery.
@@ -241,13 +249,14 @@ flowchart LR
 
 ---
 
-## Locked-In Architectural & Product Decisions (`DEC-021` – `DEC-028` / Amended `DEC-006`)
+## Locked-In Architectural & Product Decisions (`DEC-021` – `DEC-029` / Amended `DEC-006`)
 
 | Area | Locked-In Decision |
 |---|---|
 | **Scoring Calibration (`v0.3.2`, `DEC-024`)** | **Implemented (`v0.3.2`):** Upgraded Sleep Score (7 contributors: Total Sleep, Efficiency, Deep, REM, Latency U-curve, Timing midpoint, Restfulness) and Readiness (3 pillars: Recovery Index 6-hour rule, `±2.5 bpm` RHR deadband, two-sided `±0.50 °C` temp symmetry, dual-window 14d/60d slow EMA baselines, `85/70/60` `ScoreTier`), `0x58` decoder, `v4_dec024_scoring_v2` migration, and contributor cards ([`Math_Logic.md`](Math_Logic.md)). |
 | **Edge AI Model Delivery & RAM Tiers (`v0.4`, `DEC-025`)** | **Implemented (`v0.4`, amends `DEC-004`/`DEC-012`/`DEC-021`):** Official `ggml-org/llama.cpp` `b13556` `llama.xcframework` (Metal GPU) + explicit, user-triggered HTTPS `.gguf` download only (`Application Support/openring/models/`, `isExcludedFromBackup = true`, streaming 1 MB-chunked `CryptoKit.SHA256`, zero biometric egress). Recommends Apache 2.0 **Standard (`~2.50 GB` `Qwen3-4B-Q4_K_M`, 8 GB+ iPhones)** or **Compact (`~1.11 GB` `Qwen3-1.7B-Q4_K_M`, 4–6 GB iPhones)** in `/no_think` mode via `ProcessInfo.physicalMemory`, with automatic `MockInferenceBackend` fallback when no model is installed. |
-| **Pre-`v1.0` Activity, Workouts & Gen 3 Expansion (`v0.7` – `v0.9`, `DEC-027` / `DEC-028`)** | **Planned:** **`v0.7`** Daily Steps Counter (`0x50`/`0x47`/`0x6B`, ref. `open_oura`), **`v0.8`** 5th Tab — Workout Tracking (`0x22` live HR zone streaming, ref. `open_oura`), and **`v0.9`** Remaining Gen 3 `.raw` Decoders (`0x4A`/`0x5C`/`0x6C`/`0x6D`, `CAP_CVA_PPG_SAMPLER`), Overnight SpO2 (`0x6F`/`0x70`) & Daytime Stress ahead of `v1.0`. |
+| **Daily Steps Counter (`v0.7`, `DEC-029`)** | **Implemented (`v0.7` — Build 13, Ready for Hardware Testing):** Calibrated Gen 3 `fw 2.10.4` `0x50` active-pair (`b >= 50` steps+MET, `7,230` vs. `6,937` iPhone Fitness on Dec 23), tightened `0x47` motion fallback, and `0x6B` motion periods into SQLite `v7_activity_steps` (`activity_intervals`, day-level `0x50` > `0x47` precedence, `rawReprocessVersion = 8` purge-and-rebuild), Recovery AI prompt activity load, Readiness `DailyStepsCard` (24h chart + clipped multi-day trend), Daily Step Goal, and CSV/JSON export — with zero Readiness step penalty (`DEC-024`). |
+| **Pre-`v1.0` Workouts & Gen 3 Expansion (`v0.8` – `v0.9`, `DEC-027` / `DEC-028`)** | **Planned:** **`v0.8`** 5th Tab — Workout Tracking (`0x22` live HR zone streaming, ref. `open_oura`), and **`v0.9`** Remaining Gen 3 `.raw` Decoders (`0x4A`/`0x5C`/`0x6C`/`0x6D`, `CAP_CVA_PPG_SAMPLER`), Overnight SpO2 (`0x6F`/`0x70`) & Daytime Stress ahead of `v1.0`. |
 | **`v2.0` Model Updater** | Enhance the in-app downloader in **`v2.0`** to discover and update to a newer similarly-sized model (`~2.5 GB` Standard or `~1.1 GB` Compact tier) when available (opt-in, pinned SHA-256, zero biometric egress). |
 | **Gen 4 & Gen 5 Hardware Support (`v3.0`, `DEC-027`)** | **Planned (`v3.0`, ref. [`Th0rgal/open_oura`](https://github.com/Th0rgal/open_oura) & [`adhikary97/RingScope`](https://github.com/adhikary97/RingScope)):** Clean-room `RingProtocolProfile` adapter for Gen 4 & Gen 5 preserving GPLv3 + App Store Exception (`DEC-014`), verified via unit tests, Gen 4/5 `OuraRingMock` profiles, and community hardware testing before removing the experimental badge. |
 | **SQLite Encryption at Rest** | Native Apple **`SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN`** + `FileProtectionType.completeUnlessOpen` (hardware AES-256, zero external deps per `DEC-015`, background-sync compatible). |

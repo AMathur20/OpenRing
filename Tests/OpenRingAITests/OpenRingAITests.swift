@@ -1177,4 +1177,136 @@ struct OpenRingAITests {
         #expect(saved.aiSynthesisSource == "raw_sensors")
         #expect(saved.aiSynthesisGeneratedAt != nil)
     }
+
+    // MARK: - v0.7 Daily Activity Load Prompt Enrichment Tests
+
+    @Test("PromptBuilder formats Yesterday's and Today's activity load rows with US/metric units and omits trivial morning totals")
+    func testPromptBuilderActivityLoadRowsAndUnits() {
+        let eval = DailyEvaluationRecord(
+            evaluationDate: "2026-12-24",
+            readinessScore: 86,
+            sleepScore: 88,
+            rhrBaseline: 51.0,
+            hrvBaseline: 64.0,
+            generatedAt: 1_000
+        )
+        let priorActivity = DailyActivitySummary(
+            dateString: "2026-12-23",
+            totalSteps: 7_230,
+            stepGoal: 8_000,
+            estimatedDistanceMeters: 7_230.0 * 0.762, // 5509.26 m = 3.42 mi / 5.51 km
+            activeCalories: 434.2,
+            lowActivityMinutes: 244,
+            mediumActivityMinutes: 45,
+            highActivityMinutes: 1,
+            totalActiveMinutes: 290,
+            peakMet: 7.9,
+            intervalCount: 600,
+            hourlySteps: Array(repeating: 0, count: 24),
+            usesActivityMetPackets: true
+        )
+        let trivialMorningToday = DailyActivitySummary(
+            dateString: "2026-12-24",
+            totalSteps: 120,
+            stepGoal: 8_000,
+            estimatedDistanceMeters: 91.44,
+            activeCalories: 8.5,
+            lowActivityMinutes: 3,
+            mediumActivityMinutes: 0,
+            highActivityMinutes: 0,
+            totalActiveMinutes: 3,
+            peakMet: 2.0,
+            intervalCount: 10,
+            hourlySteps: Array(repeating: 0, count: 24),
+            usesActivityMetPackets: true
+        )
+        let activeToday = DailyActivitySummary(
+            dateString: "2026-12-24",
+            totalSteps: 2_500,
+            stepGoal: 8_000,
+            estimatedDistanceMeters: 2_500.0 * 0.762, // 1905 m = 1.18 mi / 1.91 km
+            activeCalories: 145.0,
+            lowActivityMinutes: 40,
+            mediumActivityMinutes: 18,
+            highActivityMinutes: 2,
+            totalActiveMinutes: 60,
+            peakMet: 6.2,
+            intervalCount: 120,
+            hourlySteps: Array(repeating: 0, count: 24),
+            usesActivityMetPackets: true
+        )
+
+        // 1. Default US miles + trivial morning today omitted
+        let usPrompt = PromptBuilder.buildPrompt(
+            evaluation: eval,
+            episode: nil,
+            priorDayActivity: priorActivity,
+            todayActivity: trivialMorningToday,
+            useMetricDistance: false
+        )
+        #expect(PromptBuilder.validatePromptStructure(usPrompt))
+        #expect(usPrompt.contains("| Yesterday's Steps & Distance | 7,230 steps (3.42 mi) | 8,000 goal | Moderate-High Load |"))
+        #expect(usPrompt.contains("| Yesterday's Active Burn | 434 kcal (290m: 45m Med / 1m High) | Contextual Load | Ring Activity |"))
+        #expect(!usPrompt.contains("Today's Activity So Far"))
+
+        // 2. Metric kilometers + active today (>= 500 steps) included
+        let metricPrompt = PromptBuilder.buildPrompt(
+            evaluation: eval,
+            episode: nil,
+            priorDayActivity: priorActivity,
+            todayActivity: activeToday,
+            useMetricDistance: true
+        )
+        #expect(PromptBuilder.validatePromptStructure(metricPrompt))
+        #expect(metricPrompt.contains("| Yesterday's Steps & Distance | 7,230 steps (5.51 km) | 8,000 goal | Moderate-High Load |"))
+        #expect(metricPrompt.contains("| Today's Activity So Far | 2,500 steps (1.91 km), 145 kcal | 8,000 goal | In Progress |"))
+    }
+
+    @Test("LLMInferenceService injects persisted prior-day activity load into the generated prompt")
+    func testLLMInferenceServiceInjectsPriorDayActivityIntoPrompt() async throws {
+        let db = try DatabaseService(inMemory: true)
+        let backend = CapturingBackend()
+        let logger = DiagnosticLogger(capacity: 50)
+        let service = LLMInferenceService(backend: backend, database: db, isForeground: true, logger: logger)
+
+        // Persist prior-day (2026-12-23) activity_0x50 intervals
+        let priorNoonMs = localEpochMs(year: 2026, month: 12, day: 23, hour: 12, minute: 0)
+        var priorIntervals: [ActivityIntervalRecord] = []
+        for idx in 0..<20 {
+            priorIntervals.append(ActivityIntervalRecord(
+                timestampMs: priorNoonMs + Int64(idx) * 60_000,
+                metValue: idx < 5 ? 6.5 : 3.8,
+                estimatedSteps: 120,
+                activeSeconds: 60,
+                activeCalories: idx < 5 ? 6.74 : 3.43,
+                source: "activity_0x50"
+            ))
+        }
+        try await db.saveActivityIntervals(priorIntervals)
+
+        // Persist target-day (2026-12-24) evaluation
+        try await db.saveDailyEvaluation(DailyEvaluationRecord(
+            evaluationDate: "2026-12-24",
+            readinessScore: 84,
+            sleepScore: 86,
+            rhrBaseline: 52.0,
+            hrvBaseline: 60.0,
+            generatedAt: localEpochMs(year: 2026, month: 12, day: 24, hour: 7, minute: 0)
+        ))
+
+        let stream = try await service.synthesizeDailyRecovery(for: "2026-12-24")
+        for await _ in stream {}
+
+        let captured = await backend.capturedPrompts
+        #expect(captured.count == 1)
+        #expect(captured[0].contains("Yesterday's Steps & Distance"))
+        #expect(captured[0].contains("2,400 steps"))
+        #expect(captured[0].contains("Yesterday's Active Burn"))
+        #expect(captured[0].contains("15m Med / 5m High"))
+        #expect(captured[0].contains("Ring Activity"))
+        #expect(PromptBuilder.validatePromptStructure(captured[0]))
+
+        let aiLogs = await logger.entries(subsystem: .ai)
+        #expect(aiLogs.contains { $0.message.contains("hasPriorActivity=true") })
+    }
 }

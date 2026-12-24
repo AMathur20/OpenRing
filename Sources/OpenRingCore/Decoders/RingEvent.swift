@@ -339,14 +339,106 @@ public struct RingEvent: Sendable, Equatable {
             }
             return ("green_ibi_quality", .interBeatIntervals(ibiMs: ibis, quality: qualities))
             
-        case 0x47, 0x6B:
-            // Motion events: scaled motion intensity values
-            var intensities: [Double] = []
-            for byte in body {
-                intensities.append(Double(byte))
+        case 0x50:
+            // Activity info: Gen 3 fw 2.10.4 packs 2-byte active pairs (steps >= 50, metByte),
+            // single quiet MET bytes (9...49 -> 0.9...4.9 MET, 0 steps), and skips < 9 non-wear/mode headers.
+            guard !body.isEmpty else {
+                return ("activity_info", .raw(bytes: body))
             }
-            let name = (tag == 0x47 ? "motion_event" : "motion_period")
-            return (name, .motion(intensityValues: intensities))
+            let rawBytes = Array(body)
+            var samples: [ActivitySample] = []
+            samples.reserveCapacity(rawBytes.count)
+            var i = 0
+            while i < rawBytes.count {
+                let b = rawBytes[i]
+                if b >= 50 {
+                    if i + 1 < rawBytes.count {
+                        let met = min(18.0, SignalProcessor.decodeMetByte(rawBytes[i + 1]))
+                        samples.append(ActivitySample(
+                            minuteOffset: i,
+                            metValue: met,
+                            steps: Int(b),
+                            isActivePair: true
+                        ))
+                        i += 2
+                    } else {
+                        let met = round(min(5.0, max(2.0, 1.5 + Double(b) / 40.0)) * 10.0) / 10.0
+                        samples.append(ActivitySample(
+                            minuteOffset: i,
+                            metValue: met,
+                            steps: Int(b),
+                            isActivePair: true
+                        ))
+                        i += 1
+                    }
+                } else if b >= 9 {
+                    let met = SignalProcessor.decodeMetByte(b)
+                    samples.append(ActivitySample(
+                        minuteOffset: i,
+                        metValue: met,
+                        steps: 0,
+                        isActivePair: false
+                    ))
+                    i += 1
+                } else {
+                    i += 1
+                }
+            }
+            return ("activity_info", .activityInfo(ActivityInfoEvent(
+                rawMetBytes: rawBytes,
+                samples: samples
+            )))
+
+        case 0x47:
+            // 30-second motion event (4..6 bytes): [u8 state|sec][i8 x][i8 y][i8 z][opt u8 stepSignal|flags][opt u8 secondary]
+            guard body.count >= 4 else {
+                return ("motion_event", .motion(intensityValues: body.map { Double($0) }))
+            }
+            let b = Array(body)
+            let motionState = b[0] >> 5
+            let motionSeconds = min(30, b[0] & 0x1F)
+            let axisX = Int8(bitPattern: b[1])
+            let axisY = Int8(bitPattern: b[2])
+            let axisZ = Int8(bitPattern: b[3])
+            let stepSignal: UInt8? = b.count >= 5 ? (b[4] & 0x3F) : nil
+            let highActivityFlag = b.count >= 5 ? ((b[4] & 0x80) != 0) : false
+            let secondarySignal: UInt8? = b.count >= 6 ? (b[5] & 0x3F) : nil
+            return ("motion_event", .motionEvent(MotionEvent(
+                motionState: motionState,
+                motionSeconds: motionSeconds,
+                axisX: axisX,
+                axisY: axisY,
+                axisZ: axisZ,
+                stepSignal: stepSignal,
+                highActivityFlag: highActivityFlag,
+                secondarySignal: secondarySignal
+            )))
+
+        case 0x6B:
+            // Motion period (>= 2 bytes): 12-bit periodCode + leadingSymbolCount + packed 2-bit motion symbols
+            guard body.count >= 2 else {
+                return ("motion_period", .motion(intensityValues: body.map { Double($0) }))
+            }
+            let b = Array(body)
+            let periodCode = (UInt16(b[0] & 0x0F) << 8) | UInt16(b[1])
+            let leadingSymbolCount = Int((b[0] >> 4) & 0x03)
+            var symbols: [UInt8] = []
+            if b.count > 2 {
+                let symbolBytes = b.dropFirst(2)
+                symbols.reserveCapacity(symbolBytes.count * 4)
+                for byte in symbolBytes {
+                    symbols.append((byte >> 6) & 0x03)
+                    symbols.append((byte >> 4) & 0x03)
+                    symbols.append((byte >> 2) & 0x03)
+                    symbols.append(byte & 0x03)
+                }
+            }
+            return ("motion_period", .motionPeriod(MotionPeriod(
+                periodCode: periodCode,
+                leadingSymbolCount: leadingSymbolCount,
+                motionSymbols: symbols,
+                rawBody: Data(b)
+            )))
             
         default:
             return ("unknown_0x\(String(format: "%02X", tag))", .raw(bytes: body))

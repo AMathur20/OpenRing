@@ -102,7 +102,7 @@ struct OpenRingApp: App {
             )
             self.databaseInitError = nil
 
-            logger.logAsync(.app, level: .info, "Initialized OpenRing v0.6 (0.6.0) with dynamic Edge AI runtime")
+            logger.logAsync(.app, level: .info, "Initialized OpenRing v0.7 (0.7.0) with dynamic Edge AI runtime")
 
             // 5. Connect BLE event stream to SyncCoordinator immediately before BLE events arrive
             Task {
@@ -182,15 +182,16 @@ struct OpenRingApp: App {
         }
     }
 
-    /// Runs a one-time local raw-packet reprocessing pass on upgrade to heal/rebuild sleep episodes
-    /// and evaluations whenever stored raw packets exist (v6 applies percentile + ultradian heuristic
-    /// staging & stillness-gated nocturnal vitals while preserving existing AI syntheses & 0x6A respiratory rate).
+    /// Runs a one-time local raw-packet reprocessing pass on upgrade to heal/rebuild sleep episodes,
+    /// evaluations, and activity intervals whenever stored raw packets exist (v8 applies the v0.7
+    /// calibrated 0x50 active-pair decoder and rebuilds `activity_intervals` cleanly on launch while
+    /// preserving existing AI syntheses & 0x6A respiratory rate).
     private func runOneTimeRawReprocessIfNeeded(
         database: DatabaseService,
         syncCoordinator: SyncCoordinator
     ) async {
         let defaultsKey = "org.openring.rawReprocessVersion"
-        let targetVersion = 6
+        let targetVersion = 8
         guard UserDefaults.standard.integer(forKey: defaultsKey) < targetVersion else { return }
 
         do {
@@ -206,7 +207,7 @@ struct OpenRingApp: App {
             await diagnosticLogger.log(
                 .app,
                 level: .info,
-                "Completed one-time v\(targetVersion) raw reprocess: scanned=\(summary.rawPacketsScanned), sleepEpisodes=\(summary.sleepEpisodesSynthesized), dailyEvaluations=\(summary.dailyEvaluationsUpdated)"
+                "Completed one-time v\(targetVersion) raw reprocess: scanned=\(summary.rawPacketsScanned), sleepEpisodes=\(summary.sleepEpisodesSynthesized), dailyEvaluations=\(summary.dailyEvaluationsUpdated), activityIntervals=\(summary.activityIntervalsUpdated)"
             )
             UserDefaults.standard.set(targetVersion, forKey: defaultsKey)
         } catch {
