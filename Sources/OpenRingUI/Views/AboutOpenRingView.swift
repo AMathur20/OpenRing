@@ -3,7 +3,7 @@ import OpenRingCore
 
 /// Dedicated About OpenRing sub-page navigated from Settings (`v0.5.5`).
 /// Houses zero-telemetry architecture posture, app version, GitHub release link,
-/// open-source license, credits (`AMathur20`), and the Product Roadmap (`v1.0 – v3.0`).
+/// open-source license, credits (`AMathur20`), and the Product Roadmap (`v0.6 – v3.0`).
 public struct AboutOpenRingView: View {
     @ObservedObject public var viewModel: SettingsViewModel
 
@@ -57,9 +57,9 @@ public struct AboutOpenRingView: View {
                     roadmapView
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Product Roadmap (v1.0 – v3.0)")
+                        Text("Product Roadmap (v0.6 – v3.0)")
                             .foregroundColor(.primary)
-                        Text("Milestones to v1.0, v2.0 & v3.0")
+                        Text("Milestones through v1.0, v2.0 & v3.0")
                             .font(.caption2)
                             .foregroundColor(.secondary)
                     }
@@ -155,10 +155,34 @@ public struct AboutOpenRingView: View {
 
             Section {
                 roadmapMilestoneRow(
+                    icon: "figure.walk",
+                    color: Theme.nominal,
+                    title: "v0.6 — Daily Steps Counter",
+                    badge: "Up Next",
+                    items: [
+                        "Decode daily step counts and activity totals from ring motion & activity packets (0x50 / 0x47 / 0x6B).",
+                        "Persist daily & interval steps in local SQLite WAL with lossless raw-log reprocessing.",
+                        "Surface daily step counts and activity trends inside Readiness & Activity views."
+                    ]
+                )
+
+                roadmapMilestoneRow(
+                    icon: "figure.run.circle.fill",
+                    color: Theme.remSleep,
+                    title: "v0.7 — 5th Tab: Workout Tracking",
+                    badge: "Planned",
+                    items: [
+                        "Live heart rate zone streaming via BLE 0x22 feature mode during active workouts.",
+                        "Local SQLite workout session history (duration, avg/max HR, HR zones) with CSV/JSON export.",
+                        "Dedicated 5th Workouts tab with start, pause, and finish session controls."
+                    ]
+                )
+
+                roadmapMilestoneRow(
                     icon: "lock.shield.fill",
                     color: Theme.strain,
                     title: "v1.0 — Production Sideload Release",
-                    badge: "Up Next",
+                    badge: "v1.0",
                     items: [
                         "Background willRestoreState BLE sync (< 30 s execution, 30–60 MB RAM).",
                         "Native Apple SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN encryption at rest.",
@@ -171,25 +195,25 @@ public struct AboutOpenRingView: View {
 
             Section {
                 roadmapMilestoneRow(
-                    icon: "figure.run.circle.fill",
+                    icon: "sparkles.rectangle.stack.fill",
                     color: Theme.remSleep,
                     title: "v2.0 — Future",
                     badge: "v2.0",
                     items: [
-                        "Daily Steps Counter derived from on-ring motion & activity packets.",
-                        "Opt-in in-app model updater for similar-size model upgrades.",
+                        "Opt-in in-app model updater for similar-size (~1.1 GB / ~2.5 GB) model upgrades with pinned SHA-256.",
                         "Custom .gguf model swapping via the iOS Files app.",
-                        "5th Workout Tracking tab, iPad / macOS adaptive layouts, and native Android client."
+                        "Optional Apple App Store release, iPad / macOS adaptive layouts, and native Android client."
                     ]
                 )
 
                 roadmapMilestoneRow(
                     icon: "heart.text.square.fill",
                     color: Theme.critical,
-                    title: "v3.0 — Ecosystem Integrations",
+                    title: "v3.0 — Ecosystem & Hardware",
                     badge: "v3.0",
                     items: [
-                        "Write to Apple Health (HealthKit): opt-in on-device sync of sleep stages, resting heart rate, HRV, skin temperature, and daily steps while preserving zero cloud egress."
+                        "Write to Apple Health (HealthKit): opt-in on-device sync of sleep stages, resting heart rate, HRV, skin temperature, and daily steps while preserving zero cloud egress.",
+                        "Oura Ring Gen 4 Support (ref. adhikary97/RingScope): clean-room BLE generation adapter validated via unit tests, Gen 4 mock profile, and experimental community testing."
                     ]
                 )
             } header: {

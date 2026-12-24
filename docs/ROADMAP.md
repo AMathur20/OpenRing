@@ -1,10 +1,10 @@
-# OpenRing Roadmap: `v0.5.5` → `v1.0` (and `v2.0` / `v3.0`)
+# OpenRing Roadmap: `v0.5.5` → `v0.6` / `v0.7` → `v1.0` (and `v2.0` / `v3.0`)
 
 This roadmap synthesizes every requirement, bug, architectural gap, and release gate across `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`/`OpenRingApp`, `OpenRing.xcodeproj`, and the project docs ([`Implementation Plan.md`](Implementation%20Plan.md), [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md), [`Decisions Log.md`](Decisions%20Log.md), [`RELEASE_v0.5.5.md`](releases/RELEASE_v0.5.5.md), [`RELEASE_v0.5.md`](releases/RELEASE_v0.5.md)).
 
 > [!TIP]
-> **Current Release (`v0.5.5` / `0.5.5`, build `11`) & Next Up (`v1.0` Production Sideload Release):**
-> **[`v0.5.5`](https://github.com/AMathur20/OpenRing/releases/tag/v0.5.5)** hardens Sleep/Readiness stability (`≥ 3h` primary & Ring Burst priority, `< 15m`/all-awake heuristic rejection, cross-restart `0x6A` respiratory rate inheritance, `v5` launch auto-clean, atomic flicker-free `SleepViewModel`, smooth hypnogram scrubbing, zero-flash bars, clean `Ring Burst` pill), adds live **Ring Charging (`0x0D`)** indicators across Readiness & Settings, and replaces the static Edge AI engine status with an **Active Model** dropdown selector — verified with **174/174 Swift Testing tests across 9 suites (`72/10/43/18/31`)** + **58/58 `TestRunner` tests** (0 errors, 0 warnings on **both** Apple CLT Swift `6.1.2` / Xcode 16 and Xcode 27.3 / Swift `6.4.4`). **Next up is `v1.0` (Phase 8): Production Sideload Release** (background `willRestoreState` BLE sync, native `completeUnlessOpen` SQLite encryption, `AppIcon`, `increased-memory-limit` entitlement, and formal zero-egress audit).
+> **Current Release (`v0.5.5` / `0.5.5`, build `11` @ `6928b88`) & Next Up (`v0.6` Daily Steps Counter → `v0.7` Workout Tab → `v1.0` Production Sideload Release):**
+> **[`v0.5.5`](https://github.com/AMathur20/OpenRing/releases/tag/v0.5.5)** hardens Sleep/Readiness stability (`≥ 3h` primary & Ring Burst priority, `< 15m`/all-awake heuristic rejection, cross-restart `0x6A` respiratory rate inheritance, `v5` launch auto-clean, atomic flicker-free `SleepViewModel`, smooth hypnogram scrubbing, zero-flash bars, clean `Ring Burst` pill), adds live **Ring Charging (`0x0D`)** indicators across Readiness & Settings, and replaces the static Edge AI engine status with an **Active Model** dropdown selector — verified with **174/174 Swift Testing tests across 9 suites (`72/10/43/18/31`)** + **58/58 `TestRunner` tests** (0 errors, 0 warnings on **both** Apple CLT Swift `6.1.2` / Xcode 16 and Xcode 27.3 / Swift `6.4.4`). **Next up (`DEC-027`):** **`v0.6`** (Daily Steps Counter) → **`v0.7`** (5th Tab — Workout Tracking) → **`v1.0`** (Production Sideload Release).
 
 ---
 
@@ -12,11 +12,12 @@ This roadmap synthesizes every requirement, bug, architectural gap, and release 
 
 ```mermaid
 flowchart LR
-    V04["v0.4 (9edc38d)"] --> V05["v0.5 (2156f87)"]
-    V05 --> V055["v0.5.5 Current Release (Stability & UX)"]
-    V055 --> V10["v1.0 Production Sideload Release (Next)"]
-    V10 --> V20["v2.0 Model Updater, Steps & Workouts"]
-    V20 --> V30["v3.0 Write to Apple Health (HealthKit)"]
+    V05["v0.5 (2156f87)"] --> V055["v0.5.5 Current Release (6928b88)"]
+    V055 --> V06["v0.6 Daily Steps Counter (Next)"]
+    V06 --> V07["v0.7 5th Tab: Workout Tracking"]
+    V07 --> V10["v1.0 Production Sideload Release"]
+    V10 --> V20["v2.0 Model Updater & Platforms"]
+    V20 --> V30["v3.0 Apple Health & Gen 4 Support"]
 ```
 
 ---
@@ -161,7 +162,25 @@ flowchart LR
 
 ---
 
-## Phase D — `v1.0` Production Hardening, Background Sync & Sideload Release (NEXT UP)
+## Phase C.3 — `v0.6`: Daily Steps Counter (PLANNED — NEXT UP, `DEC-022`, `DEC-027`)
+*Pulled forward from `v2.0` to bring daily step and activity visibility ahead of `v1.0`.*
+
+- [ ] **Activity & Motion Packet Decoding (`OpenRingCore`):** Decode daily step counts and activity totals from ring motion/activity packets (e.g., `0x50` `activity_info` MET/step bins, `0x47` `motion_event`, `0x6B` `motion_period`) with slice-safe parsers and lossless raw fallback.
+- [ ] **Local SQLite Persistence (`OpenRingStorage`):** Add additive idempotent migration storing daily/interval step counts and activity totals locally in SQLite WAL (with lossless raw-log reprocessing support for previously captured `0x50`/`0x47`/`0x6B` packets).
+- [ ] **Readiness / Activity UI (`OpenRingUI`):** Surface daily step count, activity progress, and historical step trends inside Readiness / Activity views without introducing a direct previous-day step penalty into Readiness scoring (`DEC-024`).
+
+---
+
+## Phase C.4 — `v0.7`: 5th Tab — Workout Tracking (PLANNED, `DEC-018`, `DEC-027`)
+*Pulled forward from `v2.0` to unlock live exercise sessions before `v1.0` sideload hardening.*
+
+- [ ] **Live HR Streaming (`0x22` Feature Mode, `OpenRingCore`):** Implement BLE `0x22` feature-mode activation/teardown to stream real-time heart rate during active workouts with clean disconnect/stop recovery.
+- [ ] **Workout Session Persistence (`OpenRingStorage`):** Persist workout sessions (start/end timestamps, activity type, duration, average/max HR, HR zone breakdown) locally in SQLite WAL with CSV/JSON export support.
+- [ ] **Dedicated 5th Tab UI (`OpenRingUI`):** Add a dedicated **Workouts** 5th tab in `MainTabView` with live HR zone visualization, start/pause/finish session controls, and workout history.
+
+---
+
+## Phase D — `v1.0` Production Hardening, Background Sync & Sideload Release (PLANNED)
 *Closes remaining Phase 8 NFR, security, and sideload release gates (`~1–1.5 weeks`).*
 
 - [ ] **Full `willRestoreState` Background BLE Sync (`P1`, `FR-BLE-02`):**
@@ -177,28 +196,34 @@ flowchart LR
 
 ---
 
-## Phase E — `v2.0` Post-1.0 Roadmap (`DEC-001`, `DEC-004`, `DEC-012`, `DEC-018`, `DEC-021`, `DEC-022`)
-- [ ] **Opt-In Same-Tier Model Updater:** Enhance the in-app `.gguf` downloader to check for and update to a newer similarly-sized model (`~2 GB` Standard or `~0.8 GB` Compact tier) when available (opt-in user-triggered, pinned SHA-256, zero biometric egress).
+## Phase E — `v2.0` Post-1.0 Roadmap (`DEC-001`, `DEC-004`, `DEC-012`, `DEC-021`, `DEC-027`)
+- [ ] **Opt-In Same-Tier Model Updater:** Enhance the in-app `.gguf` downloader to check for and update to a newer similarly-sized model (`~2.5 GB` Standard or `~1.1 GB` Compact tier) when available (opt-in user-triggered, pinned SHA-256, zero biometric egress).
 - [ ] **Custom Model Import:** User-swappable custom GGUF models via iOS Files app (`Gemma-2-2B-IT`, future edge models).
-- [ ] **Daily Steps Counter (`DEC-022`):** Decode daily step counts and activity totals from ring motion/activity packets into local SQLite and Readiness/Activity views.
-- [ ] **5th Tab — Workout Tracking:** Live HR zone streaming via `0x22` feature mode + workout sessions.
 - [ ] **Distribution & Platforms:** Optional Apple App Store submission (`PrivacyInfo.xcprivacy`, `ITSAppUsesNonExemptEncryption`, App Store 1.4.1 review), iPad adaptive `NavigationSplitView` / macOS companion build, and Android native port.
 
 ---
 
-## Phase F — `v3.0` Apple Health Integration (`DEC-022`)
+## Phase F — `v3.0` Ecosystem Integrations & Hardware Expansion (`DEC-022`, `DEC-027`)
 - [ ] **Write to Apple Health (HealthKit):** Opt-in local on-device write of sleep stages, resting heart rate (RHR), HRV (rMSSD), nocturnal skin temperature, and daily steps directly to iOS HealthKit with zero cloud egress.
+- [ ] **Oura Ring Gen 4 Support (Reference: [`adhikary97/RingScope`](https://github.com/adhikary97/RingScope)):**
+  - Extend OpenRing's BLE and decoder stack to support Oura Ring Gen 4 alongside Gen 3, referencing [`adhikary97/RingScope`](https://github.com/adhikary97/RingScope) (an open-source, local-first Swift/CoreBluetooth iOS Gen 4 client using local Keychain key registration and little-endian BLE protocol framing).
+  - **Implementation & Testing Plan (No Maintainer Gen 4 Hardware Yet):**
+    1. **Hardware Generation Adapter:** Isolate Gen 3 vs. Gen 4 auth/command/packet differences behind a clean `RingProtocolProfile` / firmware-version detection layer so Gen 3 stability is never regressed.
+    2. **Clean-Room & License Hygiene:** Implement Gen 4 protocol mappings clean-room and verify upstream license compatibility before any direct code reuse so OpenRing's **GPLv3 + Apple App Store & Google Play Exception** (`DEC-014`) remains strictly intact.
+    3. **Mock & Community Verification Gate:** Validate with deterministic unit tests + a dedicated Gen 4 `OuraRingMock` profile, ship behind an explicit `"Experimental (Gen 4)"` badge initially, and graduate only after community physical Gen 4 hardware captures confirm end-to-end reliability.
 
 ---
 
-## Locked-In Architectural & Product Decisions (`DEC-021` / `DEC-022` / `DEC-023` / `DEC-024` / `DEC-025` / Amended `DEC-006`)
+## Locked-In Architectural & Product Decisions (`DEC-021` – `DEC-027` / Amended `DEC-006`)
 
 | Area | Locked-In Decision |
 |---|---|
 | **Scoring Calibration (`v0.3.2`, `DEC-024`)** | **Implemented (`v0.3.2`):** Upgraded Sleep Score (7 contributors: Total Sleep, Efficiency, Deep, REM, Latency U-curve, Timing midpoint, Restfulness) and Readiness (3 pillars: Recovery Index 6-hour rule, `±2.5 bpm` RHR deadband, two-sided `±0.50 °C` temp symmetry, dual-window 14d/60d slow EMA baselines, `85/70/60` `ScoreTier`), `0x58` decoder, `v4_dec024_scoring_v2` migration, and contributor cards ([`Math_Logic.md`](Math_Logic.md)). |
 | **Edge AI Model Delivery & RAM Tiers (`v0.4`, `DEC-025`)** | **Implemented (`v0.4`, amends `DEC-004`/`DEC-012`/`DEC-021`):** Official `ggml-org/llama.cpp` `b13556` `llama.xcframework` (Metal GPU) + explicit, user-triggered HTTPS `.gguf` download only (`Application Support/openring/models/`, `isExcludedFromBackup = true`, streaming 1 MB-chunked `CryptoKit.SHA256`, zero biometric egress). Recommends Apache 2.0 **Standard (`~2.50 GB` `Qwen3-4B-Q4_K_M`, 8 GB+ iPhones)** or **Compact (`~1.11 GB` `Qwen3-1.7B-Q4_K_M`, 4–6 GB iPhones)** in `/no_think` mode via `ProcessInfo.physicalMemory`, with automatic `MockInferenceBackend` fallback when no model is installed. |
+| **Pre-`v1.0` Activity & Workouts (`v0.6` / `v0.7`, `DEC-027`)** | **Planned (`DEC-027`):** Pull **Daily Steps Counter** (`0x50`/`0x47`/`0x6B`) forward to **`v0.6`** and **5th Tab — Workout Tracking** (`0x22` live HR zone streaming) forward to **`v0.7`** ahead of `v1.0`. |
 | **`v2.0` Model Updater** | Enhance the in-app downloader in **`v2.0`** to discover and update to a newer similarly-sized model (`~2.5 GB` Standard or `~1.1 GB` Compact tier) when available (opt-in, pinned SHA-256, zero biometric egress). |
+| **Gen 4 Hardware Support (`v3.0`, `DEC-027`)** | **Planned (`v3.0`, ref. [`adhikary97/RingScope`](https://github.com/adhikary97/RingScope)):** Clean-room `RingProtocolProfile` adapter preserving GPLv3 + App Store Exception (`DEC-014`), verified via unit tests, Gen 4 `OuraRingMock` profile, and community hardware testing before removing the experimental badge. |
 | **SQLite Encryption at Rest** | Native Apple **`SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN`** + `FileProtectionType.completeUnlessOpen` (hardware AES-256, zero external deps per `DEC-015`, background-sync compatible). |
 | **Ring Flash Sync Strategy** | Keep `v0.2`'s **non-destructive client-side incremental cursor** (`UserDefaults` per-page checkpoint + `0x13` reboot guard) in `v1.0`; do not mutate/clear ring flash pointers. |
 | **`v1.0` Distribution & Branding** | Target **open-source Xcode sideload** for `v1.0` (App Store submission deferred post-`v1.0`), **with `Assets.xcassets` + 1024×1024 `AppIcon`**. |
-| **Settings UX** | Decluttered **Tab 4: Settings** (5 top-level rows: `Ring Connection` [`RingConnectionView`], `Edge AI Engine` [`EdgeAIManagerView`], `Temperature Units` [`°F`/`°C`], `About OpenRing` [`AboutOpenRingView`], and `Advanced Options` [`AdvancedSettingsView`]) — **implemented across Phase B – `v0.5`**. |
+| **Settings UX** | Decluttered **Tab 4: Settings** (5 top-level rows: `Ring Connection` [`RingConnectionView`], `Edge AI Engine` [`EdgeAIManagerView`], `Temperature Units` [`°F`/`°C`], `About OpenRing` [`AboutOpenRingView`], and `Advanced Options` [`AdvancedSettingsView`]) — **implemented across Phase B – `v0.5.5`**. |

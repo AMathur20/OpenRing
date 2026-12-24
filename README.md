@@ -24,8 +24,9 @@ OpenRing restores device sovereignty by establishing an offline BLE bridge direc
 | :--- | :--- | :--- |
 | **`v0.1` – `v0.5`** | Completed | Core BLE/Crypto, Gen 3 fast sync, SQLite WAL `v1`–`v5`, `0x5A`+`0x76` hypnograms, `DEC-024` scoring, Phase 6B `llama.cpp` (`b13556`) Metal GPU + Qwen3-1.7B/4B, Edge AI profiling, `0x6A` respiratory rate & structural decoders |
 | **`v0.5.5`** | **Current Release** | Sleep/Readiness stability (`≥ 3h` primary & Ring Burst priority, atomic `SleepViewModel`, smooth scrubbing, cross-restart `0x6A` inheritance), live `0x0D` Ring Charging badges & Edge AI Active Model dropdown |
-| **`v1.0`** | Planned *(Next)* | Background `willRestoreState` BLE sync, native `completeUnlessOpen` SQLite encryption, `AppIcon`, `increased-memory-limit` entitlement & sideload release |
-| **`v2.0` / `v3.0`** | Future | Opt-in model updater, custom GGUF import, Daily Steps Counter, Workouts, iPad/macOS & Android (`v2.0`); opt-in Write to Apple Health (`v3.0`) |
+| **`v0.6` / `v0.7`** | Planned *(Next)* | Daily Steps Counter (`v0.6`, `0x50`/`0x47`/`0x6B`) → 5th Tab — Workout Tracking (`v0.7`, live `0x22` HR zone streaming) |
+| **`v1.0`** | Planned | Background `willRestoreState` BLE sync, native `completeUnlessOpen` SQLite encryption, `AppIcon`, `increased-memory-limit` entitlement & sideload release |
+| **`v2.0` / `v3.0`** | Future | Opt-in model updater, custom GGUF import, App Store, iPad/macOS & Android (`v2.0`); opt-in Write to Apple Health & Oura Ring Gen 4 support (`v3.0`) |
 
 See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the full milestone tracker and release gates.
 
@@ -53,10 +54,10 @@ For full dual-toolchain CLI verification, the 58-test standalone `TestRunner`, `
 ## Documentation
 
 * [**`docs/releases/RELEASE_v0.5.5.md`**](docs/releases/RELEASE_v0.5.5.md) — Current `v0.5.5` release notes *(earlier releases in [`docs/releases/`](docs/releases))*
-* [**`docs/ROADMAP.md`**](docs/ROADMAP.md) — Live `v0.5.5 → v1.0 → v2.0 → v3.0` milestone tracker
+* [**`docs/ROADMAP.md`**](docs/ROADMAP.md) — Live `v0.5.5 → v0.6 → v0.7 → v1.0 → v2.0 → v3.0` milestone tracker
 * [**`docs/TESTING.md`**](docs/TESTING.md) — Automated test suites (`174 + 58`), `MockRunner`, local verification, and physical iPhone + Gen 3 pairing runbook
 * [**`docs/Math_Logic.md`**](docs/Math_Logic.md) — Shipped `DEC-024` / `DEC-026` scoring formulas (incl. `0x6A` respiratory rate) & legacy `v0.3.1.1` reference
-* [**`docs/Decisions Log.md`**](docs/Decisions%20Log.md) — Architecture Decision Records (`DEC-001` – `DEC-026`)
+* [**`docs/Decisions Log.md`**](docs/Decisions%20Log.md) — Architecture Decision Records (`DEC-001` – `DEC-027`)
 * [**`docs/Implementation Plan.md`**](docs/Implementation%20Plan.md) — Detailed phased execution plan and completed tracks through `v0.5.5`
 * [**`docs/OpenRing App Engineering Docs.md`**](docs/OpenRing%20App%20Engineering%20Docs.md) — Unified PRD, Technical Design Document, and Gen 3 BLE tag catalog
 
