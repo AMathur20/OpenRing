@@ -536,5 +536,168 @@ public enum SignalProcessor {
             )
         }
     }
+
+    // MARK: - v0.6 Percentile + Ultradian Nocturnal Staging & Stillness Gating
+
+    /// Input epoch for multi-signal nocturnal heuristic sleep staging (5-minute bin).
+    public struct NocturnalStagingEpoch: Sendable, Equatable {
+        public let heartRateBpm: Double
+        public let rmssdMs: Double
+        public let motionIntensity: Double
+
+        public init(heartRateBpm: Double, rmssdMs: Double = 0.0, motionIntensity: Double) {
+            self.heartRateBpm = heartRateBpm
+            self.rmssdMs = rmssdMs
+            self.motionIntensity = motionIntensity
+        }
+    }
+
+    /// Computes linear-interpolated percentile `p` in `[0.0, 1.0]` on a non-empty sorted ascending array.
+    private static func percentile(_ sorted: [Double], p: Double) -> Double {
+        guard !sorted.isEmpty else { return 0.0 }
+        if sorted.count == 1 { return sorted[0] }
+        let clampedP = min(1.0, max(0.0, p))
+        let index = clampedP * Double(sorted.count - 1)
+        let lower = Int(floor(index))
+        let upper = Int(ceil(index))
+        if lower == upper { return sorted[lower] }
+        let weight = index - Double(lower)
+        return sorted[lower] * (1.0 - weight) + sorted[upper] * weight
+    }
+
+    /// Percentile-adaptive, ultradian-weighted, and temporally smoothed nocturnal sleep stage classifier (`v0.6`).
+    ///
+    /// Aligns morning Raw Sensors heuristic staging more closely with Oura Gen 3 `0x5A` hardware hypnograms
+    /// (and `open_oura` / `ecore` nocturnal sleep architecture) by replacing fixed `±5%` HR bands with
+    /// within-night HR percentiles, circadian Deep/REM timing bias, optional HRV confirmation, and
+    /// 3-epoch interior smoothing while preserving genuine high-motion Awake bursts and sleep onset latency.
+    public static func classifyNocturnalSleepStages(epochs: [NocturnalStagingEpoch]) -> [SleepStage] {
+        let count = epochs.count
+        guard count > 0 else { return [] }
+
+        let calmHrs = epochs
+            .filter { $0.motionIntensity <= 0.30 && $0.heartRateBpm > 0 }
+            .map(\.heartRateBpm)
+            .sorted()
+        let fallbackHrs = epochs.map(\.heartRateBpm).filter { $0 > 0 }.sorted()
+        let hrDistribution = !calmHrs.isEmpty ? calmHrs : fallbackHrs
+
+        guard !hrDistribution.isEmpty else {
+            return epochs.map { $0.motionIntensity > 0.30 ? .awake : .light }
+        }
+
+        let p18 = percentile(hrDistribution, p: 0.18)
+        let p25 = percentile(hrDistribution, p: 0.25)
+        let p28 = percentile(hrDistribution, p: 0.28)
+        let p50 = percentile(hrDistribution, p: 0.50)
+        let p70 = percentile(hrDistribution, p: 0.70)
+        let p78 = percentile(hrDistribution, p: 0.78)
+        let p92 = percentile(hrDistribution, p: 0.92)
+        let hrSpread = max(0.0, p92 - p18)
+
+        let calmHrvValues = epochs
+            .filter { $0.motionIntensity <= 0.30 && $0.rmssdMs > 0 }
+            .map(\.rmssdMs)
+            .sorted()
+        let medianHrv: Double? = calmHrvValues.isEmpty ? nil : percentile(calmHrvValues, p: 0.50)
+
+        var rawStages: [SleepStage] = []
+        rawStages.reserveCapacity(count)
+
+        for i in 0..<count {
+            let epoch = epochs[i]
+            let progress = count > 1 ? Double(i) / Double(count - 1) : 0.5
+            let hr = epoch.heartRateBpm > 0 ? epoch.heartRateBpm : p50
+
+            // 1. High motion or sharp motion+HR spike -> Awake
+            if epoch.motionIntensity > 0.30 || (epoch.motionIntensity > 0.18 && hr >= p92 + 4.0) {
+                rawStages.append(.awake)
+                continue
+            }
+
+            // 2. Deep sleep: calm stillness (< 0.08) + strictly below median HR (lower nocturnal quartile),
+            //    weighted toward first 60% of night so central median band stays Light sleep.
+            if epoch.motionIntensity < 0.08 && hrSpread >= 1.0 {
+                let hrvSupportsDeep: Bool
+                if let medHrv = medianHrv, epoch.rmssdMs > 0 {
+                    hrvSupportsDeep = epoch.rmssdMs >= medHrv * 1.05
+                } else {
+                    hrvSupportsDeep = false
+                }
+
+                let quantileCeiling: Double
+                if progress <= 0.58 {
+                    quantileCeiling = hrvSupportsDeep ? p28 : p25
+                } else {
+                    quantileCeiling = p18
+                }
+                let deepCeiling = min(quantileCeiling, p50 - 0.5)
+
+                if hr <= deepCeiling {
+                    rawStages.append(.deep)
+                    continue
+                }
+            }
+
+            // 3. REM sleep: calm stillness (< 0.15) after initial ~60m onset (progress >= 0.14) + strictly above median HR
+            if epoch.motionIntensity < 0.15 && progress >= 0.14 && hrSpread >= 1.0 {
+                let quantileFloor = progress >= 0.45 ? p70 : p78
+                let remFloor = max(quantileFloor, p50 + 0.5)
+                let prevHr = i > 0 && epochs[i - 1].heartRateBpm > 0 ? epochs[i - 1].heartRateBpm : hr
+                let localRise = hr - prevHr
+                let hrvSupportsRem: Bool
+                if let medHrv = medianHrv, epoch.rmssdMs > 0 {
+                    hrvSupportsRem = epoch.rmssdMs <= medHrv * 1.05
+                } else {
+                    hrvSupportsRem = true
+                }
+
+                if hr >= remFloor || (progress >= 0.45 && localRise >= 2.5 && hr >= p50 + 0.5 && hrvSupportsRem) {
+                    rawStages.append(.rem)
+                    continue
+                }
+            }
+
+            rawStages.append(.light)
+        }
+
+        // 4. Single-pass 3-epoch interior temporal smoothing (eliminates 1-epoch flip-flops while preserving
+        //    leading onset latency and genuine high-motion Awake bursts)
+        guard count >= 3 else { return rawStages }
+        var smoothed = rawStages
+        let firstAsleepIdx = rawStages.firstIndex(where: { $0 != .awake }) ?? 0
+
+        for i in 1..<(count - 1) {
+            if i < firstAsleepIdx { continue }
+            if epochs[i].motionIntensity > 0.30 { continue }
+            let prev = rawStages[i - 1]
+            let curr = rawStages[i]
+            let next = rawStages[i + 1]
+            if prev == next && curr != prev && prev != .awake {
+                smoothed[i] = prev
+            }
+        }
+
+        return smoothed
+    }
+
+    /// Computes stillness-gated nocturnal HR (minimum & average) and mean rMSSD (`v0.6`),
+    /// excluding high-motion awake spikes (`motionIntensity > 0.30`) whenever calm samples exist
+    /// so morning Raw Sensors and afternoon Ring Burst windows yield tightly aligned vitals.
+    public static func aggregateNocturnalVitals(
+        samples: [(heartRateBpm: Double, rmssdMs: Double, motionIntensity: Double)]
+    ) -> (lowestHr: Int?, averageHr: Double?, averageRmssd: Double?) {
+        let calm = samples.filter { $0.motionIntensity <= 0.30 }
+        let hrSource = calm.map(\.heartRateBpm).filter { $0 > 0 }
+        let validHr = !hrSource.isEmpty ? hrSource : samples.map(\.heartRateBpm).filter { $0 > 0 }
+
+        let rmssdSource = calm.map(\.rmssdMs).filter { $0 > 0 }
+        let validRmssd = !rmssdSource.isEmpty ? rmssdSource : samples.map(\.rmssdMs).filter { $0 > 0 }
+
+        let lowestHr = validHr.min().map { Int($0) }
+        let avgHr = validHr.isEmpty ? nil : validHr.reduce(0.0, +) / Double(validHr.count)
+        let avgRmssd = validRmssd.isEmpty ? nil : validRmssd.reduce(0.0, +) / Double(validRmssd.count)
+        return (lowestHr, avgHr, avgRmssd)
+    }
 }
 

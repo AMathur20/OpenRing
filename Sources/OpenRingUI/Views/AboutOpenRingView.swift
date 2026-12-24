@@ -1,9 +1,9 @@
 import SwiftUI
 import OpenRingCore
 
-/// Dedicated About OpenRing sub-page navigated from Settings (`v0.5.5`).
+/// Dedicated About OpenRing sub-page navigated from Settings (`v0.6`).
 /// Houses zero-telemetry architecture posture, app version, GitHub release link,
-/// open-source license, credits (`AMathur20`), and the Product Roadmap (`v0.6 – v3.0`).
+/// open-source license, credits (`AMathur20`), and the Product Roadmap (`v0.7 – v3.0`).
 public struct AboutOpenRingView: View {
     @ObservedObject public var viewModel: SettingsViewModel
 
@@ -57,7 +57,7 @@ public struct AboutOpenRingView: View {
                     roadmapView
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Product Roadmap (v0.6 – v3.0)")
+                        Text("Product Roadmap (v0.7 – v3.0)")
                             .foregroundColor(.primary)
                         Text("Milestones through v1.0, v2.0 & v3.0")
                             .font(.caption2)
@@ -138,15 +138,15 @@ public struct AboutOpenRingView: View {
                 roadmapMilestoneRow(
                     icon: "checkmark.seal.fill",
                     color: Theme.optimal,
-                    title: "v0.5.5 — Current Release",
+                    title: "v0.6 — Current Release",
                     badge: "Shipped",
                     items: [
+                        "Morning-to-Burst alignment, Edge AI memory protection & UI polish (v0.6): percentile + ultradian + smoothed nocturnal heuristic staging & stillness-gated vitals (aligned with open_oura/ecore), iOS increased-memory-limit entitlement + explicit memory-warning interruption notice, updated Ring Burst stale-coaching banner (v6 schema), Sleep tab auto-advancing to synced date, Metal GPU loading state in Recovery card, Liquid Glass tab bar swipe sync fix, crisp monospaced sync progress digits, and untruncated About subtitle.",
                         "Sleep & Readiness stability, Ring Charging & Edge AI Model Picker (v0.5.5): primary ≥ 3h & Ring Burst sleep priority, rejecting < 15m/all-awake heuristic fragments, 0x6A respiratory rate inheritance across restarts, atomic SleepViewModel reloads, smooth scroll-friendly hypnogram scrubbing & zero-flash progress bars, clean Ring Burst pill, live Ring Charging indicators (0x0D) on Readiness & Settings, and native Edge AI Active Model dropdown selector.",
                         "Edge AI profiling & protocol hardening (v0.5): live Edge AI RSS & latency performance indicator (< 5 s target profiling via Darwin phys_footprint), pre-night priorEvaluation EMA prompt alignment, 0x6A nocturnal respiratory rate wired into Readiness Body Balance, structural decoders (0x49 / 0x4C / 0x4F / 0x44 / 0x6F / 0x70), persistent 0x42 ring-clock anchor, PacketReassemblyEngine buffer-cap & desync recovery, 0x25-gated key provisioning, and dedicated About OpenRing sub-page.",
                         "Phase 6B On-Device Edge AI (v0.4): real llama.cpp b13556 + Apple Metal GPU inference, explicit user-triggered SHA-256 in-app downloader for Qwen3-1.7B (~1.11 GB) & Qwen3-4B (~2.50 GB) in Apache 2.0 /no_think mode, automatic MockInferenceBackend fallback, structured coaching section rendering, and 4-tab swipe navigation.",
                         "UI polish & DEC-024 scoring calibration (v0.3.2–v0.3.3): 7-contributor Sleep Score, Recovery Index 6-hour rule, ±2.5 bpm RHR deadband, two-sided ±0.5 °C temperature deviation, 14d/60d dual-window HRV & Sleep Balance, 85/70/60 qualitative tiers, 0x58 contributor decoder, interactive 7d/14d/30d trend window scaling, all-4-stage sleep percentages, and Raw Sensors vs. Ring Burst pill.",
-                        "Gen 3 overnight decoders (v0.3.1–v0.3.1.1): 0x5A MSB-first 30-second hardware hypnogram + 0x76 bedtime anchoring, 0x6A / 0x72 / 0x60 decoders, 0x75 30-second spacing fix, 0x80 adjacent-beat HRV filter, heuristic 4-stage sleep synthesis, lossless raw-packet reprocessing, and dedicated Ring Connection sub-page.",
-                        "Core foundation (v0.1–v0.3): CoreBluetooth GATT 98ED + AES-128-ECB PKCS#7 + Keychain, Gen 3 odd response tags, strict FIFO BLE framing & GATT error recovery, zero-dependency SQLite WAL + v3 raw dedupe/pruning, 64-event cursor sync + percentage progress + auto-reconnect, live daytime HR/Temp, °F/°C toggle, Advanced Options, Onboarding Wizard, file-based CSV/JSON exports, and dual Swift 6.1/6.4 parity."
+                        "Gen 3 overnight decoders & core foundation (v0.1–v0.3.1.1): CoreBluetooth GATT 98ED + AES-128-ECB + Keychain, 0x5A MSB-first 30s hardware hypnogram + 0x76 bedtime anchoring, 0x6A/0x72/0x60/0x75/0x80 decoders, lossless raw-packet reprocessing, 64-event cursor sync + auto-reconnect, °F/°C toggle, Ring Connection & Advanced Options sub-pages, CSV/JSON exports, and dual Swift 6.1/6.4 parity."
                     ]
                 )
             } header: {
@@ -157,10 +157,10 @@ public struct AboutOpenRingView: View {
                 roadmapMilestoneRow(
                     icon: "figure.walk",
                     color: Theme.nominal,
-                    title: "v0.6 — Daily Steps Counter",
+                    title: "v0.7 — Daily Steps Counter",
                     badge: "Up Next",
                     items: [
-                        "Decode daily step counts and activity totals from ring motion & activity packets (0x50 / 0x47 / 0x6B).",
+                        "Decode daily step counts, distance & MET activity totals from ring motion/activity packets (0x50 / 0x47 / 0x6B, ref. open_oura).",
                         "Persist daily & interval steps in local SQLite WAL with lossless raw-log reprocessing.",
                         "Surface daily step counts and activity trends inside Readiness & Activity views."
                     ]
@@ -169,12 +169,23 @@ public struct AboutOpenRingView: View {
                 roadmapMilestoneRow(
                     icon: "figure.run.circle.fill",
                     color: Theme.remSleep,
-                    title: "v0.7 — 5th Tab: Workout Tracking",
+                    title: "v0.8 — 5th Tab: Workout Tracking",
                     badge: "Planned",
                     items: [
-                        "Live heart rate zone streaming via BLE 0x22 feature mode during active workouts.",
+                        "Live heart rate zone streaming via BLE 0x22 feature mode during active workouts (ref. open_oura).",
                         "Local SQLite workout session history (duration, avg/max HR, HR zones) with CSV/JSON export.",
                         "Dedicated 5th Workouts tab with start, pause, and finish session controls."
+                    ]
+                )
+
+                roadmapMilestoneRow(
+                    icon: "waveform.path.ecg.rectangle",
+                    color: Theme.optimal,
+                    title: "v0.9 — SpO2, Daytime Stress & Gen 3 Decoders",
+                    badge: "Planned",
+                    items: [
+                        "Surface overnight SpO2 from already-decoded 0x6F/0x70 packets and add daytime autonomic stress telemetry.",
+                        "Decode remaining archived Gen 3 .raw tags (0x4A, 0x5C, 0x6C, 0x6D) and capability queries (CAP_CVA_PPG_SAMPLER)."
                     ]
                 )
 
@@ -213,7 +224,7 @@ public struct AboutOpenRingView: View {
                     badge: "v3.0",
                     items: [
                         "Write to Apple Health (HealthKit): opt-in on-device sync of sleep stages, resting heart rate, HRV, skin temperature, and daily steps while preserving zero cloud egress.",
-                        "Oura Ring Gen 4 Support (ref. adhikary97/RingScope): clean-room BLE generation adapter validated via unit tests, Gen 4 mock profile, and experimental community testing."
+                        "Oura Ring Gen 4 & Gen 5 Support (ref. Th0rgal/open_oura & adhikary97/RingScope): unified clean-room RingProtocolProfile generation adapter validated via unit tests, Gen 4/5 mock profiles, and experimental community testing."
                     ]
                 )
             } header: {

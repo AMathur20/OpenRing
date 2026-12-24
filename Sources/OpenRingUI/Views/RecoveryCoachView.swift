@@ -30,6 +30,11 @@ public struct RecoveryCoachView: View {
                         simulatedFallbackCard
                     }
 
+                    // Subtle notice when afternoon Ring Burst superseded morning Raw Sensors coaching
+                    if viewModel.hasUpdatedRingBurstData && !viewModel.isGenerating {
+                        ringBurstUpdateBanner
+                    }
+
                     // Main Recovery Synthesis Card with Structured Sections, Live Telemetry & Typewriter Rendering
                     TypewriterTextCard(
                         text: viewModel.synthesisText,
@@ -163,6 +168,35 @@ public struct RecoveryCoachView: View {
         .padding(.vertical, 8)
         .background(Theme.secondaryBackground)
         .cornerRadius(10)
+    }
+
+    private var ringBurstUpdateBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "checkmark.seal.fill")
+                .font(.subheadline)
+                .foregroundColor(Theme.optimal)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Updated Ring Burst Data Available")
+                    .font(.caption)
+                    .fontWeight(.semibold)
+                    .foregroundColor(.primary)
+                Text("Finalized overnight sleep stages arrived — tap Regenerate Coaching to refresh.")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 4)
+        }
+        .padding(12)
+        .background(Theme.optimal.opacity(0.10))
+        .cornerRadius(12)
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(Theme.optimal.opacity(0.28), lineWidth: 1)
+        )
+        .accessibilityElement(children: .combine)
     }
 
     private var generatingButtonLabel: String {

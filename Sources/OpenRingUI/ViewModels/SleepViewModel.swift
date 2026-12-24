@@ -129,19 +129,29 @@ public final class SleepViewModel: ObservableObject {
 
     public func selectNextDay() async {
         if let idx = availableDates.firstIndex(of: selectedDateString), idx + 1 < availableDates.count {
-            await selectDate(availableDates[idx + 1])
+            let nextIndex = idx + 1
+            await selectDate(availableDates[nextIndex])
+            if nextIndex == availableDates.count - 1 {
+                self.hasExplicitDateSelection = false
+            }
         } else if let next = availableDates.first(where: { $0 > selectedDateString }) {
             await selectDate(next)
+            if next == availableDates.last {
+                self.hasExplicitDateSelection = false
+            }
         }
     }
 
     // MARK: - Data Loading
 
-    /// Reloads the active sleep session (preserving the user's selected date when already viewing one)
-    /// and rebuilds the hypnogram timeline atomically.
-    public func refresh() async {
-        if hasSleepSession || hasExplicitDateSelection {
+    /// Reloads the active sleep session and rebuilds the hypnogram timeline atomically.
+    /// Preserves `selectedDateString` only when the user explicitly navigated to a historical date;
+    /// otherwise follows newly synced `evaluationDate` (or the latest primary sleep episode).
+    public func refresh(for evaluationDate: String? = nil) async {
+        if hasExplicitDateSelection {
             await loadSleep(forDate: selectedDateString, fallbackToLatest: true)
+        } else if let evaluationDate {
+            await loadSleep(forDate: evaluationDate, fallbackToLatest: true)
         } else {
             await loadLatestSleep()
         }

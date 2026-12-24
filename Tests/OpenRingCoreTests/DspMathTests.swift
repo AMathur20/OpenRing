@@ -461,5 +461,55 @@ struct DspMathTests {
         #expect(neutralRecovery.recoveryIndexScore == 85)
         #expect(neutralRecovery.respiratoryRateScore == nil)
     }
+
+    @Test("v0.6 classifyNocturnalSleepStages produces balanced Deep/REM/Light/Awake on tight-HR nights and stillness-gates vitals")
+    func testNocturnalPercentileUltradianStagingAndStillnessGatedVitals() {
+        // 8-hour night (96 x 5-min epochs) with realistic tight HR range (48-55 bpm) where fixed ±5% fails
+        var epochs: [SignalProcessor.NocturnalStagingEpoch] = []
+        for i in 0..<96 {
+            let progress = Double(i) / 95.0
+            if i < 2 {
+                // Sleep onset latency (10 min Awake)
+                epochs.append(.init(heartRateBpm: 58.0, rmssdMs: 32.0, motionIntensity: 0.45))
+            } else if i == 40 {
+                // Mid-night wake burst
+                epochs.append(.init(heartRateBpm: 62.0, rmssdMs: 25.0, motionIntensity: 0.50))
+            } else if progress < 0.45 {
+                // First half: lower HR + higher HRV -> Deep & Light
+                let hr = (i % 6 < 3) ? 48.0 : 50.5
+                let hrv = (i % 6 < 3) ? 68.0 : 55.0
+                epochs.append(.init(heartRateBpm: hr, rmssdMs: hrv, motionIntensity: 0.02))
+            } else {
+                // Second half: slightly higher HR + variable HRV -> REM & Light
+                let hr = (i % 6 < 3) ? 53.5 : 51.0
+                let hrv = (i % 6 < 3) ? 45.0 : 56.0
+                epochs.append(.init(heartRateBpm: hr, rmssdMs: hrv, motionIntensity: 0.04))
+            }
+        }
+
+        let stages = SignalProcessor.classifyNocturnalSleepStages(epochs: epochs)
+        #expect(stages.count == 96)
+        // Onset latency & high-motion awake burst preserved
+        #expect(stages[0] == .awake)
+        #expect(stages[1] == .awake)
+        #expect(stages[40] == .awake)
+
+        let deepCount = stages.filter { $0 == .deep }.count
+        let remCount = stages.filter { $0 == .rem }.count
+        let lightCount = stages.filter { $0 == .light }.count
+        #expect(deepCount >= 12) // >= 60 min Deep
+        #expect(remCount >= 12)  // >= 60 min REM
+        #expect(lightCount >= 10)
+
+        // Stillness-gated nocturnal vitals exclude high-motion awake spikes when calm samples exist
+        let vitals = SignalProcessor.aggregateNocturnalVitals(samples: [
+            (heartRateBpm: 72.0, rmssdMs: 120.0, motionIntensity: 0.60), // high-motion awake spike -> excluded
+            (heartRateBpm: 48.0, rmssdMs: 40.0, motionIntensity: 0.05),
+            (heartRateBpm: 50.0, rmssdMs: 42.0, motionIntensity: 0.08)
+        ])
+        #expect(vitals.lowestHr == 48)
+        #expect(abs((vitals.averageHr ?? 0) - 49.0) < 0.001)
+        #expect(abs((vitals.averageRmssd ?? 0) - 41.0) < 0.001)
+    }
 }
 

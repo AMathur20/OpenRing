@@ -1,6 +1,6 @@
 # Testing & Verification Guide
 
-OpenRing ships with **174 Swift Testing tests across 5 SwiftPM test targets (9 suites)** plus a **58-test standalone `TestRunner`** — all hermetic, zero-network, and Keychain-isolated (`InMemoryAuthKeyStore`). Every build and test suite compiles and passes with **0 errors and 0 warnings** on **both** Apple Command Line Tools (`Swift 6.1.2` / Xcode 16) and Xcode 27.3 (`Swift 6.4.4`).
+OpenRing ships with **179 Swift Testing tests across 5 SwiftPM test targets (9 suites)** plus a **58-test standalone `TestRunner`** — all hermetic, zero-network, and Keychain-isolated (`InMemoryAuthKeyStore`). Every build and test suite compiles and passes with **0 errors and 0 warnings** on **both** Apple Command Line Tools (`Swift 6.1.2` / Xcode 16) and Xcode 27.3 (`Swift 6.4.4`).
 
 This guide covers automated tests, virtual BLE mock testing (`MockRunner`), local project hygiene verification, and physical iPhone + Oura Ring Gen 3 sideloading & pairing.
 
@@ -14,21 +14,21 @@ This guide covers automated tests, virtual BLE mock testing (`MockRunner`), loca
 
 ---
 
-## Automated Test Suite Overview (`v0.5.5`)
+## Automated Test Suite Overview (`v0.6`)
 
 | Target / Runner | Suites | Tests | Coverage Highlights |
 | :--- | :-: | :-: | :--- |
-| [`OpenRingCoreTests`](../Tests/OpenRingCoreTests) | 5 | **72** | Packet framing, `PacketReassemblyEngine` `4096 B` cap & desync recovery, FIFO BLE pump, `0x25`-gated `provisionAuthKey`, `0x0D` live Ring Charging state & disconnect reset, AES-128-ECB PKCS#7, `0x5A`+`0x76`, `0x58`, structural `0x49`/`0x4C`/`0x4F`/`0x44`/`0x6F`/`0x70`, `0x6A`/`0x72`/`0x60`/`0x75`, adjacent-pair rMSSD, `DEC-024` scoring |
+| [`OpenRingCoreTests`](../Tests/OpenRingCoreTests) | 5 | **73** | Percentile+ultradian nocturnal staging & stillness-gated vitals, packet framing, `PacketReassemblyEngine` `4096 B` cap & desync recovery, FIFO BLE pump, `0x25`-gated `provisionAuthKey`, `0x0D` live Ring Charging state & disconnect reset, AES-128-ECB PKCS#7, `0x5A`+`0x76`, `0x58`, structural `0x49`/`0x4C`/`0x4F`/`0x44`/`0x6F`/`0x70`, `0x6A`/`0x72`/`0x60`/`0x75`, adjacent-pair rMSSD, `DEC-024` scoring |
 | [`OpenRingMockTests`](../Tests/OpenRingMockTests) | 1 | **10** | MTU-chunked FIFO notifications, odd Gen 3 response opcodes (`0x0D`/`0x09`/`0x11`/`0x13`/`0x25`), today-anchored `0x42` stream, 4-stage packing |
-| [`OpenRingStorageTests`](../Tests/OpenRingStorageTests) | 1 | **43** | SQLite WAL `v1`–`v5_respiratory_rate` migrations, `≥ 3h` primary & hardware Ring Burst priority, `< 15m`/all-awake heuristic rejection, cross-restart `0x6A` respiratory rate inheritance, `fetchPreviousDailyEvaluation`, persistent `0x42` clock anchor + clear, `v0.5` recognized tags, contributor JSON, Recovery Index, 14d/60d EMA cascade, 30-day query benchmark (`< 1 ms`) |
-| [`OpenRingAITests`](../Tests/OpenRingAITests) | 1 | **18** | Linked with real `llama.xcframework` `b13556`; `ProcessMemorySampler` & `InferencePerformanceMetrics` live snapshots, `PromptBuilder` `priorEvaluation` pre-night EMA alignment & `v5` column preservation, `EdgeModelCatalog`, `ModelDownloadManager` streaming SHA-256, Qwen3 `/no_think`, dynamic Mock fallback |
-| [`OpenRingUITests`](../Tests/OpenRingUITests) | 1 | **31** | `OpenRingVersion` (`0.5.5` / `v0.5.5`), Ring Charging updates & disconnect reset, `EdgeAIManagerView` Active Model dropdown & fallback switching, atomic `SleepViewModel` reload & deterministic epoch IDs, `InferencePerformanceMetrics`, `Full Re-Sync` clock-anchor clear, `parseCoachingSections`, `TrendRange`, `OvernightDataSource`, `ScoreTier` |
-| **SwiftPM Total (`swift test`)** | **9** | **174** | **0 errors, 0 warnings** on Swift `6.1.2` & Swift `6.4.4` |
+| [`OpenRingStorageTests`](../Tests/OpenRingStorageTests) | 1 | **44** | SQLite WAL `v1`–`v6_ai_synthesis_metadata` migrations, `≥ 3h` primary & hardware Ring Burst priority, `< 15m`/all-awake heuristic rejection, cross-restart `0x6A` respiratory rate inheritance, `fetchPreviousDailyEvaluation`, persistent `0x42` clock anchor + clear, `v0.5` recognized tags, contributor JSON, Recovery Index, 14d/60d EMA cascade, 30-day query benchmark (`< 1 ms`) |
+| [`OpenRingAITests`](../Tests/OpenRingAITests) | 1 | **19** | Linked with real `llama.xcframework` `b13556`; memory-warning interruption notice & `raw_sensors`/`ring_burst` synthesis metadata, `ProcessMemorySampler` & `InferencePerformanceMetrics` live snapshots, `PromptBuilder` `priorEvaluation` pre-night EMA alignment & `v5`/`v6` column preservation, `EdgeModelCatalog`, `ModelDownloadManager` streaming SHA-256, Qwen3 `/no_think`, dynamic Mock fallback |
+| [`OpenRingUITests`](../Tests/OpenRingUITests) | 1 | **33** | `OpenRingVersion` (`0.6.0` / `v0.6`), `SleepViewModel.refresh(for:)` date auto-advance, `CoachViewModel` stale Ring Burst coaching detection, Ring Charging updates & disconnect reset, `EdgeAIManagerView` Active Model dropdown & fallback switching, atomic `SleepViewModel` reload & deterministic epoch IDs, `InferencePerformanceMetrics`, `parseCoachingSections`, `TrendRange`, `OvernightDataSource`, `ScoreTier` |
+| **SwiftPM Total (`swift test`)** | **9** | **179** | **0 errors, 0 warnings** on Swift `6.1.2` & Swift `6.4.4` |
 | [`TestRunner`](../Tests/TestRunner/main.swift) | 11 sections | **58** | Consolidated end-to-end Swift 6 runner (`expect()`/`fail()`, Qwen3 `/no_think` & `.llama3` prompts, `DEC-024` contributors & `ScoreTier`, `InMemoryAuthKeyStore`) |
 
 ---
 
-## 1. Run SwiftPM Tests (`swift test` — 174 Tests)
+## 1. Run SwiftPM Tests (`swift test` — 179 Tests)
 
 Run the full Swift Testing suite from the repository root:
 

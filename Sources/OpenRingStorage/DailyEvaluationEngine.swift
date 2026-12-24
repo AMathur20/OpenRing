@@ -45,21 +45,20 @@ public actor DailyEvaluationEngine {
         let biometrics = try await database.fetchBiometrics(from: episode.startTime, to: episode.endTime)
         let temps = try await database.fetchTemperature(from: episode.startTime, to: episode.endTime)
 
-        // 3. Aggregate nocturnal physiological markers
+        // 3. Aggregate stillness-gated nocturnal physiological markers (excludes high-motion awake spikes when calm samples exist)
         var lowestHr = episode.lowestHeartRate
         var avgHr = episode.averageHeartRate
         var avgRmssd = episode.averageRmssd
 
         if !biometrics.isEmpty {
-            let validHr = biometrics.map(\.heartRateBpm).filter { $0 > 0 }
-            if !validHr.isEmpty {
-                lowestHr = Int(validHr.min() ?? Double(lowestHr))
-                avgHr = validHr.reduce(0.0, +) / Double(validHr.count)
-            }
-            let validRmssd = biometrics.map(\.rmssdMs).filter { $0 > 0 }
-            if !validRmssd.isEmpty {
-                avgRmssd = validRmssd.reduce(0.0, +) / Double(validRmssd.count)
-            }
+            let vitals = SignalProcessor.aggregateNocturnalVitals(
+                samples: biometrics.map {
+                    (heartRateBpm: $0.heartRateBpm, rmssdMs: $0.rmssdMs, motionIntensity: $0.motionIntensity)
+                }
+            )
+            if let low = vitals.lowestHr { lowestHr = low }
+            if let meanHr = vitals.averageHr { avgHr = meanHr }
+            if let meanRmssd = vitals.averageRmssd { avgRmssd = meanRmssd }
         }
 
         // Compute nocturnal skin temperature deviation against rolling 14-day EMA baseline.
@@ -295,6 +294,8 @@ public actor DailyEvaluationEngine {
             respiratoryRateBaseline: updatedRespBaseline,
             aiSynthesisMarkdown: existingToday?.aiSynthesisMarkdown,
             aiModelTag: existingToday?.aiModelTag,
+            aiSynthesisGeneratedAt: existingToday?.aiSynthesisGeneratedAt,
+            aiSynthesisSource: existingToday?.aiSynthesisSource,
             generatedAt: nowMs
         )
         try await database.saveDailyEvaluation(evaluation)

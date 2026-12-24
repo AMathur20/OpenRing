@@ -119,9 +119,10 @@ public struct SettingsView: View {
                                 Text("About OpenRing")
                                     .foregroundColor(.primary)
                                 Text(viewModel.networkPostureHeadline)
-                                    .font(.caption)
+                                    .font(.caption2)
                                     .foregroundColor(.secondary)
                                     .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
                             }
 
                             Spacer()

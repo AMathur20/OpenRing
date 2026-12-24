@@ -469,6 +469,39 @@ public actor DatabaseService {
                 throw DatabaseError.migrationFailed("v5_respiratory_rate: \(error.localizedDescription)")
             }
         }
+
+        // Migration v6: AI synthesis generation timestamp & overnight source metadata (stale coaching detection)
+        if !(try hasMigration("v6_ai_synthesis_metadata", db: db, logger: logger)) {
+            try execute(sql: "BEGIN TRANSACTION;", db: db, logger: logger)
+            do {
+                let aiMetaColumns: [(name: String, type: String)] = [
+                    ("ai_synthesis_generated_at", "INTEGER"),
+                    ("ai_synthesis_source", "TEXT")
+                ]
+                for col in aiMetaColumns {
+                    if !(try tableHasColumn(DailyEvaluationRecord.databaseTableName, column: col.name, db: db, logger: logger)) {
+                        try execute(
+                            sql: "ALTER TABLE \(DailyEvaluationRecord.databaseTableName) ADD COLUMN \(col.name) \(col.type);",
+                            db: db,
+                            logger: logger
+                        )
+                    }
+                }
+
+                let now = Int64(Date().timeIntervalSince1970 * 1000)
+                try execute(
+                    sql: "INSERT INTO schema_migrations (version, applied_at) VALUES ('v6_ai_synthesis_metadata', \(now));",
+                    db: db,
+                    logger: logger
+                )
+                try execute(sql: "COMMIT;", db: db, logger: logger)
+                logger.logAsync(.database, level: .info, "Applied migration v6_ai_synthesis_metadata")
+            } catch {
+                try? execute(sql: "ROLLBACK;", db: db, logger: logger)
+                logger.logAsync(.database, level: .error, "Migration v6_ai_synthesis_metadata rolled back: \(error.localizedDescription)")
+                throw DatabaseError.migrationFailed("v6_ai_synthesis_metadata: \(error.localizedDescription)")
+            }
+        }
     }
 
     // MARK: - Transaction Management
@@ -740,8 +773,9 @@ public actor DatabaseService {
              aiSynthesisMarkdown, aiModelTag, generatedAt,
              rhr_baseline_60d, hrv_baseline_60d, sleep_duration_baseline_14d, sleep_duration_baseline_60d,
              recovery_index_hours, sleep_contributors_json, readiness_contributors_json,
-             nocturnal_respiratory_rate, respiratory_rate_baseline)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+             nocturnal_respiratory_rate, respiratory_rate_baseline,
+             ai_synthesis_generated_at, ai_synthesis_source)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -829,6 +863,18 @@ public actor DatabaseService {
             sqlite3_bind_double(stmt, 18, respBaseline)
         } else {
             sqlite3_bind_null(stmt, 18)
+        }
+
+        if let aiGenAt = evaluation.aiSynthesisGeneratedAt {
+            sqlite3_bind_int64(stmt, 19, aiGenAt)
+        } else {
+            sqlite3_bind_null(stmt, 19)
+        }
+
+        if let aiSource = evaluation.aiSynthesisSource {
+            sqlite3_bind_text(stmt, 20, (aiSource as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        } else {
+            sqlite3_bind_null(stmt, 20)
         }
 
         guard sqlite3_step(stmt) == SQLITE_DONE else {
@@ -1009,7 +1055,8 @@ public actor DatabaseService {
         rhr_baseline_60d, hrv_baseline_60d, sleep_duration_baseline_14d,
         sleep_duration_baseline_60d, recovery_index_hours,
         sleep_contributors_json, readiness_contributors_json,
-        nocturnal_respiratory_rate, respiratory_rate_baseline
+        nocturnal_respiratory_rate, respiratory_rate_baseline,
+        ai_synthesis_generated_at, ai_synthesis_source
     """
 
     /// Queries the latest computed daily evaluation records.
@@ -1951,6 +1998,8 @@ public actor DatabaseService {
         let readinessContribJSON: String? = sqlite3_column_text(stmt, 15).map { String(cString: $0) }
         let nocturnalResp: Double? = (sqlite3_column_type(stmt, 16) == SQLITE_NULL) ? nil : sqlite3_column_double(stmt, 16)
         let respBaseline: Double? = (sqlite3_column_type(stmt, 17) == SQLITE_NULL) ? nil : sqlite3_column_double(stmt, 17)
+        let aiGenAt: Int64? = (sqlite3_column_type(stmt, 18) == SQLITE_NULL) ? nil : sqlite3_column_int64(stmt, 18)
+        let aiSource: String? = sqlite3_column_text(stmt, 19).map { String(cString: $0) }
 
         return DailyEvaluationRecord(
             evaluationDate: evalDate,
@@ -1970,6 +2019,8 @@ public actor DatabaseService {
             respiratoryRateBaseline: respBaseline,
             aiSynthesisMarkdown: markdown,
             aiModelTag: modelTag,
+            aiSynthesisGeneratedAt: aiGenAt,
+            aiSynthesisSource: aiSource,
             generatedAt: generatedAt
         )
     }

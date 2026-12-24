@@ -102,7 +102,7 @@ struct OpenRingApp: App {
             )
             self.databaseInitError = nil
 
-            logger.logAsync(.app, level: .info, "Initialized OpenRing v0.5.5 (0.5.5) with dynamic Edge AI runtime")
+            logger.logAsync(.app, level: .info, "Initialized OpenRing v0.6 (0.6.0) with dynamic Edge AI runtime")
 
             // 5. Connect BLE event stream to SyncCoordinator immediately before BLE events arrive
             Task {
@@ -166,7 +166,7 @@ struct OpenRingApp: App {
                             level: .warning,
                             "Received iOS didReceiveMemoryWarningNotification; unloading AI model"
                         )
-                        await subsystem.inferenceService.unloadModel()
+                        await subsystem.inferenceService.unloadModel(reason: .memoryWarning)
                     }
                 }
                 #endif
@@ -183,14 +183,14 @@ struct OpenRingApp: App {
     }
 
     /// Runs a one-time local raw-packet reprocessing pass on upgrade to heal/rebuild sleep episodes
-    /// and evaluations whenever stored raw packets exist (v5 purges bogus zero-sleep daytime
-    /// heuristic fragments while preserving existing AI syntheses and 0x6A respiratory rate).
+    /// and evaluations whenever stored raw packets exist (v6 applies percentile + ultradian heuristic
+    /// staging & stillness-gated nocturnal vitals while preserving existing AI syntheses & 0x6A respiratory rate).
     private func runOneTimeRawReprocessIfNeeded(
         database: DatabaseService,
         syncCoordinator: SyncCoordinator
     ) async {
         let defaultsKey = "org.openring.rawReprocessVersion"
-        let targetVersion = 5
+        let targetVersion = 6
         guard UserDefaults.standard.integer(forKey: defaultsKey) < targetVersion else { return }
 
         do {

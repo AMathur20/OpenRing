@@ -160,9 +160,7 @@ public struct MainTabView: View {
                 let targetIndex = dx < 0 ? currentIndex + 1 : currentIndex - 1
                 guard allTabs.indices.contains(targetIndex) else { return }
 
-                withAnimation(.easeInOut(duration: 0.22)) {
-                    navigationModel.selectedTab = allTabs[targetIndex]
-                }
+                navigationModel.selectedTab = allTabs[targetIndex]
                 #if os(iOS)
                 let generator = UIImpactFeedbackGenerator(style: .light)
                 generator.impactOccurred()
@@ -255,7 +253,7 @@ public struct MainTabView: View {
             guard !Task.isCancelled else { break }
             settingsVM.recordSyncCompletion(event)
             await dashboardVM.refresh(for: event.evaluationDate)
-            await sleepVM.refresh()
+            await sleepVM.refresh(for: event.evaluationDate)
             await coachVM.refresh(for: event.evaluationDate)
             await settingsVM.refresh()
         }

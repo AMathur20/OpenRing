@@ -2,6 +2,12 @@ import Foundation
 import OpenRingCore
 import OpenRingStorage
 
+/// Reason an active on-device AI generation stream was interrupted and unloaded.
+public enum InferenceInterruptionReason: String, Sendable, Equatable {
+    case memoryWarning
+    case backgroundTransition
+}
+
 /// Immutable snapshot of the active on-device AI backend and model runtime state for SwiftUI presentation.
 public struct EdgeAIRuntimeSnapshot: Sendable, Equatable {
     public let isSimulated: Bool
@@ -11,6 +17,7 @@ public struct EdgeAIRuntimeSnapshot: Sendable, Equatable {
     public let activeModelDescriptor: EdgeModelDescriptor?
     public let isRuntimeCompiledWithLlamaCpp: Bool
     public let lastPerformanceMetrics: InferencePerformanceMetrics?
+    public let lastInterruptionMessage: String?
 
     public init(
         isSimulated: Bool,
@@ -19,7 +26,8 @@ public struct EdgeAIRuntimeSnapshot: Sendable, Equatable {
         isLoaded: Bool,
         activeModelDescriptor: EdgeModelDescriptor?,
         isRuntimeCompiledWithLlamaCpp: Bool,
-        lastPerformanceMetrics: InferencePerformanceMetrics? = nil
+        lastPerformanceMetrics: InferencePerformanceMetrics? = nil,
+        lastInterruptionMessage: String? = nil
     ) {
         self.isSimulated = isSimulated
         self.modelTag = modelTag
@@ -28,6 +36,7 @@ public struct EdgeAIRuntimeSnapshot: Sendable, Equatable {
         self.activeModelDescriptor = activeModelDescriptor
         self.isRuntimeCompiledWithLlamaCpp = isRuntimeCompiledWithLlamaCpp
         self.lastPerformanceMetrics = lastPerformanceMetrics
+        self.lastInterruptionMessage = lastInterruptionMessage
     }
 }
 
@@ -51,6 +60,7 @@ public actor LLMInferenceService {
     public private(set) var modelPath: String?
     public private(set) var activeModelDescriptor: EdgeModelDescriptor?
     public private(set) var lastPerformanceMetrics: InferencePerformanceMetrics?
+    public private(set) var lastInterruptionMessage: String?
 
     private var configuredModelFileURL: URL?
     private var activeGenerationID: UUID?
@@ -112,8 +122,16 @@ public actor LLMInferenceService {
             isLoaded: loaded,
             activeModelDescriptor: activeModelDescriptor,
             isRuntimeCompiledWithLlamaCpp: LlamaCppBackend.isRuntimeCompiledWithLlamaCpp,
-            lastPerformanceMetrics: lastPerformanceMetrics
+            lastPerformanceMetrics: lastPerformanceMetrics,
+            lastInterruptionMessage: lastInterruptionMessage
         )
+    }
+
+    /// Clears any previously surfaced runtime interruption notice.
+    public func clearLastInterruptionMessage() async {
+        guard lastInterruptionMessage != nil else { return }
+        lastInterruptionMessage = nil
+        await emitRuntimeSnapshot()
     }
 
     /// Creates an independent `AsyncStream` that immediately yields the current `EdgeAIRuntimeSnapshot`
@@ -152,6 +170,7 @@ public actor LLMInferenceService {
     /// Passing `nil` for `descriptor` or `fileURL` reverts cleanly to the simulated fallback backend.
     /// Real GGUF weights are lazy-loaded on the next foreground synthesis request to keep idle RAM minimal.
     public func configureActiveModel(descriptor: EdgeModelDescriptor?, fileURL: URL?) async {
+        lastInterruptionMessage = nil
         // Cancel any in-flight generation before swapping backends
         if let streamTask = activeStreamTask {
             streamTask.cancel()
@@ -223,8 +242,12 @@ public actor LLMInferenceService {
     }
 
     /// Unloads the model from RAM/VRAM to release memory under system pressure (e.g. `didReceiveMemoryWarning`).
-    public func unloadModel() async {
+    public func unloadModel(reason: InferenceInterruptionReason? = nil) async {
         let previousPath = self.modelPath
+        let wasGenerating = (activeStreamTask != nil || isBusy)
+        if reason == .memoryWarning && wasGenerating {
+            self.lastInterruptionMessage = "iOS memory pressure interrupted on-device AI generation and unloaded the model. Tap Regenerate Coaching to retry, or switch to Qwen3-1.7B (Compact) in Settings."
+        }
         if let streamTask = activeStreamTask {
             streamTask.cancel()
             activeStreamTask = nil
@@ -235,7 +258,11 @@ public actor LLMInferenceService {
             let postUnloadBytes = ProcessMemorySampler.currentPhysicalFootprintBytes()
             self.lastPerformanceMetrics = metrics.withPostUnloadMemoryBytes(postUnloadBytes)
         }
-        await logger.log(.ai, level: .info, "Unloaded backend '\(backend.modelTag)' (previousPath=\(previousPath ?? "none"))")
+        await logger.log(
+            .ai,
+            level: reason == .memoryWarning ? .warning : .info,
+            "Unloaded backend '\(backend.modelTag)' (previousPath=\(previousPath ?? "none"), reason=\(reason?.rawValue ?? "manual"), wasGenerating=\(wasGenerating))"
+        )
         await emitRuntimeSnapshot()
     }
 
@@ -302,6 +329,7 @@ public actor LLMInferenceService {
         }
 
         let generationID = beginGeneration()
+        self.lastInterruptionMessage = nil
         let activeBackend = self.backend
         let backendTag = activeBackend.modelTag
         let backendIsSimulated = activeBackend.isSimulated
@@ -414,6 +442,9 @@ public actor LLMInferenceService {
                     // 6. Strip any stray <think> tags and persist updated evaluation BEFORE finishing stream
                     let persistedMarkdown = PromptBuilder.stripThinkingTags(accumulatedText)
                     let completedAtMs = Int64(completionTime.timeIntervalSince1970 * 1000)
+                    let synthesisSource: String? = episode.map {
+                        $0.sessionId.hasPrefix("heuristic_sleep_") ? "raw_sensors" : "ring_burst"
+                    }
                     let updatedEvaluation = DailyEvaluationRecord(
                         evaluationDate: evaluation.evaluationDate,
                         readinessScore: evaluation.readinessScore,
@@ -432,6 +463,8 @@ public actor LLMInferenceService {
                         respiratoryRateBaseline: evaluation.respiratoryRateBaseline,
                         aiSynthesisMarkdown: persistedMarkdown,
                         aiModelTag: backendTag,
+                        aiSynthesisGeneratedAt: completedAtMs,
+                        aiSynthesisSource: synthesisSource,
                         generatedAt: completedAtMs
                     )
 
@@ -487,6 +520,7 @@ public actor LLMInferenceService {
         }
 
         let generationID = beginGeneration()
+        self.lastInterruptionMessage = nil
         let activeBackend = self.backend
         let backendTag = activeBackend.modelTag
         let serviceLogger = self.logger

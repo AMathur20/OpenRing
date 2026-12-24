@@ -90,12 +90,12 @@ struct OpenRingUITests {
         #expect(TemperatureUnit.current == .celsius)
     }
 
-    @Test("OpenRingVersion exposes canonical v0.5.5 app version, release tag, and GitHub release URL")
+    @Test("OpenRingVersion exposes canonical v0.6 app version, release tag, and GitHub release URL")
     func testOpenRingVersionMetadata() {
-        #expect(OpenRingVersion.appVersion == "0.5.5")
-        #expect(OpenRingVersion.releaseTag == "v0.5.5")
+        #expect(OpenRingVersion.appVersion == "0.6.0")
+        #expect(OpenRingVersion.releaseTag == "v0.6")
         #expect(OpenRingVersion.githubRepoURL.absoluteString == "https://github.com/AMathur20/OpenRing")
-        #expect(OpenRingVersion.githubReleaseURL.absoluteString == "https://github.com/AMathur20/OpenRing/releases/tag/v0.5.5")
+        #expect(OpenRingVersion.githubReleaseURL.absoluteString == "https://github.com/AMathur20/OpenRing/releases/tag/v0.6")
     }
 
     @Test("SettingsViewModel observes live LLMInferenceService runtime snapshots without app restart")
@@ -1139,7 +1139,7 @@ struct OpenRingUITests {
 
         let report = vm.formattedRawTagInspectorReport()
         #expect(report.contains("OpenRing Raw Event Tag Inspector Report"))
-        #expect(report.contains("Release Tag: v0.5.5"))
+        #expect(report.contains("Release Tag: v0.6"))
         #expect(report.contains("Ring Firmware: 3.0.1 | Battery: 84%"))
         #expect(report.contains("=== Observed Packet Tags (2) ==="))
         #expect(report.contains("0x80 green_ibi_quality [Recognized] | 2x"))
@@ -1534,5 +1534,116 @@ struct OpenRingUITests {
         #expect(vm.selectedDateString == "2026-06-26")
         #expect(vm.hypnogramEpochs.map(\.stage) == stagesDay2)
         #expect(vm.selectedEpoch == nil)
+    }
+
+    @Test("SleepViewModel.refresh(for:) auto-advances from yesterday to newly synced today when user has not pinned a historical date")
+    @MainActor
+    func testSleepViewModelAutoAdvancesOnNewSyncedDate() async throws {
+        let db = try DatabaseService(inMemory: true, logger: DiagnosticLogger(capacity: 50))
+        let vm = SleepViewModel(database: db)
+
+        let wakeDay1 = try wakeTimestampMs(forDate: "2026-12-22", hour: 7, minute: 0)
+        try await db.saveSleepEpisode(SleepEpisodeRecord(
+            sessionId: "sleep_\(wakeDay1 - 28_800_000)",
+            startTime: wakeDay1 - 28_800_000,
+            endTime: wakeDay1,
+            durationSeconds: 28_800,
+            efficiencyRatio: 0.90,
+            deepSleepSeconds: 7_200,
+            remSleepSeconds: 5_400,
+            lightSleepSeconds: 14_400,
+            awakeSeconds: 1_800,
+            lowestHeartRate: 50,
+            averageHeartRate: 54.0,
+            averageRmssd: 60.0,
+            temperatureDeviation: 0.0,
+            sleepStages: [.light, .deep, .rem]
+        ))
+
+        // Initial launch loads latest available (yesterday)
+        await vm.refresh()
+        #expect(vm.selectedDateString == "2026-12-22")
+
+        // Morning sync inserts today's sleep episode -> refresh(for: "2026-12-23") must advance automatically
+        let wakeDay2 = try wakeTimestampMs(forDate: "2026-12-23", hour: 7, minute: 0)
+        try await db.saveSleepEpisode(SleepEpisodeRecord(
+            sessionId: "heuristic_sleep_\(wakeDay2 - 28_800_000)",
+            startTime: wakeDay2 - 28_800_000,
+            endTime: wakeDay2,
+            durationSeconds: 28_800,
+            efficiencyRatio: 0.88,
+            deepSleepSeconds: 6_000,
+            remSleepSeconds: 5_400,
+            lightSleepSeconds: 14_400,
+            awakeSeconds: 3_000,
+            lowestHeartRate: 48,
+            averageHeartRate: 52.0,
+            averageRmssd: 42.0,
+            temperatureDeviation: 0.0,
+            sleepStages: [.light, .deep, .rem]
+        ))
+
+        await vm.refresh(for: "2026-12-23")
+        #expect(vm.selectedDateString == "2026-12-23")
+        #expect(vm.overnightDataSource == .rawSensors)
+
+        // If user explicitly steps back to yesterday, a subsequent sync must preserve yesterday
+        await vm.selectPreviousDay()
+        #expect(vm.selectedDateString == "2026-12-22")
+        await vm.refresh(for: "2026-12-23")
+        #expect(vm.selectedDateString == "2026-12-22")
+    }
+
+    @Test("CoachViewModel detects stale morning Raw Sensors coaching after Ring Burst upgrade and clears after regeneration")
+    @MainActor
+    func testCoachViewModelStaleRingBurstBannerAndMemoryInterruption() async throws {
+        let db = try DatabaseService(inMemory: true, logger: DiagnosticLogger(capacity: 50))
+        let backend = MockInferenceBackend(isLoadedInitially: true)
+        let service = LLMInferenceService(backend: backend, database: db, isForeground: true)
+        let vm = CoachViewModel(database: db, inferenceService: service)
+
+        let wakeMs = try wakeTimestampMs(forDate: "2026-12-23", hour: 7, minute: 0)
+        let startMs = wakeMs - 28_800_000
+
+        // Hardware Ring Burst episode exists, while cached coaching was generated from morning raw_sensors
+        try await db.saveSleepEpisode(SleepEpisodeRecord(
+            sessionId: "sleep_\(startMs)",
+            startTime: startMs,
+            endTime: wakeMs,
+            durationSeconds: 28_800,
+            efficiencyRatio: 0.91,
+            deepSleepSeconds: 6_000,
+            remSleepSeconds: 6_000,
+            lightSleepSeconds: 14_400,
+            awakeSeconds: 2_400,
+            lowestHeartRate: 48,
+            averageHeartRate: 51.0,
+            averageRmssd: 39.0,
+            temperatureDeviation: 0.0,
+            sleepStages: [.light, .deep, .rem]
+        ))
+        try await db.saveDailyEvaluation(DailyEvaluationRecord(
+            evaluationDate: "2026-12-23",
+            readinessScore: 97,
+            sleepScore: 89,
+            rhrBaseline: 55.0,
+            hrvBaseline: 36.0,
+            aiSynthesisMarkdown: "Morning raw sensors summary",
+            aiModelTag: "Qwen3-4B-Q4_K_M",
+            aiSynthesisGeneratedAt: wakeMs + 3_600_000,
+            aiSynthesisSource: "raw_sensors",
+            generatedAt: wakeMs + 18_000_000
+        ))
+
+        await vm.refresh(for: "2026-12-23")
+        #expect(vm.hasUpdatedRingBurstData == true)
+        #expect(vm.synthesisText == "Morning raw sensors summary")
+
+        // Regenerating coaching updates source to ring_burst and clears the stale banner
+        await vm.generateSynthesis()
+        #expect(vm.hasUpdatedRingBurstData == false)
+        #expect(!vm.synthesisText.isEmpty)
+        let persisted = try #require(try await db.fetchDailyEvaluation(for: "2026-12-23"))
+        #expect(persisted.aiSynthesisSource == "ring_burst")
     }
 }

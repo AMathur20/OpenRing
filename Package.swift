@@ -116,7 +116,7 @@ let package = Package(
                 "OpenRingAI"
             ],
             path: "Sources/OpenRingApp",
-            exclude: ["Info.plist"],
+            exclude: ["Info.plist", "OpenRing.entitlements"],
             swiftSettings: [
                 .swiftLanguageMode(.v6)
             ]

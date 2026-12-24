@@ -2753,4 +2753,56 @@ struct DatabaseServiceTests {
         #expect(eval.nocturnalRespiratoryRate == 15.5)
         #expect(eval.readinessContributors?.respiratoryRateScore == 100)
     }
+
+    @Test("v6_ai_synthesis_metadata persists aiSynthesisGeneratedAt & aiSynthesisSource and preserves them across DailyEvaluationEngine updates")
+    func testV6AISynthesisMetadataPersistenceAndPreservation() async throws {
+        let db = try DatabaseService(inMemory: true)
+        let evalEngine = DailyEvaluationEngine(database: db)
+
+        let wakeMs = Self.utcTimestampMs(year: 2026, month: 12, day: 23, hour: 7)
+        let startMs = wakeMs - 7 * 3600 * 1000
+        let evalDate = DailyEvaluationEngine.calculateWakeDate(forEndTimeMs: wakeMs)
+
+        // Save initial evaluation with morning raw_sensors AI synthesis metadata
+        let morningSynthAt: Int64 = wakeMs + 3_600_000
+        try await db.saveDailyEvaluation(DailyEvaluationRecord(
+            evaluationDate: evalDate,
+            readinessScore: 92,
+            sleepScore: 84,
+            rhrBaseline: 52.0,
+            hrvBaseline: 40.0,
+            aiSynthesisMarkdown: "Morning raw sensors coaching",
+            aiModelTag: "Qwen3-4B-Q4_K_M",
+            aiSynthesisGeneratedAt: morningSynthAt,
+            aiSynthesisSource: "raw_sensors",
+            generatedAt: morningSynthAt
+        ))
+
+        let roundTripped = try #require(try await db.fetchDailyEvaluation(for: evalDate))
+        #expect(roundTripped.aiSynthesisGeneratedAt == morningSynthAt)
+        #expect(roundTripped.aiSynthesisSource == "raw_sensors")
+
+        // Afternoon Ring Burst episode arrives and re-evaluates the day -> must preserve morning AI metadata
+        let burstEpisode = SleepEpisodeRecord(
+            sessionId: "sleep_\(startMs)",
+            startTime: startMs,
+            endTime: wakeMs,
+            durationSeconds: 7 * 3600,
+            efficiencyRatio: 0.91,
+            deepSleepSeconds: 5400,
+            remSleepSeconds: 5400,
+            lightSleepSeconds: 12_600,
+            awakeSeconds: 1800,
+            lowestHeartRate: 48,
+            averageHeartRate: 51.0,
+            averageRmssd: 42.0,
+            temperatureDeviation: 0.0,
+            sleepStages: Array(repeating: .light, count: 84)
+        )
+        let (updatedEval, _) = try await evalEngine.evaluateSleepSession(burstEpisode)
+        let refreshed = try #require(updatedEval)
+        #expect(refreshed.aiSynthesisMarkdown == "Morning raw sensors coaching")
+        #expect(refreshed.aiSynthesisGeneratedAt == morningSynthAt)
+        #expect(refreshed.aiSynthesisSource == "raw_sensors")
+    }
 }

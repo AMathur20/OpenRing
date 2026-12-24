@@ -281,6 +281,10 @@ public struct DailyEvaluationRecord: Codable, Sendable, Equatable, Identifiable 
     public let respiratoryRateBaseline: Double?
     public let aiSynthesisMarkdown: String?
     public let aiModelTag: String?
+    /// Unix epoch ms when `aiSynthesisMarkdown` was generated (`v6_ai_synthesis_metadata`).
+    public let aiSynthesisGeneratedAt: Int64?
+    /// Overnight sleep data source active when `aiSynthesisMarkdown` was generated (`"raw_sensors"` or `"ring_burst"`, `v6_ai_synthesis_metadata`).
+    public let aiSynthesisSource: String?
     public let generatedAt: Int64
 
     public init(
@@ -301,6 +305,8 @@ public struct DailyEvaluationRecord: Codable, Sendable, Equatable, Identifiable 
         respiratoryRateBaseline: Double? = nil,
         aiSynthesisMarkdown: String? = nil,
         aiModelTag: String? = nil,
+        aiSynthesisGeneratedAt: Int64? = nil,
+        aiSynthesisSource: String? = nil,
         generatedAt: Int64
     ) {
         self.evaluationDate = evaluationDate
@@ -320,6 +326,8 @@ public struct DailyEvaluationRecord: Codable, Sendable, Equatable, Identifiable 
         self.respiratoryRateBaseline = respiratoryRateBaseline
         self.aiSynthesisMarkdown = aiSynthesisMarkdown
         self.aiModelTag = aiModelTag
+        self.aiSynthesisGeneratedAt = aiSynthesisGeneratedAt
+        self.aiSynthesisSource = aiSynthesisSource
         self.generatedAt = generatedAt
     }
 }

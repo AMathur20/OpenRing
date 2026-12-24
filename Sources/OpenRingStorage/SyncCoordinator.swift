@@ -1473,6 +1473,7 @@ public actor SyncCoordinator {
 
             // Build per-5-min bin aggregates & update persisted biometric_samples where real 0x72/0x6A motion arrived
             var binHr: [Int64: (sum: Double, count: Int)] = [:]
+            var binRmssd: [Int64: (sum: Double, count: Int)] = [:]
             var binMotion: [Int64: (sum: Double, count: Int)] = [:]
             var updatedMotionSamples: [BiometricSampleRecord] = []
 
@@ -1481,6 +1482,10 @@ public actor SyncCoordinator {
                 if sample.heartRateBpm > 0 {
                     let prev = binHr[bin] ?? (0.0, 0)
                     binHr[bin] = (prev.sum + sample.heartRateBpm, prev.count + 1)
+                }
+                if sample.rmssdMs > 0 {
+                    let prevR = binRmssd[bin] ?? (0.0, 0)
+                    binRmssd[bin] = (prevR.sum + sample.rmssdMs, prevR.count + 1)
                 }
                 let cachedMotion = resolvedNocturnalMotion(forBin: bin)
                 let effectiveMotion = cachedMotion > 0 ? cachedMotion : sample.motionIntensity
@@ -1530,8 +1535,8 @@ public actor SyncCoordinator {
                 return agg.sum / Double(agg.count)
             }
 
-            // Use nocturnal median (p50) HR as reference baseline for SignalProcessor.classifySleepStageHeuristic
-            // so Night 1 produces balanced Deep/Light/REM stages rather than 0% Deep.
+            // Build nocturnal epochs and classify with v0.6 percentile + ultradian + smoothed classifier
+            // so morning Raw Sensors staging closely aligns with Gen 3 0x5A hardware hypnograms.
             let sortedHrs = validHrValues.sorted()
             let medianHr: Double
             if sortedHrs.isEmpty {
@@ -1542,19 +1547,19 @@ public actor SyncCoordinator {
                 medianHr = (sortedHrs[sortedHrs.count / 2 - 1] + sortedHrs[sortedHrs.count / 2]) / 2.0
             }
 
-            var stages: [SleepStage] = []
-            stages.reserveCapacity(orderedBins.count)
-            var deepSec = 0
-            var remSec = 0
-            var lightSec = 0
-            var awakeSec = 0
-
-            for bin in orderedBins {
+            let rawEpochs: [SignalProcessor.NocturnalStagingEpoch] = orderedBins.map { bin in
                 let hr: Double
                 if let agg = binHr[bin], agg.count > 0 {
                     hr = agg.sum / Double(agg.count)
                 } else {
                     hr = medianHr
+                }
+
+                let rmssd: Double
+                if let rAgg = binRmssd[bin], rAgg.count > 0 {
+                    rmssd = rAgg.sum / Double(rAgg.count)
+                } else {
+                    rmssd = 0.0
                 }
 
                 let motion: Double
@@ -1567,12 +1572,20 @@ public actor SyncCoordinator {
                     motion = 0.0
                 }
 
-                let stage = SignalProcessor.classifySleepStageHeuristic(
+                return SignalProcessor.NocturnalStagingEpoch(
                     heartRateBpm: hr,
-                    baselineRhr: medianHr,
+                    rmssdMs: rmssd,
                     motionIntensity: motion
                 )
-                stages.append(stage)
+            }
+
+            let stages = SignalProcessor.classifyNocturnalSleepStages(epochs: rawEpochs)
+
+            var deepSec = 0
+            var remSec = 0
+            var lightSec = 0
+            var awakeSec = 0
+            for stage in stages {
                 switch stage {
                 case .deep: deepSec += SleepSessionAccumulator.intervalSeconds
                 case .rem: remSec += SleepSessionAccumulator.intervalSeconds

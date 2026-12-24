@@ -1,10 +1,10 @@
-# OpenRing Roadmap: `v0.5.5` → `v0.6` / `v0.7` → `v1.0` (and `v2.0` / `v3.0`)
+# OpenRing Roadmap: `v0.6` → `v0.7` / `v0.8` / `v0.9` → `v1.0` (and `v2.0` / `v3.0`)
 
-This roadmap synthesizes every requirement, bug, architectural gap, and release gate across `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`/`OpenRingApp`, `OpenRing.xcodeproj`, and the project docs ([`Implementation Plan.md`](Implementation%20Plan.md), [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md), [`Decisions Log.md`](Decisions%20Log.md), [`RELEASE_v0.5.5.md`](releases/RELEASE_v0.5.5.md), [`RELEASE_v0.5.md`](releases/RELEASE_v0.5.md)).
+This roadmap synthesizes every requirement, bug, architectural gap, and release gate across `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`/`OpenRingApp`, `OpenRing.xcodeproj`, and the project docs ([`Implementation Plan.md`](Implementation%20Plan.md), [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md), [`Decisions Log.md`](Decisions%20Log.md), [`RELEASE_v0.6.md`](releases/RELEASE_v0.6.md), [`RELEASE_v0.5.5.md`](releases/RELEASE_v0.5.5.md)).
 
 > [!TIP]
-> **Current Release (`v0.5.5` / `0.5.5`, build `11` @ `6928b88`) & Next Up (`v0.6` Daily Steps Counter → `v0.7` Workout Tab → `v1.0` Production Sideload Release):**
-> **[`v0.5.5`](https://github.com/AMathur20/OpenRing/releases/tag/v0.5.5)** hardens Sleep/Readiness stability (`≥ 3h` primary & Ring Burst priority, `< 15m`/all-awake heuristic rejection, cross-restart `0x6A` respiratory rate inheritance, `v5` launch auto-clean, atomic flicker-free `SleepViewModel`, smooth hypnogram scrubbing, zero-flash bars, clean `Ring Burst` pill), adds live **Ring Charging (`0x0D`)** indicators across Readiness & Settings, and replaces the static Edge AI engine status with an **Active Model** dropdown selector — verified with **174/174 Swift Testing tests across 9 suites (`72/10/43/18/31`)** + **58/58 `TestRunner` tests** (0 errors, 0 warnings on **both** Apple CLT Swift `6.1.2` / Xcode 16 and Xcode 27.3 / Swift `6.4.4`). **Next up (`DEC-027`):** **`v0.6`** (Daily Steps Counter) → **`v0.7`** (5th Tab — Workout Tracking) → **`v1.0`** (Production Sideload Release).
+> **Current Release (`v0.6` / `0.6.0`, build `12`) & Next Up (`v0.7` Daily Steps → `v0.8` Workouts → `v0.9` SpO2/Stress/Gen 3 Decoders → `v1.0` Production Sideload Release):**
+> **[`v0.6`](https://github.com/AMathur20/OpenRing/releases/tag/v0.6)** (`DEC-028`) delivers tighter morning-Raw-Sensors-to-afternoon-Ring-Burst score alignment (percentile + ultradian + 3-epoch smoothed nocturnal heuristic staging & stillness-gated nocturnal vitals aligned with `open_oura`/`ecore`), pulls in the iOS **`com.apple.developer.kernel.increased-memory-limit`** entitlement + explicit memory-warning interruption notices for Qwen3-4B, adds `v6_ai_synthesis_metadata` stale-coaching detection when afternoon Ring Burst arrives, fixes Sleep tab auto-advancing to synced dates, fixes the Metal GPU warming state inside `TypewriterTextCard`, removes Liquid Glass tab bar swipe lag, and polishes Settings subtitle truncation & monospaced sync `%` digits — verified with **179/179 Swift Testing tests across 9 suites (`73/10/44/19/33`)** + **58/58 `TestRunner` tests** (0 errors, 0 warnings on **both** Apple CLT Swift `6.1.2` / Xcode 16 and Xcode 27.3 / Swift `6.4.4`). **Next up:** **`v0.7`** (Daily Steps Counter) → **`v0.8`** (5th Tab — Workout Tracking) → **`v0.9`** (Remaining Gen 3 `.raw` Decoders, Overnight SpO2 & Daytime Stress) → **`v1.0`** (Production Sideload Release).
 
 ---
 
@@ -12,12 +12,13 @@ This roadmap synthesizes every requirement, bug, architectural gap, and release 
 
 ```mermaid
 flowchart LR
-    V05["v0.5 (2156f87)"] --> V055["v0.5.5 Current Release (6928b88)"]
-    V055 --> V06["v0.6 Daily Steps Counter (Next)"]
-    V06 --> V07["v0.7 5th Tab: Workout Tracking"]
-    V07 --> V10["v1.0 Production Sideload Release"]
+    V055["v0.5.5 (6928b88)"] --> V06["v0.6 Alignment, AI Memory & UI Polish (Current)"]
+    V06 --> V07["v0.7 Daily Steps Counter (Next)"]
+    V07 --> V08["v0.8 5th Tab: Workout Tracking"]
+    V08 --> V09["v0.9 Gen 3 Decoders, SpO2 & Stress"]
+    V09 --> V10["v1.0 Production Sideload Release"]
     V10 --> V20["v2.0 Model Updater & Platforms"]
-    V20 --> V30["v3.0 Apple Health & Gen 4 Support"]
+    V20 --> V30["v3.0 Apple Health & Gen 4/5 Support"]
 ```
 
 ---
@@ -149,7 +150,7 @@ flowchart LR
 
 ---
 
-## Phase C.2 — `v0.5.5`: Sleep/Readiness Stability, Live Ring Charging & Edge AI Model Dropdown (SHIPPED — Current Release `0.5.5`, build `11`)
+## Phase C.2 — `v0.5.5`: Sleep/Readiness Stability, Live Ring Charging & Edge AI Model Dropdown (COMPLETED — `6928b88`)
 - [x] **Readiness & Sleep Data Accuracy ([`SyncCoordinator.swift`](../Sources/OpenRingStorage/SyncCoordinator.swift), [`DatabaseService.swift`](../Sources/OpenRingStorage/DatabaseService.swift), [`OpenRingApp.swift`](../Sources/OpenRingApp/OpenRingApp.swift)):**
   - Rejected `< 15 min` / all-awake daytime heuristic clusters, prioritized `≥ 3h` primary sleep and hardware **Ring Burst (`sleep_`)** over `heuristic_sleep_` in `fetchLatestSleepEpisode()` & `fetchSleepEpisode(forDate:)`, inherited `0x6A` `averageRespiratoryRate` across app restarts when Ring Burst supersedes heuristic, and bumped `org.openring.rawReprocessVersion = 5` to purge stale fragments losslessly.
 - [x] **Sleep Page UI Stability & Polish ([`SleepViewModel.swift`](../Sources/OpenRingUI/ViewModels/SleepViewModel.swift), [`SleepArchitectureView.swift`](../Sources/OpenRingUI/Views/SleepArchitectureView.swift), [`HypnogramChartView.swift`](../Sources/OpenRingUI/Components/HypnogramChartView.swift), [`ScoreGaugeView.swift`](../Sources/OpenRingUI/Components/ScoreGaugeView.swift), [`MainTabView.swift`](../Sources/OpenRingUI/Views/MainTabView.swift)):**
@@ -162,21 +163,47 @@ flowchart LR
 
 ---
 
-## Phase C.3 — `v0.6`: Daily Steps Counter (PLANNED — NEXT UP, `DEC-022`, `DEC-027`)
-*Pulled forward from `v2.0` to bring daily step and activity visibility ahead of `v1.0`.*
+## Phase C.3 — `v0.6`: Morning-to-Burst Alignment, Edge AI Memory Protection & UI Polish (SHIPPED — Current Release `0.6.0`, build `12`, `DEC-028`)
 
-- [ ] **Activity & Motion Packet Decoding (`OpenRingCore`):** Decode daily step counts and activity totals from ring motion/activity packets (e.g., `0x50` `activity_info` MET/step bins, `0x47` `motion_event`, `0x6B` `motion_period`) with slice-safe parsers and lossless raw fallback.
+- [x] **Tighter Morning-vs-Afternoon Score Alignment (`open_oura` / `ecore` inspired, [`SignalProcessor.swift`](../Sources/OpenRingCore/DSP/SignalProcessor.swift), [`SyncCoordinator.swift`](../Sources/OpenRingStorage/SyncCoordinator.swift), [`DailyEvaluationEngine.swift`](../Sources/OpenRingStorage/DailyEvaluationEngine.swift)):**
+  - Replaced fixed `±5%` HR heuristic bands with `SignalProcessor.classifyNocturnalSleepStages(epochs:)` (within-night HR percentiles `p18/p25/p28/p50/p70/p78/p92`, circadian Deep/REM timing bias, optional HRV confirmation, and 3-epoch interior temporal smoothing).
+  - Added stillness-gated nocturnal vital aggregation (`SignalProcessor.aggregateNocturnalVitals`, excluding `motionIntensity > 0.30` awake spikes when calm samples exist) and bumped `org.openring.rawReprocessVersion = 6`.
+- [x] **Edge AI Memory-Warning Protection & `increased-memory-limit` Entitlement ([`OpenRing.entitlements`](../Sources/OpenRingApp/OpenRing.entitlements), [`OpenRingApp.swift`](../Sources/OpenRingApp/OpenRingApp.swift), [`LLMInferenceService.swift`](../Sources/OpenRingAI/Service/LLMInferenceService.swift), [`CoachViewModel.swift`](../Sources/OpenRingUI/ViewModels/CoachViewModel.swift)):**
+  - Pulled `com.apple.developer.kernel.increased-memory-limit` (`true`) forward from `v1.0` for 8 GB+ iPhones running `Qwen3-4B`.
+  - Wired `InferenceInterruptionReason.memoryWarning` on `UIApplication.didReceiveMemoryWarningNotification` → `LLMInferenceService.unloadModel(reason: .memoryWarning)` so interrupted runs surface a clear user-facing notice and restore previous coaching instead of leaving a broken 1-word partial.
+- [x] **Stale-Coaching Detection After Afternoon Ring Burst (`v6_ai_synthesis_metadata`, [`DatabaseService.swift`](../Sources/OpenRingStorage/DatabaseService.swift), [`Models.swift`](../Sources/OpenRingStorage/Models.swift), [`CoachViewModel.swift`](../Sources/OpenRingUI/ViewModels/CoachViewModel.swift), [`RecoveryCoachView.swift`](../Sources/OpenRingUI/Views/RecoveryCoachView.swift)):**
+  - Persisted `ai_synthesis_generated_at` and `ai_synthesis_source` (`"raw_sensors"` vs `"ring_burst"`) on `daily_evaluations`, surfacing an **"Updated Ring Burst Data Available"** banner on Recovery whenever afternoon Ring Burst supersedes morning Raw Sensors coaching.
+- [x] **Morning/Afternoon Screen-Recording UI & Polish Fixes ([`MainTabView.swift`](../Sources/OpenRingUI/Views/MainTabView.swift), [`SleepViewModel.swift`](../Sources/OpenRingUI/ViewModels/SleepViewModel.swift), [`TypewriterTextCard.swift`](../Sources/OpenRingUI/Components/TypewriterTextCard.swift), [`SettingsView.swift`](../Sources/OpenRingUI/Views/SettingsView.swift), [`ReadinessDashboardView.swift`](../Sources/OpenRingUI/Views/ReadinessDashboardView.swift)):**
+  - Passed `event.evaluationDate` into `sleepVM.refresh(for:)` and pinned older dates only when `hasExplicitDateSelection == true` so Sleep auto-advances to newly synced dates.
+  - Added a clean `"Loading Qwen3 onto Metal GPU..."` warming state inside `TypewriterTextCard` when `sections.isEmpty && isStreaming`.
+  - Removed the outer `withAnimation` around `navigationModel.selectedTab` in `tabSwipeGesture` so iOS 26 Liquid Glass tab bar highlights stay locked in sync during swipes.
+  - Switched Settings' `About OpenRing` subtitle to `.caption2` + `.minimumScaleFactor(0.85)` so `"Zero-Telemetry Biometric Air-Gap"` never truncates, and added `.monospacedDigit()` on Readiness's `Syncing XX%` pill.
+
+---
+
+## Phase C.4 — `v0.7`: Daily Steps Counter (PLANNED — NEXT UP, `DEC-022`, `DEC-027`)
+*Pulled forward from `v2.0` to bring daily step and activity visibility ahead of `v1.0`. Future reference blueprint: [`Th0rgal/open_oura`](https://github.com/Th0rgal/open_oura) (`docs/horizon-ring3-protocol-cheatsheet.md`, `crates/oura-protocol`, `crates/oura-analysis` motion/activity/MET packet mappings).*
+
+- [ ] **Activity & Motion Packet Decoding (`OpenRingCore`):** Decode daily step counts, distance, and MET activity totals from ring motion/activity packets (`0x50` `activity_info` MET/step bins, `0x47` `motion_event`, `0x6B` `motion_period`) with slice-safe parsers and lossless raw fallback.
 - [ ] **Local SQLite Persistence (`OpenRingStorage`):** Add additive idempotent migration storing daily/interval step counts and activity totals locally in SQLite WAL (with lossless raw-log reprocessing support for previously captured `0x50`/`0x47`/`0x6B` packets).
 - [ ] **Readiness / Activity UI (`OpenRingUI`):** Surface daily step count, activity progress, and historical step trends inside Readiness / Activity views without introducing a direct previous-day step penalty into Readiness scoring (`DEC-024`).
 
 ---
 
-## Phase C.4 — `v0.7`: 5th Tab — Workout Tracking (PLANNED, `DEC-018`, `DEC-027`)
-*Pulled forward from `v2.0` to unlock live exercise sessions before `v1.0` sideload hardening.*
+## Phase C.5 — `v0.8`: 5th Tab — Workout Tracking (PLANNED, `DEC-018`, `DEC-027`)
+*Pulled forward from `v2.0` to unlock live exercise sessions before `v1.0` sideload hardening. Future reference blueprint: [`Th0rgal/open_oura`](https://github.com/Th0rgal/open_oura) (`0x22` real-time feature streaming & `tools/oura_realtime_listener.py`).*
 
 - [ ] **Live HR Streaming (`0x22` Feature Mode, `OpenRingCore`):** Implement BLE `0x22` feature-mode activation/teardown to stream real-time heart rate during active workouts with clean disconnect/stop recovery.
 - [ ] **Workout Session Persistence (`OpenRingStorage`):** Persist workout sessions (start/end timestamps, activity type, duration, average/max HR, HR zone breakdown) locally in SQLite WAL with CSV/JSON export support.
 - [ ] **Dedicated 5th Tab UI (`OpenRingUI`):** Add a dedicated **Workouts** 5th tab in `MainTabView` with live HR zone visualization, start/pause/finish session controls, and workout history.
+
+---
+
+## Phase C.6 — `v0.9`: Remaining Gen 3 `.raw` Decoders, Overnight SpO2 & Daytime Stress (PLANNED, `DEC-028`)
+*Unlocks additional Gen 3 hardware telemetry already captured in OpenRing's lossless `raw_ingestion_log` (reference: [`Th0rgal/open_oura`](https://github.com/Th0rgal/open_oura)).*
+
+- [ ] **Remaining Gen 3 `.raw` Tags & Capabilities (`OpenRingCore`):** Implement Gen 3 capability/feature queries (e.g., `CAP_CVA_PPG_SAMPLER`) and decode remaining archived Gen 3 `.raw` tags (`0x4A`, `0x5C`, `0x6C`, `0x6D`).
+- [ ] **Overnight SpO2 (`0x6F`/`0x70`) & Daytime Stress (`OpenRingStorage` / `OpenRingUI`):** Persist and surface overnight blood oxygen saturation from OpenRing's already-decoded `0x6F`/`0x70` SpO2 packets alongside daytime autonomic stress/IBI trends.
 
 ---
 
@@ -190,7 +217,7 @@ flowchart LR
   - Enable hardware AES-256 encryption at rest via **`SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN`** (`sqlite3_open_v2`) + `FileProtectionType.completeUnlessOpen` on the `openring/` directory in [`DatabaseService.swift`](../Sources/OpenRingStorage/DatabaseService.swift) (zero external deps per `DEC-015`, writable during locked-screen background syncs).
   - Run the 100,000-sample on-disk WAL benchmark and verify `< 250 MB/yr` growth with raw-log pruning.
 - [ ] **Sideload `v1.0` Packaging, App Icon & Zero-Telemetry Audit (`P0`, `DEC-021`):**
-  - Add `Assets.xcassets` + 1024×1024 **`AppIcon`**, clean `UILaunchScreen`, `OpenRing.entitlements` (`com.apple.developer.kernel.increased-memory-limit`), `$(MARKETING_VERSION)` / `$(CURRENT_PROJECT_VERSION)` in [`Info.plist`](../Sources/OpenRingApp/Info.plist), untracked local `.xcconfig` for `DEVELOPMENT_TEAM`, and iOS Simulator `.xctestplan` / `XCUITest` smoke tests.
+  - Add `Assets.xcassets` + 1024×1024 **`AppIcon`**, clean `UILaunchScreen`, `$(MARKETING_VERSION)` / `$(CURRENT_PROJECT_VERSION)` in [`Info.plist`](../Sources/OpenRingApp/Info.plist), untracked local `.xcconfig` for `DEVELOPMENT_TEAM`, and iOS Simulator `.xctestplan` / `XCUITest` smoke tests. *(`OpenRing.entitlements` with `com.apple.developer.kernel.increased-memory-limit` was pulled forward and shipped in `v0.6`.)*
   - Complete biometric zero-egress audit (verifying `URLSession` is strictly confined to the opt-in `.gguf` downloader) and update `networkPostureDetail`.
   - Review real Llama-3.2 coaching outputs, non-diagnostic wellness disclaimers (`DEC-005`), and GPLv3 attribution (`DEC-014`). *(App Store submission gates — `PrivacyInfo.xcprivacy`, `ITSAppUsesNonExemptEncryption`, App Store 1.4.1 review — are deferred post-`v1.0`.)*
 
@@ -205,24 +232,24 @@ flowchart LR
 
 ## Phase F — `v3.0` Ecosystem Integrations & Hardware Expansion (`DEC-022`, `DEC-027`)
 - [ ] **Write to Apple Health (HealthKit):** Opt-in local on-device write of sleep stages, resting heart rate (RHR), HRV (rMSSD), nocturnal skin temperature, and daily steps directly to iOS HealthKit with zero cloud egress.
-- [ ] **Oura Ring Gen 4 Support (Reference: [`adhikary97/RingScope`](https://github.com/adhikary97/RingScope)):**
-  - Extend OpenRing's BLE and decoder stack to support Oura Ring Gen 4 alongside Gen 3, referencing [`adhikary97/RingScope`](https://github.com/adhikary97/RingScope) (an open-source, local-first Swift/CoreBluetooth iOS Gen 4 client using local Keychain key registration and little-endian BLE protocol framing).
-  - **Implementation & Testing Plan (No Maintainer Gen 4 Hardware Yet):**
-    1. **Hardware Generation Adapter:** Isolate Gen 3 vs. Gen 4 auth/command/packet differences behind a clean `RingProtocolProfile` / firmware-version detection layer so Gen 3 stability is never regressed.
-    2. **Clean-Room & License Hygiene:** Implement Gen 4 protocol mappings clean-room and verify upstream license compatibility before any direct code reuse so OpenRing's **GPLv3 + Apple App Store & Google Play Exception** (`DEC-014`) remains strictly intact.
-    3. **Mock & Community Verification Gate:** Validate with deterministic unit tests + a dedicated Gen 4 `OuraRingMock` profile, ship behind an explicit `"Experimental (Gen 4)"` badge initially, and graduate only after community physical Gen 4 hardware captures confirm end-to-end reliability.
+- [ ] **Oura Ring Gen 4 & Gen 5 Support (References: [`Th0rgal/open_oura`](https://github.com/Th0rgal/open_oura) & [`adhikary97/RingScope`](https://github.com/adhikary97/RingScope)):**
+  - Extend OpenRing's BLE and decoder stack to support **Oura Ring Gen 4 and Gen 5** alongside Gen 3, referencing [`Th0rgal/open_oura`](https://github.com/Th0rgal/open_oura) (Gen 3/4/5 reverse-engineered BLE protocol, event decoders, and local analysis algorithms) and [`adhikary97/RingScope`](https://github.com/adhikary97/RingScope) (SwiftUI/CoreBluetooth iOS Gen 4 reference client).
+  - **Implementation & Testing Plan (No Maintainer Gen 4/5 Hardware Yet):**
+    1. **Hardware Generation Adapter (Unified Gen 3/4/5 Seam):** Modeled on [`Th0rgal/open_oura`](https://github.com/Th0rgal/open_oura)'s single-crate `oura-protocol` framing/event abstraction, isolate Gen 3 vs. Gen 4 vs. Gen 5 auth/command/packet differences behind a clean `RingProtocolProfile` / firmware-version detection layer so Gen 3 stability is never regressed.
+    2. **Clean-Room & License Hygiene:** Implement Gen 4/5 protocol mappings clean-room and verify upstream license compatibility before any direct code reuse so OpenRing's **GPLv3 + Apple App Store & Google Play Exception** (`DEC-014`) remains strictly intact.
+    3. **Mock & Community Verification Gate:** Validate with deterministic unit tests + dedicated Gen 4/5 `OuraRingMock` profiles, ship behind an explicit `"Experimental (Gen 4/5)"` badge initially, and graduate only after community physical Gen 4/5 hardware captures confirm end-to-end reliability.
 
 ---
 
-## Locked-In Architectural & Product Decisions (`DEC-021` – `DEC-027` / Amended `DEC-006`)
+## Locked-In Architectural & Product Decisions (`DEC-021` – `DEC-028` / Amended `DEC-006`)
 
 | Area | Locked-In Decision |
 |---|---|
 | **Scoring Calibration (`v0.3.2`, `DEC-024`)** | **Implemented (`v0.3.2`):** Upgraded Sleep Score (7 contributors: Total Sleep, Efficiency, Deep, REM, Latency U-curve, Timing midpoint, Restfulness) and Readiness (3 pillars: Recovery Index 6-hour rule, `±2.5 bpm` RHR deadband, two-sided `±0.50 °C` temp symmetry, dual-window 14d/60d slow EMA baselines, `85/70/60` `ScoreTier`), `0x58` decoder, `v4_dec024_scoring_v2` migration, and contributor cards ([`Math_Logic.md`](Math_Logic.md)). |
 | **Edge AI Model Delivery & RAM Tiers (`v0.4`, `DEC-025`)** | **Implemented (`v0.4`, amends `DEC-004`/`DEC-012`/`DEC-021`):** Official `ggml-org/llama.cpp` `b13556` `llama.xcframework` (Metal GPU) + explicit, user-triggered HTTPS `.gguf` download only (`Application Support/openring/models/`, `isExcludedFromBackup = true`, streaming 1 MB-chunked `CryptoKit.SHA256`, zero biometric egress). Recommends Apache 2.0 **Standard (`~2.50 GB` `Qwen3-4B-Q4_K_M`, 8 GB+ iPhones)** or **Compact (`~1.11 GB` `Qwen3-1.7B-Q4_K_M`, 4–6 GB iPhones)** in `/no_think` mode via `ProcessInfo.physicalMemory`, with automatic `MockInferenceBackend` fallback when no model is installed. |
-| **Pre-`v1.0` Activity & Workouts (`v0.6` / `v0.7`, `DEC-027`)** | **Planned (`DEC-027`):** Pull **Daily Steps Counter** (`0x50`/`0x47`/`0x6B`) forward to **`v0.6`** and **5th Tab — Workout Tracking** (`0x22` live HR zone streaming) forward to **`v0.7`** ahead of `v1.0`. |
+| **Pre-`v1.0` Activity, Workouts & Gen 3 Expansion (`v0.7` – `v0.9`, `DEC-027` / `DEC-028`)** | **Planned:** **`v0.7`** Daily Steps Counter (`0x50`/`0x47`/`0x6B`, ref. `open_oura`), **`v0.8`** 5th Tab — Workout Tracking (`0x22` live HR zone streaming, ref. `open_oura`), and **`v0.9`** Remaining Gen 3 `.raw` Decoders (`0x4A`/`0x5C`/`0x6C`/`0x6D`, `CAP_CVA_PPG_SAMPLER`), Overnight SpO2 (`0x6F`/`0x70`) & Daytime Stress ahead of `v1.0`. |
 | **`v2.0` Model Updater** | Enhance the in-app downloader in **`v2.0`** to discover and update to a newer similarly-sized model (`~2.5 GB` Standard or `~1.1 GB` Compact tier) when available (opt-in, pinned SHA-256, zero biometric egress). |
-| **Gen 4 Hardware Support (`v3.0`, `DEC-027`)** | **Planned (`v3.0`, ref. [`adhikary97/RingScope`](https://github.com/adhikary97/RingScope)):** Clean-room `RingProtocolProfile` adapter preserving GPLv3 + App Store Exception (`DEC-014`), verified via unit tests, Gen 4 `OuraRingMock` profile, and community hardware testing before removing the experimental badge. |
+| **Gen 4 & Gen 5 Hardware Support (`v3.0`, `DEC-027`)** | **Planned (`v3.0`, ref. [`Th0rgal/open_oura`](https://github.com/Th0rgal/open_oura) & [`adhikary97/RingScope`](https://github.com/adhikary97/RingScope)):** Clean-room `RingProtocolProfile` adapter for Gen 4 & Gen 5 preserving GPLv3 + App Store Exception (`DEC-014`), verified via unit tests, Gen 4/5 `OuraRingMock` profiles, and community hardware testing before removing the experimental badge. |
 | **SQLite Encryption at Rest** | Native Apple **`SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN`** + `FileProtectionType.completeUnlessOpen` (hardware AES-256, zero external deps per `DEC-015`, background-sync compatible). |
 | **Ring Flash Sync Strategy** | Keep `v0.2`'s **non-destructive client-side incremental cursor** (`UserDefaults` per-page checkpoint + `0x13` reboot guard) in `v1.0`; do not mutate/clear ring flash pointers. |
 | **`v1.0` Distribution & Branding** | Target **open-source Xcode sideload** for `v1.0` (App Store submission deferred post-`v1.0`), **with `Assets.xcassets` + 1024×1024 `AppIcon`**. |

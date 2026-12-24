@@ -22,6 +22,7 @@ public final class CoachViewModel: ObservableObject {
     @Published public private(set) var errorMessage: String?
     @Published public private(set) var hasEvaluation: Bool = false
     @Published public private(set) var evaluationDate: String = ""
+    @Published public private(set) var hasUpdatedRingBurstData: Bool = false
 
     /// Convenience alias for `isSimulated`.
     public var isSimulatedBackend: Bool { isSimulated }
@@ -169,6 +170,8 @@ public final class CoachViewModel: ObservableObject {
                 if let tag = eval.aiModelTag, !tag.isEmpty, !self.synthesisText.isEmpty {
                     self.modelTag = tag
                 }
+                let episode = try? await database.fetchSleepEpisode(forDate: eval.evaluationDate)
+                self.hasUpdatedRingBurstData = Self.isCoachingStaleForRingBurst(evaluation: eval, episode: episode)
             } else if date == nil, let latest = try await database.fetchLatestDailyEvaluation(before: nil) {
                 hasEvaluation = true
                 self.evaluationDate = latest.evaluationDate
@@ -180,9 +183,12 @@ public final class CoachViewModel: ObservableObject {
                 if let tag = latest.aiModelTag, !tag.isEmpty, !self.synthesisText.isEmpty {
                     self.modelTag = tag
                 }
+                let episode = try? await database.fetchSleepEpisode(forDate: latest.evaluationDate)
+                self.hasUpdatedRingBurstData = Self.isCoachingStaleForRingBurst(evaluation: latest, episode: episode)
             } else {
                 hasEvaluation = false
                 self.synthesisText = ""
+                self.hasUpdatedRingBurstData = false
             }
         } catch {
             self.errorMessage = "Failed to load evaluation: \(error.localizedDescription)"
@@ -198,6 +204,7 @@ public final class CoachViewModel: ObservableObject {
 
         await refreshBackendStatus()
 
+        let previousSynthesis = self.synthesisText
         self.isGenerating = true
         self.errorMessage = nil
         self.synthesisText = ""
@@ -209,13 +216,41 @@ public final class CoachViewModel: ObservableObject {
                 self.synthesisText.append(token)
             }
 
-            await refreshBackendStatus()
+            let snapshot = await inferenceService.activeRuntimeSnapshot()
+            applyRuntimeSnapshot(snapshot)
             self.isGenerating = false
+
+            if let interruption = snapshot.lastInterruptionMessage {
+                self.errorMessage = interruption
+                self.synthesisText = previousSynthesis
+            } else {
+                self.hasUpdatedRingBurstData = false
+            }
         } catch {
             self.isGenerating = false
+            self.synthesisText = previousSynthesis
             refreshMemoryFootprint()
             self.errorMessage = error.localizedDescription
         }
+    }
+
+    /// Returns `true` when cached AI coaching was generated against morning Raw Sensors data (or before
+    /// a newer Ring Burst evaluation superseded it) and a finalized hardware Ring Burst episode now exists.
+    internal static func isCoachingStaleForRingBurst(
+        evaluation: DailyEvaluationRecord,
+        episode: SleepEpisodeRecord?
+    ) -> Bool {
+        guard let markdown = evaluation.aiSynthesisMarkdown, !markdown.isEmpty else { return false }
+        guard let episode, !episode.sessionId.hasPrefix("heuristic_sleep_") else { return false }
+        if evaluation.aiSynthesisSource == "raw_sensors" {
+            return true
+        }
+        if let synthAt = evaluation.aiSynthesisGeneratedAt,
+           evaluation.generatedAt > synthAt + 1_000,
+           evaluation.aiSynthesisSource != "ring_burst" {
+            return true
+        }
+        return false
     }
 
     public func setDirectSynthesis(text: String, modelTag: String = "simulated-mock-v0.1") {

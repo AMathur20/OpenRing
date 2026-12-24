@@ -88,7 +88,22 @@ public struct TypewriterTextCard: View {
             }
 
             // Text Body
-            if sections.isEmpty {
+            if sections.isEmpty && isStreaming {
+                VStack(spacing: 10) {
+                    ProgressView()
+                        .scaleEffect(1.1)
+                    Text(isSimulated ? "Synthesizing offline recovery coaching..." : "Loading Qwen3 onto Metal GPU...")
+                        .font(.subheadline)
+                        .fontWeight(.medium)
+                        .foregroundColor(.primary)
+                    Text(isSimulated ? "Generating structured physiological guidance locally." : "Warming on-device weights for local coaching synthesis.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity, minHeight: 120)
+                .padding(.vertical, 8)
+            } else if sections.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "sparkles")
                         .font(.title2)

@@ -1113,5 +1113,68 @@ struct OpenRingAITests {
         #expect(persisted.aiSynthesisMarkdown == "Captured synthesis.")
         #expect(persisted.nocturnalRespiratoryRate == 17.5)
         #expect(persisted.respiratoryRateBaseline == 15.33)
+        #expect(persisted.aiSynthesisSource == "ring_burst")
+        #expect(persisted.aiSynthesisGeneratedAt != nil)
+    }
+
+    @Test("LLMInferenceService surfaces memoryWarning interruption message when unloading mid-stream and records raw_sensors source")
+    func testMemoryWarningInterruptionNoticeAndRawSensorsSourceMetadata() async throws {
+        let db = try DatabaseService(inMemory: true)
+        let slowBackend = MockInferenceBackend(isLoadedInitially: true, tokenDelayNanos: 25_000_000)
+        let service = LLMInferenceService(backend: slowBackend, database: db, isForeground: true)
+
+        let startMs = localEpochMs(year: 2026, month: 12, day: 22, hour: 23, minute: 0)
+        let endMs = localEpochMs(year: 2026, month: 12, day: 23, hour: 6, minute: 30)
+        try await db.saveSleepEpisode(SleepEpisodeRecord(
+            sessionId: "heuristic_sleep_\(startMs)",
+            startTime: startMs,
+            endTime: endMs,
+            durationSeconds: 27_000,
+            efficiencyRatio: 0.88,
+            deepSleepSeconds: 5400,
+            remSleepSeconds: 5400,
+            lightSleepSeconds: 13_200,
+            awakeSeconds: 3000,
+            lowestHeartRate: 49,
+            averageHeartRate: 53.0,
+            averageRmssd: 42.0,
+            temperatureDeviation: 0.0
+        ))
+        try await db.saveDailyEvaluation(DailyEvaluationRecord(
+            evaluationDate: "2026-12-23",
+            readinessScore: 93,
+            sleepScore: 86,
+            rhrBaseline: 52.0,
+            hrvBaseline: 38.0,
+            generatedAt: endMs
+        ))
+
+        // 1. Trigger generation and interrupt mid-stream with memoryWarning
+        let stream = try await service.synthesizeDailyRecovery(for: "2026-12-23")
+        let unloadTask = Task {
+            try? await Task.sleep(nanoseconds: 60_000_000)
+            await service.unloadModel(reason: .memoryWarning)
+        }
+        for await _ in stream {}
+        await unloadTask.value
+
+        let interruptedSnapshot = await service.activeRuntimeSnapshot()
+        let notice = try #require(interruptedSnapshot.lastInterruptionMessage)
+        #expect(notice.contains("memory pressure"))
+
+        // Cancelled partial output must NOT be persisted to SQLite
+        let afterCancel = try #require(try await db.fetchDailyEvaluation(for: "2026-12-23"))
+        #expect(afterCancel.aiSynthesisMarkdown == nil)
+
+        // 2. Reload & complete a clean generation -> clears interruption notice and saves aiSynthesisSource == "raw_sensors"
+        try await service.loadModel(at: "simulated://mock")
+        let fastStream = try await service.synthesizeDailyRecovery(for: "2026-12-23")
+        for await _ in fastStream {}
+
+        let cleanSnapshot = await service.activeRuntimeSnapshot()
+        #expect(cleanSnapshot.lastInterruptionMessage == nil)
+        let saved = try #require(try await db.fetchDailyEvaluation(for: "2026-12-23"))
+        #expect(saved.aiSynthesisSource == "raw_sensors")
+        #expect(saved.aiSynthesisGeneratedAt != nil)
     }
 }

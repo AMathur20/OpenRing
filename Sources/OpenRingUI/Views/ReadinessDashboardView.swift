@@ -218,6 +218,7 @@ public struct ReadinessDashboardView: View {
                             ProgressView()
                                 .scaleEffect(0.65)
                             Text(viewModel.syncProgressText ?? "Syncing...")
+                                .monospacedDigit()
                         } else {
                             Image(systemName: "arrow.triangle.2.circlepath")
                             Text("Sync")
