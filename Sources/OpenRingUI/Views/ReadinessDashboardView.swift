@@ -44,7 +44,17 @@ public struct ReadinessDashboardView: View {
 
                     // Historical Date Stepper when multiple days exist
                     if viewModel.availableDates.count > 1 {
-                        dateNavigationHeader
+                        DateNavigationHeader(
+                            selectedDateString: viewModel.selectedDateString,
+                            availableDates: viewModel.availableDates,
+                            canSelectPrevious: viewModel.canSelectPreviousDay,
+                            canSelectNext: viewModel.canSelectNextDay,
+                            previousAccessibilityLabel: "Previous day",
+                            nextAccessibilityLabel: "Next day",
+                            onSelectPrevious: { Task { await viewModel.selectPreviousDay() } },
+                            onSelectNext: { Task { await viewModel.selectNextDay() } },
+                            onSelectDate: { date in Task { await viewModel.selectDate(date) } }
+                        )
                     }
 
                     if !viewModel.hasEvaluation {
@@ -268,48 +278,6 @@ public struct ReadinessDashboardView: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Ring connection status")
         .accessibilityValue(bleAccessibilityValue)
-    }
-
-    private var dateNavigationHeader: some View {
-        HStack {
-            Button {
-                Task { await viewModel.selectPreviousDay() }
-            } label: {
-                Image(systemName: "chevron.left.circle.fill")
-                    .font(.title3)
-                    .foregroundColor(viewModel.canSelectPreviousDay ? Theme.nominal : .secondary.opacity(0.35))
-            }
-            .disabled(!viewModel.canSelectPreviousDay)
-            .accessibilityLabel("Previous day")
-
-            Spacer()
-
-            HStack(spacing: 6) {
-                Image(systemName: "calendar")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                Text(viewModel.selectedDateString)
-                    .font(.subheadline)
-                    .fontWeight(.semibold)
-                    .foregroundColor(.primary)
-            }
-
-            Spacer()
-
-            Button {
-                Task { await viewModel.selectNextDay() }
-            } label: {
-                Image(systemName: "chevron.right.circle.fill")
-                    .font(.title3)
-                    .foregroundColor(viewModel.canSelectNextDay ? Theme.nominal : .secondary.opacity(0.35))
-            }
-            .disabled(!viewModel.canSelectNextDay)
-            .accessibilityLabel("Next day")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(Theme.secondaryBackground)
-        .cornerRadius(10)
     }
 
     private func daytimeVitalsCard(_ summary: DaytimeBiometricsSummary) -> some View {

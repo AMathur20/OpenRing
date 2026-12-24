@@ -165,13 +165,23 @@ public struct BiometricSampleRecord: Codable, Sendable, Equatable, Identifiable 
     public let rmssdMs: Double
     public let motionIntensity: Double
     public let ppgSignalQuality: Double
+    /// Telemetry origin tag (e.g. `"hrv_0x5D"`, `"ibi_0x80"`, `"period_0x6A"`) persisted in `v8_sleep_firmware_calibration`.
+    public let source: String?
 
-    public init(timestamp: Int64, heartRateBpm: Double, rmssdMs: Double, motionIntensity: Double, ppgSignalQuality: Double) {
+    public init(
+        timestamp: Int64,
+        heartRateBpm: Double,
+        rmssdMs: Double,
+        motionIntensity: Double,
+        ppgSignalQuality: Double,
+        source: String? = nil
+    ) {
         self.timestamp = timestamp
         self.heartRateBpm = heartRateBpm
         self.rmssdMs = rmssdMs
         self.motionIntensity = motionIntensity
         self.ppgSignalQuality = ppgSignalQuality
+        self.source = source
     }
 }
 
@@ -213,6 +223,16 @@ public struct SleepEpisodeRecord: Codable, Sendable, Equatable, Identifiable {
     public let sleepStages: [SleepStage]?
     /// Nocturnal respiratory rate in breaths/min aggregated from Gen 3 `0x6A` (`sleep_period_info`) telemetry (`v5_respiratory_rate`).
     public let averageRespiratoryRate: Double?
+    /// Overall firmware Sleep Score from Gen 3 `0x4C` (`SleepSummary2.firmwareSleepScore`, `1...100`, `v8_sleep_firmware_calibration`).
+    public let firmwareSleepScore: Int?
+    /// Hardware 7-factor Sleep Contributors decoded from Gen 3 `0x58` (`SleepSummaryContributors`, `v8_sleep_firmware_calibration`).
+    public let firmwareContributors: SleepContributors?
+    /// Raw 30-second `0x5A` wake transitions/hour captured prior to 5-minute hypnogram downsampling (`v8_sleep_firmware_calibration`).
+    public let rawWakeTransitionsPerHour: Double?
+    /// Raw 30-second `0x5A` sleep onset latency in minutes captured prior to 5-minute downsampling (`v8_sleep_firmware_calibration`).
+    public let rawLatencyMinutes: Double?
+    /// Raw 30-second `0x72`/`0x6A` nocturnal high-motion burst ratio (`> 0.30`) in `[startTime, endTime]` (`v8_sleep_firmware_calibration`).
+    public let rawHighMotionBurstRatio: Double?
 
     public init(
         sessionId: String,
@@ -229,7 +249,12 @@ public struct SleepEpisodeRecord: Codable, Sendable, Equatable, Identifiable {
         averageRmssd: Double,
         temperatureDeviation: Double,
         sleepStages: [SleepStage]? = nil,
-        averageRespiratoryRate: Double? = nil
+        averageRespiratoryRate: Double? = nil,
+        firmwareSleepScore: Int? = nil,
+        firmwareContributors: SleepContributors? = nil,
+        rawWakeTransitionsPerHour: Double? = nil,
+        rawLatencyMinutes: Double? = nil,
+        rawHighMotionBurstRatio: Double? = nil
     ) {
         self.sessionId = sessionId
         self.startTime = startTime
@@ -246,6 +271,11 @@ public struct SleepEpisodeRecord: Codable, Sendable, Equatable, Identifiable {
         self.temperatureDeviation = temperatureDeviation
         self.sleepStages = sleepStages
         self.averageRespiratoryRate = averageRespiratoryRate
+        self.firmwareSleepScore = firmwareSleepScore
+        self.firmwareContributors = firmwareContributors
+        self.rawWakeTransitionsPerHour = rawWakeTransitionsPerHour
+        self.rawLatencyMinutes = rawLatencyMinutes
+        self.rawHighMotionBurstRatio = rawHighMotionBurstRatio
     }
 }
 

@@ -63,15 +63,16 @@ public struct SleepContributors: Sendable, Codable, Equatable {
         self.restfulness = min(100, max(0, restfulness))
     }
 
-    /// Weighted composite Sleep Score v2 (0...100).
+    /// Weighted composite Sleep Score calibrated to Gen 3 firmware weights (DEC-030):
+    /// Total (35%) + Deep (10%) + REM (10%) + Efficiency (10%) + Latency (10%) + Restfulness (15%) + Timing (10%).
     public var compositeScore: Int {
-        let weighted = (0.30 * Double(totalSleep)) +
-                       (0.15 * Double(efficiency)) +
-                       (0.15 * Double(deepSleep)) +
-                       (0.15 * Double(remSleep)) +
-                       (0.08 * Double(latency)) +
-                       (0.07 * Double(timing)) +
-                       (0.10 * Double(restfulness))
+        let weighted = (0.35 * Double(totalSleep)) +
+                       (0.10 * Double(deepSleep)) +
+                       (0.10 * Double(remSleep)) +
+                       (0.10 * Double(efficiency)) +
+                       (0.10 * Double(latency)) +
+                       (0.15 * Double(restfulness)) +
+                       (0.10 * Double(timing))
         return min(100, max(0, Int(round(weighted))))
     }
 
@@ -344,7 +345,7 @@ public enum SignalProcessor {
         return max(0.0, Double(sleepEndMs - minTsMs) / 3_600_000.0)
     }
 
-    /// Computes all 7 Sleep Score v2 contributors (0...100 each) per DEC-024.
+    /// Computes all 7 Sleep Score contributors (0...100 each) calibrated against Gen 3 firmware (DEC-030).
     public static func computeSleepContributors(
         totalSleepSeconds: Int,
         efficiencyRatio: Double,
@@ -355,65 +356,64 @@ public enum SignalProcessor {
         wakeTransitionsPerHour: Double = 0.0,
         highMotionBurstRatio: Double = 0.0
     ) -> SleepContributors {
-        // 1. Total Sleep (w=0.30): 100 for 420...540m (taper above 600m down to 80 at >=720m), linear 0->420m
+        // 1. Total Sleep (w=0.35): <=110m -> 0; 110..<510m -> (m - 110) / 4; 510...600m -> 100; >600m taper down to 80 at >=720m
         let sleepMin = max(0.0, Double(totalSleepSeconds) / 60.0)
         let totalSleepScore: Double
-        if sleepMin < 420.0 {
-            totalSleepScore = 100.0 * (sleepMin / 420.0)
+        if sleepMin <= 110.0 {
+            totalSleepScore = 0.0
+        } else if sleepMin < 510.0 {
+            totalSleepScore = (sleepMin - 110.0) / 4.0
         } else if sleepMin <= 600.0 {
             totalSleepScore = 100.0
         } else {
             totalSleepScore = max(80.0, 100.0 - 20.0 * ((sleepMin - 600.0) / 120.0))
         }
 
-        // 2. Efficiency (w=0.15): 100 * clamp(efficiencyRatio / 0.85, 0, 1)
-        let efficiencyScore = 100.0 * min(1.0, max(0.0, efficiencyRatio / 0.85))
+        // 2. Efficiency (w=0.10): 50% -> 0, 94%+ -> 100
+        let efficiencyScore = 100.0 * min(1.0, max(0.0, (efficiencyRatio - 0.50) / 0.44))
 
-        // 3. Deep Sleep (w=0.15): 60% ratio (clamp(deepPct / 0.13, 0, 1)) + 40% floor (clamp(deepMin / 60, 0, 1))
+        // 3. Deep Sleep (w=0.10): 80m+ -> 100
         let deepMin = max(0.0, Double(deepSleepSeconds) / 60.0)
-        let deepPct = totalSleepSeconds > 0 ? max(0.0, Double(deepSleepSeconds) / Double(totalSleepSeconds)) : 0.0
-        let deepRatioPart = min(1.0, max(0.0, deepPct / 0.13))
-        let deepFloorPart = min(1.0, max(0.0, deepMin / 60.0))
-        let deepScore = 100.0 * ((0.60 * deepRatioPart) + (0.40 * deepFloorPart))
+        let deepScore = 100.0 * min(1.0, max(0.0, deepMin / 80.0))
 
-        // 4. REM Sleep (w=0.15): 100 * clamp(remPct / 0.20, 0, 1)
-        let remPct = totalSleepSeconds > 0 ? max(0.0, Double(remSleepSeconds) / Double(totalSleepSeconds)) : 0.0
-        let remScore = 100.0 * min(1.0, max(0.0, remPct / 0.20))
+        // 4. REM Sleep (w=0.10): 110m+ -> 100
+        let remMin = max(0.0, Double(remSleepSeconds) / 60.0)
+        let remScore = 100.0 * min(1.0, max(0.0, remMin / 110.0))
 
-        // 5. Latency (w=0.08): U-curve — 100 for 10...20m; <10m: 60@0m->100@10m; >20m: 100@20m->0@>=90m; 85 neutral if nil
+        // 5. Latency (w=0.10): U-curve — <10m: 20@0m->100@10m; 10...20m: 100; >20m: 100@20m->0@>=75m; 75 neutral if nil
         let latencyScore: Double
         if let rawLatency = latencyMinutes {
             let l = max(0.0, rawLatency)
             if l < 10.0 {
-                latencyScore = 60.0 + 40.0 * (l / 10.0)
+                latencyScore = 20.0 + 80.0 * (l / 10.0)
             } else if l <= 20.0 {
                 latencyScore = 100.0
             } else {
-                latencyScore = max(0.0, 100.0 * (1.0 - (l - 20.0) / 70.0))
+                latencyScore = max(0.0, 100.0 * (1.0 - (l - 20.0) / 55.0))
             }
         } else {
-            latencyScore = 85.0
+            latencyScore = 75.0
         }
 
-        // 6. Timing (w=0.07): 100 for local midpoint in [0.0, 3.0], -15 pts/hr circular distance outside; 85 neutral if nil
+        // 6. Timing (w=0.10): 100 for local midpoint in [0.0, 2.25] (12:00 AM–2:15 AM), -22 pts/hr circular distance outside; 75 neutral if nil
         let timingScore: Double
         if let rawMidpoint = midpointLocalHours {
             var m = rawMidpoint.truncatingRemainder(dividingBy: 24.0)
             if m < 0 { m += 24.0 }
-            if m <= 3.0 {
+            if m <= 2.25 {
                 timingScore = 100.0
             } else {
-                let circularDistance = min(m - 3.0, 24.0 - m)
-                timingScore = max(0.0, 100.0 - (15.0 * circularDistance))
+                let circularDistance = min(m - 2.25, 24.0 - m)
+                timingScore = max(0.0, 100.0 - (22.0 * circularDistance))
             }
         } else {
-            timingScore = 85.0
+            timingScore = 75.0
         }
 
-        // 7. Restfulness (w=0.10): 100 - 12 * max(0, wakes/hr - 0.5) - 10 * max(0, motionBurstRatio)
+        // 7. Restfulness (w=0.15): 100 - 7.5 * max(0, wakes/hr - 0.5) - 35 * max(0, motionBurstRatio - 0.05)
         let excessWakes = max(0.0, wakeTransitionsPerHour - 0.5)
-        let motionPenalty = max(0.0, highMotionBurstRatio) * 10.0
-        let restfulnessScore = min(100.0, max(0.0, 100.0 - (12.0 * excessWakes) - motionPenalty))
+        let excessMotion = max(0.0, highMotionBurstRatio - 0.05)
+        let restfulnessScore = min(100.0, max(0.0, 100.0 - (7.5 * excessWakes) - (35.0 * excessMotion)))
 
         return SleepContributors(
             totalSleep: Int(round(totalSleepScore)),

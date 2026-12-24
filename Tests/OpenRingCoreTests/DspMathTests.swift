@@ -249,18 +249,18 @@ struct DspMathTests {
         #expect(abs(day2 - 51.0) < 1e-6)
     }
 
-    @Test("Sleep Score v2 evaluates all 7 contributors including Latency U-curve, Timing, Deep blend, REM, and Restfulness (DEC-024)")
+    @Test("Sleep Score evaluates all 7 contributors with DEC-030 Gen 3 firmware weights and calibrated curves")
     func testSleepContributorsV2Curves() throws {
-        // 1. Optimal night: 8h sleep, 90% eff, 18% deep (86m), 22% REM (106m), 15m latency, 1:30 AM midpoint, 0.25 wakes/hr
+        // 1. Optimal night: 8h30m sleep, 94% eff, 80m deep, 110m REM, 15m latency, 1:30 AM midpoint, 0.5 wakes/hr, 0.05 motion
         let optimal = SignalProcessor.computeSleepContributors(
-            totalSleepSeconds: 28_800,
-            efficiencyRatio: 0.90,
-            deepSleepSeconds: 5_184, // 86.4m (18% >= 13% and >= 60m)
-            remSleepSeconds: 6_336,  // 105.6m (22% >= 20%)
+            totalSleepSeconds: 30_600,
+            efficiencyRatio: 0.94,
+            deepSleepSeconds: 4_800,
+            remSleepSeconds: 6_600,
             latencyMinutes: 15.0,
             midpointLocalHours: 1.5,
-            wakeTransitionsPerHour: 0.25,
-            highMotionBurstRatio: 0.0
+            wakeTransitionsPerHour: 0.5,
+            highMotionBurstRatio: 0.05
         )
         #expect(optimal.totalSleep == 100)
         #expect(optimal.efficiency == 100)
@@ -272,58 +272,70 @@ struct DspMathTests {
         #expect(optimal.compositeScore == 100)
         #expect(optimal.tier == .optimal)
 
-        // 2. Latency U-curve: <5m sleep-deprivation crash vs 15m optimal vs 45m slow onset vs >=90m floor
+        // 2. Latency U-curve: <10m (20->100), 10...20m (100), >20m (100->0 at >=75m), nil -> 75
         let crashLatency = SignalProcessor.computeSleepContributors(
-            totalSleepSeconds: 28_800, efficiencyRatio: 0.90, deepSleepSeconds: 5_184, remSleepSeconds: 6_336,
+            totalSleepSeconds: 30_600, efficiencyRatio: 0.94, deepSleepSeconds: 4_800, remSleepSeconds: 6_600,
             latencyMinutes: 2.5
         )
-        #expect(crashLatency.latency == 70) // 60 + 40*(2.5/10) = 70
+        #expect(crashLatency.latency == 40) // 20 + 80*(2.5/10) = 40
         let slowLatency = SignalProcessor.computeSleepContributors(
-            totalSleepSeconds: 28_800, efficiencyRatio: 0.90, deepSleepSeconds: 5_184, remSleepSeconds: 6_336,
+            totalSleepSeconds: 30_600, efficiencyRatio: 0.94, deepSleepSeconds: 4_800, remSleepSeconds: 6_600,
             latencyMinutes: 45.0
         )
-        #expect(slowLatency.latency == 64) // round(100 * (1 - 25/70)) = 64
+        #expect(slowLatency.latency == 55) // round(100 * (1 - 25/55)) = 55
         let extremeLatency = SignalProcessor.computeSleepContributors(
-            totalSleepSeconds: 28_800, efficiencyRatio: 0.90, deepSleepSeconds: 5_184, remSleepSeconds: 6_336,
-            latencyMinutes: 95.0
+            totalSleepSeconds: 30_600, efficiencyRatio: 0.94, deepSleepSeconds: 4_800, remSleepSeconds: 6_600,
+            latencyMinutes: 80.0
         )
         #expect(extremeLatency.latency == 0)
         let nilLatency = SignalProcessor.computeSleepContributors(
-            totalSleepSeconds: 28_800, efficiencyRatio: 0.90, deepSleepSeconds: 5_184, remSleepSeconds: 6_336,
+            totalSleepSeconds: 30_600, efficiencyRatio: 0.94, deepSleepSeconds: 4_800, remSleepSeconds: 6_600,
             latencyMinutes: nil, midpointLocalHours: nil
         )
-        #expect(nilLatency.latency == 85)
-        #expect(nilLatency.timing == 85)
+        #expect(nilLatency.latency == 75)
+        #expect(nilLatency.timing == 75)
 
-        // 3. Timing curve: 01:30 AM (100) vs 05:30 AM (2.5h past 03:00 -> 63) vs 11:00 PM (1h before midnight -> 85)
+        // 3. Timing curve: [0.0, 2.25] -> 100; 4:15 AM (2h past 2:15 -> 56); 11:00 PM (1h before midnight -> 78)
         let lateTiming = SignalProcessor.computeSleepContributors(
-            totalSleepSeconds: 28_800, efficiencyRatio: 0.90, deepSleepSeconds: 5_184, remSleepSeconds: 6_336,
-            midpointLocalHours: 5.5
+            totalSleepSeconds: 30_600, efficiencyRatio: 0.94, deepSleepSeconds: 4_800, remSleepSeconds: 6_600,
+            midpointLocalHours: 4.25
         )
-        #expect(lateTiming.timing == 63) // round(100 - 15*2.5) = 63
+        #expect(lateTiming.timing == 56) // 100 - 22*2.0 = 56
         let earlyTiming = SignalProcessor.computeSleepContributors(
-            totalSleepSeconds: 28_800, efficiencyRatio: 0.90, deepSleepSeconds: 5_184, remSleepSeconds: 6_336,
+            totalSleepSeconds: 30_600, efficiencyRatio: 0.94, deepSleepSeconds: 4_800, remSleepSeconds: 6_600,
             midpointLocalHours: 23.0
         )
-        #expect(earlyTiming.timing == 85) // 100 - 15*1.0 = 85
+        #expect(earlyTiming.timing == 78) // 100 - 22*1.0 = 78
 
-        // 4. Deep sleep 60% ratio + 40% floor blend & REM 20% target & oversleep taper > 600m
-        let shortDeepNight = SignalProcessor.computeSleepContributors(
-            totalSleepSeconds: 21_600, // 6h (360m -> 86)
-            efficiencyRatio: 0.85,
-            deepSleepSeconds: 2_700,   // 45m -> 12.5% (ratio=12.5/13=0.9615, floor=45/60=0.75 -> 88)
-            remSleepSeconds: 2_160,    // 10% -> 50
-            wakeTransitionsPerHour: 2.5,
-            highMotionBurstRatio: 1.0
+        // 4. Calibrated floors & restfulness: 6h total -> 63, 78% eff -> 64, 45m deep -> 56, 55m REM -> 50, restfulness -> 71
+        let shortRestlessNight = SignalProcessor.computeSleepContributors(
+            totalSleepSeconds: 21_600, // 360m -> (360-110)/4 = 62.5 -> 63
+            efficiencyRatio: 0.78,     // (0.78-0.50)/0.44 = 63.64 -> 64
+            deepSleepSeconds: 2_700,   // 45m / 80m = 56.25 -> 56
+            remSleepSeconds: 3_300,    // 55m / 110m = 50
+            latencyMinutes: 15.0,
+            midpointLocalHours: 2.0,
+            wakeTransitionsPerHour: 2.5, // excess 2.0 * 7.5 = 15
+            highMotionBurstRatio: 0.45   // excess 0.40 * 35 = 14 -> 100 - 29 = 71
         )
-        #expect(shortDeepNight.totalSleep == 86)
-        #expect(shortDeepNight.deepSleep == 88)
-        #expect(shortDeepNight.remSleep == 50)
-        #expect(shortDeepNight.restfulness == 66) // 100 - 12*(2.5-0.5) - 10*1.0 = 66
+        #expect(shortRestlessNight.totalSleep == 63)
+        #expect(shortRestlessNight.efficiency == 64)
+        #expect(shortRestlessNight.deepSleep == 56)
+        #expect(shortRestlessNight.remSleep == 50)
+        #expect(shortRestlessNight.restfulness == 71)
+        // Composite (35/10/10/10/10/15/10): 22.05 + 5.6 + 5.0 + 6.4 + 10.0 + 10.65 + 10.0 = 69.7 -> 70
+        #expect(shortRestlessNight.compositeScore == 70)
+
+        // Floor clamping (<= 110m total -> 0, <= 50% eff -> 0) and oversleep taper (> 600m -> 80 at 720m)
+        let floorClamped = SignalProcessor.computeSleepContributors(
+            totalSleepSeconds: 6_600, efficiencyRatio: 0.50, deepSleepSeconds: 0, remSleepSeconds: 0
+        )
+        #expect(floorClamped.totalSleep == 0)
+        #expect(floorClamped.efficiency == 0)
 
         let oversleep = SignalProcessor.computeSleepContributors(
             totalSleepSeconds: 43_200, // 720m -> tapers down to 80
-            efficiencyRatio: 0.90, deepSleepSeconds: 6_000, remSleepSeconds: 9_000
+            efficiencyRatio: 0.94, deepSleepSeconds: 4_800, remSleepSeconds: 6_600
         )
         #expect(oversleep.totalSleep == 80)
 
@@ -340,6 +352,36 @@ struct DspMathTests {
         let endMs: Int64 = startMs + 8 * 3_600_000
         let midpoint = SignalProcessor.computeLocalMidpointHours(startMs: startMs, endMs: endMs, timeZone: utc)
         #expect(abs(midpoint - 2.0) < 1e-4)
+    }
+
+    @Test("DEC-030 calibrated Sleep Score fallback curves track all 5 real Gen 3 audit nights within ~3 pts MAE")
+    func testCalibratedSleepContributorsFiveNightAuditMAE() {
+        let nights: [(tstSec: Int, eff: Double, deepSec: Int, remSec: Int, latMin: Double, midHr: Double, wakesPerHr: Double, motionRatio: Double, fwScore: Int)] = [
+            (24_060, 0.832, 5_910, 8_250, 20.0, 3.67, 2.24, 0.176, 79), // Dec 19
+            (25_650, 0.838, 2_910, 6_840, 5.5,  4.27, 3.51, 0.150, 75), // Dec 20
+            (23_100, 0.761, 4_350, 5_580, 16.0, 3.37, 2.18, 0.179, 72), // Dec 21
+            (19_380, 0.824, 4_650, 5_730, 4.0,  3.73, 3.72, 0.171, 63), // Dec 22
+            (22_320, 0.861, 5_610, 6_630, 8.0,  4.40, 1.77, 0.173, 76)  // Dec 23
+        ]
+
+        var totalAbsError = 0.0
+        for night in nights {
+            let contributors = SignalProcessor.computeSleepContributors(
+                totalSleepSeconds: night.tstSec,
+                efficiencyRatio: night.eff,
+                deepSleepSeconds: night.deepSec,
+                remSleepSeconds: night.remSec,
+                latencyMinutes: night.latMin,
+                midpointLocalHours: night.midHr,
+                wakeTransitionsPerHour: night.wakesPerHr,
+                highMotionBurstRatio: night.motionRatio
+            )
+            let absError = abs(contributors.compositeScore - night.fwScore)
+            #expect(absError <= 6)
+            totalAbsError += Double(absError)
+        }
+        let mae = totalAbsError / Double(nights.count)
+        #expect(mae <= 3.5)
     }
 
     @Test("Readiness Score v2 enforces Recovery Index 6-hour rule, RHR deadband & outlier guard, two-sided temp, and dual-window HRV/Sleep balance (DEC-024)")

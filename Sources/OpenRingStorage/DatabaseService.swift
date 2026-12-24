@@ -537,6 +537,50 @@ public actor DatabaseService {
                 throw DatabaseError.migrationFailed("v7_activity_steps: \(error.localizedDescription)")
             }
         }
+
+        // Migration v8: Sleep Firmware Calibration (DEC-030) — biometric source isolation & raw 30s / firmware sleep metadata
+        if !(try hasMigration("v8_sleep_firmware_calibration", db: db, logger: logger)) {
+            try execute(sql: "BEGIN TRANSACTION;", db: db, logger: logger)
+            do {
+                if !(try tableHasColumn(BiometricSampleRecord.databaseTableName, column: "source", db: db, logger: logger)) {
+                    try execute(
+                        sql: "ALTER TABLE \(BiometricSampleRecord.databaseTableName) ADD COLUMN source TEXT;",
+                        db: db,
+                        logger: logger
+                    )
+                }
+
+                let sleepCalibrationColumns: [(name: String, type: String)] = [
+                    ("firmwareSleepScore", "INTEGER"),
+                    ("firmwareContributorsJson", "TEXT"),
+                    ("rawWakeTransitionsPerHour", "REAL"),
+                    ("rawLatencyMinutes", "REAL"),
+                    ("rawHighMotionBurstRatio", "REAL")
+                ]
+                for col in sleepCalibrationColumns {
+                    if !(try tableHasColumn(SleepEpisodeRecord.databaseTableName, column: col.name, db: db, logger: logger)) {
+                        try execute(
+                            sql: "ALTER TABLE \(SleepEpisodeRecord.databaseTableName) ADD COLUMN \(col.name) \(col.type);",
+                            db: db,
+                            logger: logger
+                        )
+                    }
+                }
+
+                let now = Int64(Date().timeIntervalSince1970 * 1000)
+                try execute(
+                    sql: "INSERT INTO schema_migrations (version, applied_at) VALUES ('v8_sleep_firmware_calibration', \(now));",
+                    db: db,
+                    logger: logger
+                )
+                try execute(sql: "COMMIT;", db: db, logger: logger)
+                logger.logAsync(.database, level: .info, "Applied migration v8_sleep_firmware_calibration")
+            } catch {
+                try? execute(sql: "ROLLBACK;", db: db, logger: logger)
+                logger.logAsync(.database, level: .error, "Migration v8_sleep_firmware_calibration rolled back: \(error.localizedDescription)")
+                throw DatabaseError.migrationFailed("v8_sleep_firmware_calibration: \(error.localizedDescription)")
+            }
+        }
     }
 
     // MARK: - Transaction Management
@@ -650,8 +694,8 @@ public actor DatabaseService {
             guard let db = self.db else { throw DatabaseError.connectionFailed("Database closed") }
             let sql = """
                 INSERT OR REPLACE INTO \(BiometricSampleRecord.databaseTableName)
-                (timestamp, heartRateBpm, rmssdMs, motionIntensity, ppgSignalQuality)
-                VALUES (?, ?, ?, ?, ?);
+                (timestamp, heartRateBpm, rmssdMs, motionIntensity, ppgSignalQuality, source)
+                VALUES (?, ?, ?, ?, ?, ?);
             """
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -669,6 +713,11 @@ public actor DatabaseService {
                 sqlite3_bind_double(stmt, 3, sample.rmssdMs)
                 sqlite3_bind_double(stmt, 4, sample.motionIntensity)
                 sqlite3_bind_double(stmt, 5, sample.ppgSignalQuality)
+                if let source = sample.source {
+                    sqlite3_bind_text(stmt, 6, (source as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                } else {
+                    sqlite3_bind_null(stmt, 6)
+                }
 
                 guard sqlite3_step(stmt) == SQLITE_DONE else {
                     let msg = String(cString: sqlite3_errmsg(db))
@@ -726,8 +775,8 @@ public actor DatabaseService {
             guard let db = self.db else { throw DatabaseError.connectionFailed("Database closed") }
             let sql = """
                 INSERT OR REPLACE INTO \(SleepEpisodeRecord.databaseTableName)
-                (sessionId, startTime, endTime, durationSeconds, efficiencyRatio, deepSleepSeconds, remSleepSeconds, lightSleepSeconds, awakeSeconds, lowestHeartRate, averageHeartRate, averageRmssd, temperatureDeviation, sleepStagesEncoded, average_respiratory_rate)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                (sessionId, startTime, endTime, durationSeconds, efficiencyRatio, deepSleepSeconds, remSleepSeconds, lightSleepSeconds, awakeSeconds, lowestHeartRate, averageHeartRate, averageRmssd, temperatureDeviation, sleepStagesEncoded, average_respiratory_rate, firmwareSleepScore, firmwareContributorsJson, rawWakeTransitionsPerHour, rawLatencyMinutes, rawHighMotionBurstRatio)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -764,6 +813,36 @@ public actor DatabaseService {
                     sqlite3_bind_double(stmt, 15, avgRespRate)
                 } else {
                     sqlite3_bind_null(stmt, 15)
+                }
+
+                if let fwScore = episode.firmwareSleepScore {
+                    sqlite3_bind_int(stmt, 16, Int32(fwScore))
+                } else {
+                    sqlite3_bind_null(stmt, 16)
+                }
+
+                if let fwContribJSON = Self.encodeJSONString(episode.firmwareContributors) {
+                    sqlite3_bind_text(stmt, 17, (fwContribJSON as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                } else {
+                    sqlite3_bind_null(stmt, 17)
+                }
+
+                if let rawWakeRate = episode.rawWakeTransitionsPerHour {
+                    sqlite3_bind_double(stmt, 18, rawWakeRate)
+                } else {
+                    sqlite3_bind_null(stmt, 18)
+                }
+
+                if let rawLatency = episode.rawLatencyMinutes {
+                    sqlite3_bind_double(stmt, 19, rawLatency)
+                } else {
+                    sqlite3_bind_null(stmt, 19)
+                }
+
+                if let rawMotionRatio = episode.rawHighMotionBurstRatio {
+                    sqlite3_bind_double(stmt, 20, rawMotionRatio)
+                } else {
+                    sqlite3_bind_null(stmt, 20)
                 }
 
                 guard sqlite3_step(stmt) == SQLITE_DONE else {
@@ -973,7 +1052,7 @@ public actor DatabaseService {
     public func fetchBiometrics(from startMs: Int64, to endMs: Int64) throws -> [BiometricSampleRecord] {
         guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
         let sql = """
-            SELECT timestamp, heartRateBpm, rmssdMs, motionIntensity, ppgSignalQuality
+            SELECT timestamp, heartRateBpm, rmssdMs, motionIntensity, ppgSignalQuality, source
             FROM \(BiometricSampleRecord.databaseTableName)
             WHERE timestamp >= ? AND timestamp <= ?
             ORDER BY timestamp ASC;
@@ -997,13 +1076,15 @@ public actor DatabaseService {
             let rmssd = sqlite3_column_double(stmt, 2)
             let motion = sqlite3_column_double(stmt, 3)
             let quality = sqlite3_column_double(stmt, 4)
+            let source: String? = sqlite3_column_text(stmt, 5).map { String(cString: $0) }
 
             results.append(BiometricSampleRecord(
                 timestamp: timestamp,
                 heartRateBpm: hr,
                 rmssdMs: rmssd,
                 motionIntensity: motion,
-                ppgSignalQuality: quality
+                ppgSignalQuality: quality,
+                source: source
             ))
             rc = sqlite3_step(stmt)
         }
@@ -1056,7 +1137,9 @@ public actor DatabaseService {
         sessionId, startTime, endTime, durationSeconds, efficiencyRatio,
         deepSleepSeconds, remSleepSeconds, lightSleepSeconds, awakeSeconds,
         lowestHeartRate, averageHeartRate, averageRmssd, temperatureDeviation,
-        sleepStagesEncoded, average_respiratory_rate
+        sleepStagesEncoded, average_respiratory_rate,
+        firmwareSleepScore, firmwareContributorsJson,
+        rawWakeTransitionsPerHour, rawLatencyMinutes, rawHighMotionBurstRatio
     """
 
     /// Queries sleep episode records within a start time range.
@@ -1492,6 +1575,12 @@ public actor DatabaseService {
     /// or pre-calibration activity rows are cleanly rebuilt from `raw_ingestion_log`.
     public func deleteAllActivityIntervals() throws {
         try execute(sql: "DELETE FROM \(ActivityIntervalRecord.databaseTableName);")
+    }
+
+    /// Deletes all persisted biometric samples prior to raw reprocessing so pre-v8 untagged `0x80`/`0x5D` rows
+    /// are cleanly rebuilt with explicit `source` tags from `raw_ingestion_log` (`DEC-030`).
+    public func deleteAllBiometricSamples() throws {
+        try execute(sql: "DELETE FROM \(BiometricSampleRecord.databaseTableName);")
     }
 
     /// Deletes stale `daily_evaluations` rows whose `evaluationDate` is not in `dates`
@@ -2266,6 +2355,11 @@ public actor DatabaseService {
         let tempDev = sqlite3_column_double(stmt, 12)
         let stagesEncoded: String? = sqlite3_column_text(stmt, 13).map { String(cString: $0) }
         let avgRespRate: Double? = (sqlite3_column_type(stmt, 14) == SQLITE_NULL) ? nil : sqlite3_column_double(stmt, 14)
+        let firmwareSleepScore: Int? = (sqlite3_column_type(stmt, 15) == SQLITE_NULL) ? nil : Int(sqlite3_column_int(stmt, 15))
+        let firmwareContribJSON: String? = sqlite3_column_text(stmt, 16).map { String(cString: $0) }
+        let rawWakeRate: Double? = (sqlite3_column_type(stmt, 17) == SQLITE_NULL) ? nil : sqlite3_column_double(stmt, 17)
+        let rawLatency: Double? = (sqlite3_column_type(stmt, 18) == SQLITE_NULL) ? nil : sqlite3_column_double(stmt, 18)
+        let rawMotionRatio: Double? = (sqlite3_column_type(stmt, 19) == SQLITE_NULL) ? nil : sqlite3_column_double(stmt, 19)
 
         return SleepEpisodeRecord(
             sessionId: sessionId,
@@ -2282,7 +2376,12 @@ public actor DatabaseService {
             averageRmssd: avgRmssd,
             temperatureDeviation: tempDev,
             sleepStages: decodeSleepStages(stagesEncoded),
-            averageRespiratoryRate: avgRespRate
+            averageRespiratoryRate: avgRespRate,
+            firmwareSleepScore: firmwareSleepScore,
+            firmwareContributors: decodeJSONString(SleepContributors.self, from: firmwareContribJSON),
+            rawWakeTransitionsPerHour: rawWakeRate,
+            rawLatencyMinutes: rawLatency,
+            rawHighMotionBurstRatio: rawMotionRatio
         )
     }
 

@@ -102,7 +102,7 @@ struct OpenRingApp: App {
             )
             self.databaseInitError = nil
 
-            logger.logAsync(.app, level: .info, "Initialized OpenRing v0.7 (0.7.0) with dynamic Edge AI runtime")
+            logger.logAsync(.app, level: .info, "Initialized OpenRing v0.7.5 (0.7.5) with dynamic Edge AI runtime")
 
             // 5. Connect BLE event stream to SyncCoordinator immediately before BLE events arrive
             Task {
@@ -183,15 +183,15 @@ struct OpenRingApp: App {
     }
 
     /// Runs a one-time local raw-packet reprocessing pass on upgrade to heal/rebuild sleep episodes,
-    /// evaluations, and activity intervals whenever stored raw packets exist (v8 applies the v0.7
-    /// calibrated 0x50 active-pair decoder and rebuilds `activity_intervals` cleanly on launch while
-    /// preserving existing AI syntheses & 0x6A respiratory rate).
+    /// evaluations, and activity intervals whenever stored raw packets exist (v9 applies DEC-030 Sleep
+    /// Firmware calibration — 0x58/0x4C hardware Sleep Score & contributors, raw 30s fragmentation/motion,
+    /// and 0x80 nocturnal HR isolation — while preserving existing AI syntheses & 0x6A respiratory rate).
     private func runOneTimeRawReprocessIfNeeded(
         database: DatabaseService,
         syncCoordinator: SyncCoordinator
     ) async {
         let defaultsKey = "org.openring.rawReprocessVersion"
-        let targetVersion = 8
+        let targetVersion = 9
         guard UserDefaults.standard.integer(forKey: defaultsKey) < targetVersion else { return }
 
         do {

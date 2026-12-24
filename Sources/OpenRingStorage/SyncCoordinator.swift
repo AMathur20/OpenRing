@@ -43,10 +43,16 @@ public actor SyncCoordinator {
     private var nocturnalAcmMotionBins: [Int64: (sum: Double, count: Int)] = [:]
     /// Rolling 5-minute nocturnal motion fallback bins from Gen 3 `0x6A` (`sleep_period_info.motionCount`).
     private var nocturnalPeriodMotionBins: [Int64: (sum: Double, count: Int)] = [:]
+    /// Raw 30-second nocturnal motion samples from Gen 3 `0x72` (`sleep_acm_period.normalizedMotionIntensity`).
+    private var rawAcmMotionSamples: [(timestampMs: Int64, intensity: Double)] = []
+    /// Raw 30-second nocturnal motion fallback samples from Gen 3 `0x6A` (`sleep_period_info.motionCount / 30.0`).
+    private var rawPeriodMotionSamples: [(timestampMs: Int64, intensity: Double)] = []
     /// Timestamped nocturnal respiratory rate samples (brpm) from Gen 3 `0x6A` (`sleep_period_info.breathRatePerMin`).
     private var nocturnalRespiratorySamples: [(timestampMs: Int64, brpm: Double)] = []
     /// Maximum cached 5-minute motion bins retained in memory across live micro-batches.
     private static let maxCachedMotionBins = 600
+    /// Maximum cached raw 30-second motion samples retained in memory across live micro-batches.
+    private static let maxCachedRawMotionSamples = 8000
     /// Maximum cached 30-second respiratory rate samples retained in memory across live micro-batches (~33 hours).
     private static let maxCachedRespiratorySamples = 4000
     /// Heuristic episode session ID prefix (hardware `0x4B`/`0x4E`/`0x5A` episodes always use `"sleep_"`).
@@ -55,17 +61,23 @@ public actor SyncCoordinator {
     private static let maxValidSleepDurationSeconds: Int = 24 * 3600
     /// Grouping tolerance (±60s) for Gen 3 `0x5A` chunks and `0x76` bedtime periods belonging to one finalization burst.
     private static let phaseSummaryGroupingWindowMs: Int64 = 60_000
+    /// Grouping tolerance (±120s) for matching Gen 3 `0x58` contributors and `0x4C` Sleep Scores to a `0x5A` burst.
+    private static let firmwareSummaryGroupingWindowMs: Int64 = 120_000
 
     private struct PendingSleepPhaseSummary {
         var summaryTimestampMs: Int64
         var chunksByIndex: [UInt8: SleepPhaseDataChunk] = [:]
         var bedtimeStartMs: Int64? = nil
         var bedtimeEndMs: Int64? = nil
+        var firmwareSleepScore: Int? = nil
+        var firmwareContributors: SleepContributors? = nil
         var persistedSessionId: String? = nil
     }
 
     private var pendingPhaseSummaries: [PendingSleepPhaseSummary] = []
     private var recentBedtimePeriods: [(summaryTimestampMs: Int64, startMs: Int64, endMs: Int64)] = []
+    private var recentFirmwareContributors: [(summaryTimestampMs: Int64, contributors: SleepContributors)] = []
+    private var recentFirmwareSleepScores: [(summaryTimestampMs: Int64, score: Int)] = []
     private static let maxCachedPhaseSummaries = 16
 
     private let streamFlushDebounceNanoseconds: UInt64
@@ -275,7 +287,8 @@ public actor SyncCoordinator {
                     heartRateBpm: Double(sample.averageHeartRateBpm),
                     rmssdMs: Double(sample.averageRmssdMs),
                     motionIntensity: resolvedNocturnalMotion(forBin: binMs),
-                    ppgSignalQuality: 1.0
+                    ppgSignalQuality: 1.0,
+                    source: "hrv_0x5D"
                 ))
             }
             if !biometricRecords.isEmpty {
@@ -319,12 +332,12 @@ public actor SyncCoordinator {
 
         case .sleepAcmPeriod(let acm):
             let binMs = Self.alignToFiveMinuteBin(baseTimestampMs)
-            recordNocturnalAcmMotion(binMs: binMs, intensity: acm.normalizedMotionIntensity)
+            recordNocturnalAcmMotion(timestampMs: baseTimestampMs, binMs: binMs, intensity: acm.normalizedMotionIntensity)
 
         case .sleepPeriodInfo(let info):
             let binMs = Self.alignToFiveMinuteBin(baseTimestampMs)
             let periodMotion = min(1.0, max(0.0, Double(info.motionCount) / 30.0))
-            recordNocturnalPeriodMotion(binMs: binMs, intensity: periodMotion)
+            recordNocturnalPeriodMotion(timestampMs: baseTimestampMs, binMs: binMs, intensity: periodMotion)
             recordNocturnalRespiratoryRate(timestampMs: baseTimestampMs, brpm: info.breathRatePerMin)
 
         case .bedtimePeriod(let bedtime):
@@ -345,6 +358,26 @@ public actor SyncCoordinator {
                 evaluateImmediately: evaluateImmediately
             )
             affectedSleepSessionId = finalized.last?.sessionId
+
+        case .sleepSummaryContributors(let contrib):
+            if let dirtyIdx = recordSleepSummaryContributors(contrib, baseTimestampMs: baseTimestampMs) {
+                let finalized = try await finalizePhaseSummaries(
+                    indices: [dirtyIdx],
+                    fallbackNocturnalBins: [],
+                    evaluateImmediately: evaluateImmediately
+                )
+                affectedSleepSessionId = finalized.last?.sessionId
+            }
+
+        case .sleepSummary2(let summary2):
+            if let dirtyIdx = recordSleepSummary2(summary2, baseTimestampMs: baseTimestampMs) {
+                let finalized = try await finalizePhaseSummaries(
+                    indices: [dirtyIdx],
+                    fallbackNocturnalBins: [],
+                    evaluateImmediately: evaluateImmediately
+                )
+                affectedSleepSessionId = finalized.last?.sessionId
+            }
 
         case .sleepPhases(let stages):
             guard !stages.isEmpty else { break }
@@ -395,7 +428,7 @@ public actor SyncCoordinator {
             acc.add(motion)
             try await database.saveActivityIntervals([acc.toRecord(minuteMs: minuteMs)])
 
-        case .motionPeriod, .sleepSummary1, .sleepSummary2, .sleepSummary3, .rawIBI, .spo2, .sleepSummaryContributors:
+        case .motionPeriod, .sleepSummary1, .sleepSummary3, .rawIBI, .spo2:
             // Structurally decoded summary/diagnostic events archived losslessly in raw_ingestion_log
             break
 
@@ -520,7 +553,8 @@ public actor SyncCoordinator {
                         heartRateBpm: Double(sample.averageHeartRateBpm),
                         rmssdMs: Double(sample.averageRmssdMs),
                         motionIntensity: resolvedNocturnalMotion(forBin: binMs),
-                        ppgSignalQuality: 1.0
+                        ppgSignalQuality: 1.0,
+                        source: "hrv_0x5D"
                     ))
                 }
 
@@ -554,14 +588,14 @@ public actor SyncCoordinator {
                 recognizedCount += 1
                 let binMs = Self.alignToFiveMinuteBin(baseTimestampMs)
                 nocturnalEpochBins.insert(binMs)
-                recordNocturnalAcmMotion(binMs: binMs, intensity: acm.normalizedMotionIntensity)
+                recordNocturnalAcmMotion(timestampMs: baseTimestampMs, binMs: binMs, intensity: acm.normalizedMotionIntensity)
 
             case .sleepPeriodInfo(let info):
                 recognizedCount += 1
                 let binMs = Self.alignToFiveMinuteBin(baseTimestampMs)
                 nocturnalEpochBins.insert(binMs)
                 let periodMotion = min(1.0, max(0.0, Double(info.motionCount) / 30.0))
-                recordNocturnalPeriodMotion(binMs: binMs, intensity: periodMotion)
+                recordNocturnalPeriodMotion(timestampMs: baseTimestampMs, binMs: binMs, intensity: periodMotion)
                 recordNocturnalRespiratoryRate(timestampMs: baseTimestampMs, brpm: info.breathRatePerMin)
                 if info.averageHeartRateBpm > 0 {
                     let existing = periodHrBinsInBatch[binMs] ?? (0.0, 0)
@@ -579,6 +613,18 @@ public actor SyncCoordinator {
                 let dirtyIdx = recordSleepPhaseDataChunk(chunk, summaryTimestampMs: baseTimestampMs)
                 dirtyPhaseSummaryIndices.insert(dirtyIdx)
 
+            case .sleepSummaryContributors(let contrib):
+                recognizedCount += 1
+                if let dirtyIdx = recordSleepSummaryContributors(contrib, baseTimestampMs: baseTimestampMs) {
+                    dirtyPhaseSummaryIndices.insert(dirtyIdx)
+                }
+
+            case .sleepSummary2(let summary2):
+                recognizedCount += 1
+                if let dirtyIdx = recordSleepSummary2(summary2, baseTimestampMs: baseTimestampMs) {
+                    dirtyPhaseSummaryIndices.insert(dirtyIdx)
+                }
+
             case .activityInfo(let info):
                 recognizedCount += 1
                 for interval in Self.makeActivityIntervals(from: info, baseTimestampMs: baseTimestampMs) {
@@ -592,7 +638,7 @@ public actor SyncCoordinator {
                 acc.add(motion)
                 motionMinutesInBatch[minuteMs] = acc
 
-            case .motionPeriod, .sleepSummaryContributors, .sleepSummary1, .sleepSummary2, .sleepSummary3, .rawIBI, .spo2:
+            case .motionPeriod, .sleepSummary1, .sleepSummary3, .rawIBI, .spo2:
                 recognizedCount += 1
 
             case .sleepPhases(let stages):
@@ -626,6 +672,7 @@ public actor SyncCoordinator {
         if !nocturnalAcmMotionBins.isEmpty || !nocturnalPeriodMotionBins.isEmpty {
             for idx in biometrics.indices {
                 let sample = biometrics[idx]
+                guard sample.source != "ibi_0x80" else { continue }
                 let binMs = Self.alignToFiveMinuteBin(sample.timestamp)
                 let motion = resolvedNocturnalMotion(forBin: binMs)
                 if motion > 0 && sample.motionIntensity == 0 {
@@ -634,7 +681,8 @@ public actor SyncCoordinator {
                         heartRateBpm: sample.heartRateBpm,
                         rmssdMs: sample.rmssdMs,
                         motionIntensity: motion,
-                        ppgSignalQuality: sample.ppgSignalQuality
+                        ppgSignalQuality: sample.ppgSignalQuality,
+                        source: sample.source
                     )
                 }
             }
@@ -650,7 +698,8 @@ public actor SyncCoordinator {
                     heartRateBpm: avgHr,
                     rmssdMs: 0.0,
                     motionIntensity: resolvedNocturnalMotion(forBin: binMs),
-                    ppgSignalQuality: 1.0
+                    ppgSignalQuality: 1.0,
+                    source: "period_0x6A"
                 ))
             }
         }
@@ -801,7 +850,7 @@ public actor SyncCoordinator {
     /// and optionally cascading `DailyEvaluationEngine.recomputeEvaluations(from:)` while preserving AI summaries.
     @discardableResult
     public func reprocessStoredRawPackets(recomputeEvaluations: Bool = true) async throws -> RawReprocessSummary {
-        let reprocessTags: [UInt8] = [0x42, 0x46, 0x47, 0x4B, 0x4E, 0x50, 0x58, 0x5A, 0x5D, 0x60, 0x69, 0x6A, 0x6B, 0x72, 0x75, 0x76, 0x80]
+        let reprocessTags: [UInt8] = [0x42, 0x46, 0x47, 0x49, 0x4B, 0x4C, 0x4E, 0x4F, 0x50, 0x58, 0x5A, 0x5D, 0x60, 0x69, 0x6A, 0x6B, 0x72, 0x75, 0x76, 0x80]
         let pageSize = 2000
 
         // 1. Collect all stored 0x42 time-sync anchors in insertion order
@@ -848,12 +897,21 @@ public actor SyncCoordinator {
             }
         }
 
-        // 3. Reset in-memory caches before clean replay (only purge DB sleep episodes once raw packets are confirmed)
+        // 3. Reset in-memory caches before clean replay (only purge DB tables once raw packets are confirmed)
         nocturnalAcmMotionBins.removeAll()
         nocturnalPeriodMotionBins.removeAll()
+        rawAcmMotionSamples.removeAll()
+        rawPeriodMotionSamples.removeAll()
         nocturnalRespiratorySamples.removeAll()
         pendingPhaseSummaries.removeAll()
         recentBedtimePeriods.removeAll()
+        recentFirmwareContributors.removeAll()
+        recentFirmwareSleepScores.removeAll()
+
+        // Purge biometric_samples before replay only when raw 0x80 (green_ibi_quality) packets exist
+        // so pre-v8 untagged 0x80 rows are cleanly rebuilt with `source = "ibi_0x80"` (0x5D rows are
+        // always re-tagged via INSERT OR REPLACE, and non-raw pre-seeded rows remain intact when no 0x80 exists).
+        let hasRawIbiPackets = !(try await database.fetchRawPacketsForReprocessing(tags: [0x80], afterId: 0, limit: 1)).isEmpty
 
         var didClearStaleRecords = false
         var rawPacketsScanned = 0
@@ -890,6 +948,9 @@ public actor SyncCoordinator {
                 if !didClearStaleRecords {
                     try await database.deleteAllSleepEpisodes()
                     try await database.deleteAllActivityIntervals()
+                    if hasRawIbiPackets {
+                        try await database.deleteAllBiometricSamples()
+                    }
                     try await database.healOutlierBiometricRmssd(maxValidRmssdMs: 300.0)
                     didClearStaleRecords = true
                 }
@@ -934,7 +995,8 @@ public actor SyncCoordinator {
                             heartRateBpm: Double(sample.averageHeartRateBpm),
                             rmssdMs: Double(sample.averageRmssdMs),
                             motionIntensity: resolvedNocturnalMotion(forBin: binMs),
-                            ppgSignalQuality: 1.0
+                            ppgSignalQuality: 1.0,
+                            source: "hrv_0x5D"
                         ))
                     }
 
@@ -963,13 +1025,13 @@ public actor SyncCoordinator {
                 case .sleepAcmPeriod(let acm):
                     let binMs = Self.alignToFiveMinuteBin(baseTimestampMs)
                     allNocturnalBins.insert(binMs)
-                    recordNocturnalAcmMotion(binMs: binMs, intensity: acm.normalizedMotionIntensity)
+                    recordNocturnalAcmMotion(timestampMs: baseTimestampMs, binMs: binMs, intensity: acm.normalizedMotionIntensity)
 
                 case .sleepPeriodInfo(let info):
                     let binMs = Self.alignToFiveMinuteBin(baseTimestampMs)
                     allNocturnalBins.insert(binMs)
                     let periodMotion = min(1.0, max(0.0, Double(info.motionCount) / 30.0))
-                    recordNocturnalPeriodMotion(binMs: binMs, intensity: periodMotion)
+                    recordNocturnalPeriodMotion(timestampMs: baseTimestampMs, binMs: binMs, intensity: periodMotion)
                     recordNocturnalRespiratoryRate(timestampMs: baseTimestampMs, brpm: info.breathRatePerMin)
                     if info.averageHeartRateBpm > 0 {
                         let existing = allPeriodHrBins[binMs] ?? (0.0, 0)
@@ -984,6 +1046,16 @@ public actor SyncCoordinator {
                 case .sleepPhaseDataChunk(let chunk):
                     let dirtyIdx = recordSleepPhaseDataChunk(chunk, summaryTimestampMs: baseTimestampMs)
                     reprocessDirtyPhaseIndices.insert(dirtyIdx)
+
+                case .sleepSummaryContributors(let contrib):
+                    if let dirtyIdx = recordSleepSummaryContributors(contrib, baseTimestampMs: baseTimestampMs) {
+                        reprocessDirtyPhaseIndices.insert(dirtyIdx)
+                    }
+
+                case .sleepSummary2(let summary2):
+                    if let dirtyIdx = recordSleepSummary2(summary2, baseTimestampMs: baseTimestampMs) {
+                        reprocessDirtyPhaseIndices.insert(dirtyIdx)
+                    }
 
                 case .activityInfo(let info):
                     for interval in Self.makeActivityIntervals(from: info, baseTimestampMs: baseTimestampMs) {
@@ -1047,7 +1119,8 @@ public actor SyncCoordinator {
                 heartRateBpm: avgHr,
                 rmssdMs: 0.0,
                 motionIntensity: resolvedNocturnalMotion(forBin: binMs),
-                ppgSignalQuality: 1.0
+                ppgSignalQuality: 1.0,
+                source: "period_0x6A"
             ))
         }
         if !periodFallbackBiometrics.isEmpty {
@@ -1165,7 +1238,7 @@ public actor SyncCoordinator {
     }
 
     /// Records a `0x5A` (`SleepPhaseDataChunk`), grouping with sibling chunks within ±60s and inheriting any
-    /// matching `0x76` bedtime window already received.
+    /// matching `0x76` bedtime window, `0x58` firmware contributors, and `0x4C` firmware Sleep Score already received.
     private func recordSleepPhaseDataChunk(
         _ chunk: SleepPhaseDataChunk,
         summaryTimestampMs: Int64
@@ -1181,6 +1254,18 @@ public actor SyncCoordinator {
                 pendingPhaseSummaries[existingIdx].bedtimeStartMs = matchingBedtime.startMs
                 pendingPhaseSummaries[existingIdx].bedtimeEndMs = matchingBedtime.endMs
             }
+            if pendingPhaseSummaries[existingIdx].firmwareContributors == nil,
+               let matchingContrib = recentFirmwareContributors.last(where: {
+                   abs($0.summaryTimestampMs - summaryTimestampMs) <= Self.firmwareSummaryGroupingWindowMs
+               }) {
+                pendingPhaseSummaries[existingIdx].firmwareContributors = matchingContrib.contributors
+            }
+            if pendingPhaseSummaries[existingIdx].firmwareSleepScore == nil,
+               let matchingScore = recentFirmwareSleepScores.last(where: {
+                   abs($0.summaryTimestampMs - summaryTimestampMs) <= Self.firmwareSummaryGroupingWindowMs
+               }) {
+                pendingPhaseSummaries[existingIdx].firmwareSleepScore = matchingScore.score
+            }
             return existingIdx
         }
 
@@ -1192,8 +1277,69 @@ public actor SyncCoordinator {
             summary.bedtimeStartMs = matchingBedtime.startMs
             summary.bedtimeEndMs = matchingBedtime.endMs
         }
+        if let matchingContrib = recentFirmwareContributors.last(where: {
+            abs($0.summaryTimestampMs - summaryTimestampMs) <= Self.firmwareSummaryGroupingWindowMs
+        }) {
+            summary.firmwareContributors = matchingContrib.contributors
+        }
+        if let matchingScore = recentFirmwareSleepScores.last(where: {
+            abs($0.summaryTimestampMs - summaryTimestampMs) <= Self.firmwareSummaryGroupingWindowMs
+        }) {
+            summary.firmwareSleepScore = matchingScore.score
+        }
         pendingPhaseSummaries.append(summary)
         return pendingPhaseSummaries.count - 1
+    }
+
+    /// Records a `0x58` (`SleepSummaryContributors`) hardware contributor vector and attaches it to any
+    /// matching `PendingSleepPhaseSummary` within `±120s` (DEC-030).
+    private func recordSleepSummaryContributors(
+        _ summary: SleepSummaryContributors,
+        baseTimestampMs: Int64
+    ) -> Int? {
+        guard let contributors = summary.toSleepContributors() else { return nil }
+        if let existingIdx = recentFirmwareContributors.firstIndex(where: {
+            abs($0.summaryTimestampMs - baseTimestampMs) <= Self.firmwareSummaryGroupingWindowMs
+        }) {
+            recentFirmwareContributors[existingIdx] = (summaryTimestampMs: baseTimestampMs, contributors: contributors)
+        } else {
+            recentFirmwareContributors.append((summaryTimestampMs: baseTimestampMs, contributors: contributors))
+        }
+
+        if let summaryIdx = pendingPhaseSummaries.lastIndex(where: {
+            abs($0.summaryTimestampMs - baseTimestampMs) <= Self.firmwareSummaryGroupingWindowMs
+        }) {
+            pendingPhaseSummaries[summaryIdx].firmwareContributors = contributors
+            return summaryIdx
+        }
+        return nil
+    }
+
+    /// Records a `0x4C` (`SleepSummary2`) overall firmware Sleep Score and attaches it to any
+    /// matching `PendingSleepPhaseSummary` within `±120s` (DEC-030).
+    private func recordSleepSummary2(
+        _ summary: SleepSummary2,
+        baseTimestampMs: Int64
+    ) -> Int? {
+        let stageTotal = summary.stageEpochs30s.reduce(0) { $0 + Int($1) }
+        guard summary.firmwareSleepScore > 0 && (summary.totalBedMinutes > 0 || stageTotal > 0) else { return nil }
+        let score = Int(summary.firmwareSleepScore)
+
+        if let existingIdx = recentFirmwareSleepScores.firstIndex(where: {
+            abs($0.summaryTimestampMs - baseTimestampMs) <= Self.firmwareSummaryGroupingWindowMs
+        }) {
+            recentFirmwareSleepScores[existingIdx] = (summaryTimestampMs: baseTimestampMs, score: score)
+        } else {
+            recentFirmwareSleepScores.append((summaryTimestampMs: baseTimestampMs, score: score))
+        }
+
+        if let summaryIdx = pendingPhaseSummaries.lastIndex(where: {
+            abs($0.summaryTimestampMs - baseTimestampMs) <= Self.firmwareSummaryGroupingWindowMs
+        }) {
+            pendingPhaseSummaries[summaryIdx].firmwareSleepScore = score
+            return summaryIdx
+        }
+        return nil
     }
 
     private func trimPhaseSummaryCachesIfNeeded() {
@@ -1202,6 +1348,12 @@ public actor SyncCoordinator {
         }
         if recentBedtimePeriods.count > Self.maxCachedPhaseSummaries {
             recentBedtimePeriods.removeFirst(recentBedtimePeriods.count - Self.maxCachedPhaseSummaries)
+        }
+        if recentFirmwareContributors.count > Self.maxCachedPhaseSummaries {
+            recentFirmwareContributors.removeFirst(recentFirmwareContributors.count - Self.maxCachedPhaseSummaries)
+        }
+        if recentFirmwareSleepScores.count > Self.maxCachedPhaseSummaries {
+            recentFirmwareSleepScores.removeFirst(recentFirmwareSleepScores.count - Self.maxCachedPhaseSummaries)
         }
     }
 
@@ -1291,6 +1443,13 @@ public actor SyncCoordinator {
             }
 
             let efficiency = Double(durationSeconds - awakeSec) / Double(durationSeconds)
+            let asleepSec = deepSec + remSec + lightSec
+            let rawLatency = SignalProcessor.computeSleepLatencyMinutes(stages: assembled30s, epochSeconds: 30.0)
+            let rawWakeRate = SignalProcessor.computeWakeTransitionsPerHour(
+                stages: assembled30s,
+                totalSleepSeconds: Double(asleepSec)
+            )
+            let rawMotionRatio = computeRawHighMotionBurstRatio(from: startTimeMs, to: endTimeMs)
             let stages5Min = Self.downsample30sStagesTo5Min(assembled30s)
             let sessionId = "sleep_\(startTimeMs)"
 
@@ -1329,7 +1488,12 @@ public actor SyncCoordinator {
                 averageRmssd: 0.0,
                 temperatureDeviation: 0.0,
                 sleepStages: stages5Min,
-                averageRespiratoryRate: respRate
+                averageRespiratoryRate: respRate,
+                firmwareSleepScore: summary.firmwareSleepScore,
+                firmwareContributors: summary.firmwareContributors,
+                rawWakeTransitionsPerHour: rawWakeRate,
+                rawLatencyMinutes: rawLatency,
+                rawHighMotionBurstRatio: rawMotionRatio
             )
 
             try await database.saveSleepEpisode(episode)
@@ -1471,18 +1635,44 @@ public actor SyncCoordinator {
         return records
     }
 
-    private func recordNocturnalAcmMotion(binMs: Int64, intensity: Double) {
+    private func recordNocturnalAcmMotion(timestampMs: Int64, binMs: Int64, intensity: Double) {
         let clamped = min(1.0, max(0.0, intensity))
         let existing = nocturnalAcmMotionBins[binMs] ?? (0.0, 0)
         nocturnalAcmMotionBins[binMs] = (existing.sum + clamped, existing.count + 1)
         trimMotionBinCacheIfNeeded(&nocturnalAcmMotionBins)
+
+        rawAcmMotionSamples.append((timestampMs: timestampMs, intensity: clamped))
+        if rawAcmMotionSamples.count > Self.maxCachedRawMotionSamples {
+            rawAcmMotionSamples.removeFirst(rawAcmMotionSamples.count - (Self.maxCachedRawMotionSamples / 2))
+        }
     }
 
-    private func recordNocturnalPeriodMotion(binMs: Int64, intensity: Double) {
+    private func recordNocturnalPeriodMotion(timestampMs: Int64, binMs: Int64, intensity: Double) {
         let clamped = min(1.0, max(0.0, intensity))
         let existing = nocturnalPeriodMotionBins[binMs] ?? (0.0, 0)
         nocturnalPeriodMotionBins[binMs] = (existing.sum + clamped, existing.count + 1)
         trimMotionBinCacheIfNeeded(&nocturnalPeriodMotionBins)
+
+        rawPeriodMotionSamples.append((timestampMs: timestampMs, intensity: clamped))
+        if rawPeriodMotionSamples.count > Self.maxCachedRawMotionSamples {
+            rawPeriodMotionSamples.removeFirst(rawPeriodMotionSamples.count - (Self.maxCachedRawMotionSamples / 2))
+        }
+    }
+
+    /// Computes raw 30-second high-motion burst ratio (`> 0.30`) inside `[startMs, endMs]`,
+    /// preferring `0x72` (`sleep_acm_period`) over `0x6A` (`sleep_period_info`) fallback (DEC-030).
+    private func computeRawHighMotionBurstRatio(from startMs: Int64, to endMs: Int64) -> Double? {
+        let acmWindow = rawAcmMotionSamples.filter { $0.timestampMs >= startMs && $0.timestampMs <= endMs }
+        if !acmWindow.isEmpty {
+            let highCount = acmWindow.filter { $0.intensity > 0.30 }.count
+            return Double(highCount) / Double(acmWindow.count)
+        }
+        let periodWindow = rawPeriodMotionSamples.filter { $0.timestampMs >= startMs && $0.timestampMs <= endMs }
+        if !periodWindow.isEmpty {
+            let highCount = periodWindow.filter { $0.intensity > 0.30 }.count
+            return Double(highCount) / Double(periodWindow.count)
+        }
+        return nil
     }
 
     private func recordNocturnalRespiratoryRate(timestampMs: Int64, brpm: Double) {
@@ -1583,8 +1773,10 @@ public actor SyncCoordinator {
                 mergedEnd = max(mergedEnd, existing.endTime)
             }
 
-            // Fetch all biometric_samples across the merged nocturnal window
-            let existingSamples = try await database.fetchBiometrics(from: mergedStart, to: max(mergedStart, mergedEnd - 1))
+            // Fetch all biometric_samples across the merged nocturnal window (prefer non-0x80 nocturnal rows when present)
+            let allWindowSamples = try await database.fetchBiometrics(from: mergedStart, to: max(mergedStart, mergedEnd - 1))
+            let nonIbiSamples = allWindowSamples.filter { $0.source != "ibi_0x80" }
+            let existingSamples = !nonIbiSamples.isEmpty ? nonIbiSamples : allWindowSamples
 
             // Build per-5-min bin aggregates & update persisted biometric_samples where real 0x72/0x6A motion arrived
             var binHr: [Int64: (sum: Double, count: Int)] = [:]
@@ -1614,7 +1806,8 @@ public actor SyncCoordinator {
                         heartRateBpm: sample.heartRateBpm,
                         rmssdMs: sample.rmssdMs,
                         motionIntensity: cachedMotion,
-                        ppgSignalQuality: sample.ppgSignalQuality
+                        ppgSignalQuality: sample.ppgSignalQuality,
+                        source: sample.source
                     ))
                 }
             }
@@ -1720,6 +1913,7 @@ public actor SyncCoordinator {
             let sessionId = "\(Self.heuristicSessionPrefix)\(episodeStart)"
 
             let respRate = computeMedianRespiratoryRate(from: episodeStart, to: episodeEnd)
+            let rawMotionRatio = computeRawHighMotionBurstRatio(from: episodeStart, to: episodeEnd)
             let episode = SleepEpisodeRecord(
                 sessionId: sessionId,
                 startTime: episodeStart,
@@ -1735,7 +1929,8 @@ public actor SyncCoordinator {
                 averageRmssd: 0.0,
                 temperatureDeviation: 0.0,
                 sleepStages: stages,
-                averageRespiratoryRate: respRate
+                averageRespiratoryRate: respRate,
+                rawHighMotionBurstRatio: rawMotionRatio
             )
 
             // Remove any obsolete heuristic fragment IDs merged into this session
@@ -1893,7 +2088,8 @@ public actor SyncCoordinator {
             heartRateBpm: heartRateBpm,
             rmssdMs: rmssdMs,
             motionIntensity: 0.0,
-            ppgSignalQuality: signalQuality
+            ppgSignalQuality: signalQuality,
+            source: "ibi_0x80"
         )
     }
 }

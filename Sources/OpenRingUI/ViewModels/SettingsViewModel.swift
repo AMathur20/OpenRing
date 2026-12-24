@@ -946,6 +946,36 @@ public final class SettingsViewModel: ObservableObject {
         }
     }
 
+    /// Generates a read-only Sleep Firmware Audit `.txt` comparing OpenRing computed nights against
+    /// Gen 3 firmware summaries (`0x49`/`0x4C`/`0x4F`/`0x58`/`0x76`) and raw 30-second `0x5A` bursts.
+    @discardableResult
+    public func exportSleepFirmwareAuditToText() async -> String {
+        isExporting = true
+        defer { isExporting = false }
+
+        do {
+            let report = try await SleepFirmwareAuditBuilder.generateReport(from: database)
+            await finalizeExport(
+                content: report.formattedText,
+                filename: "openring-sleep-audit.txt",
+                format: "TXT",
+                title: "Sleep Firmware Audit"
+            )
+            self.showingExportSheet = true
+            await diagnosticLogger.log(
+                .database,
+                level: .info,
+                "Generated Sleep Firmware Audit (nights=\(report.nightCount), firmwareSummaries=\(report.firmwareSummaryCount), bursts0x5A=\(report.rawPhaseBurstCount))"
+            )
+            return report.formattedText
+        } catch {
+            let message = "Failed to generate sleep firmware audit: \(error.localizedDescription)"
+            await diagnosticLogger.log(.database, level: .error, message)
+            presentAlert(message)
+            return ""
+        }
+    }
+
     private func finalizeExport(content: String, filename: String, format: String, title: String) async {
         self.exportedDataString = content
         self.exportFormat = format

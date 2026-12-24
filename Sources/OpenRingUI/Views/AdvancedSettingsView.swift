@@ -161,6 +161,34 @@ public struct AdvancedSettingsView: View {
                             .foregroundColor(.secondary)
                     }
                 }
+
+                Button {
+                    Task {
+                        await viewModel.exportSleepFirmwareAuditToText()
+                    }
+                } label: {
+                    HStack {
+                        Image(systemName: "bed.double")
+                            .foregroundColor(Theme.nominal)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Export Sleep Firmware Audit (.txt)")
+                                .foregroundColor(.primary)
+                            Text("Compare OpenRing scores vs. Gen 3 firmware 0x49/0x4C/0x58 & raw 30s 0x5A")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        if viewModel.isExporting {
+                            ProgressView()
+                                .scaleEffect(0.75)
+                        } else {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+                .disabled(viewModel.isExporting)
             }
 
             // Section 4: Sync Maintenance

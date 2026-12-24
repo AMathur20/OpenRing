@@ -327,18 +327,49 @@ struct EventDecoderTests {
         #expect(p4E == .sleepPhases(stages: [.deep, .light, .rem, .awake]))
     }
 
-    @Test("Decode Sleep Summary 4 Contributors (Tag 0x58) from real Gen 3 fw 2.10.4 capture")
-    func testDecodeSleepSummaryContributors0x58() {
-        // Real captured 0x58: 49 60 63 4c 56 47 47 -> [73, 96, 99, 76, 86, 71, 71]
+    @Test("Decode Sleep Summary 4 Contributors (Tag 0x58) and verify DEC-030 Gen 3 firmware parity across all 5 real audit nights")
+    func testDecodeSleepSummaryContributors0x58() throws {
+        // Real captured 0x58 (Dec 19): 49 60 63 4c 56 47 47 -> [73, 96, 99, 76, 86, 71, 71]
         let prefixed = Data([0xDE, 0xAD, 0x49, 0x60, 0x63, 0x4C, 0x56, 0x47, 0x47])
         let slice = prefixed[2...]
         #expect(slice.startIndex == 2)
 
         let (name, payload) = RingEvent.decodeEventBody(tag: 0x58, body: slice)
         #expect(name == "sleep_summary_4")
-        #expect(payload == .sleepSummaryContributors(SleepSummaryContributors(
-            rawScores: [73, 96, 99, 76, 86, 71, 71]
-        )))
+        let decoded = SleepSummaryContributors(rawScores: [73, 96, 99, 76, 86, 71, 71])
+        #expect(payload == .sleepSummaryContributors(decoded))
+        #expect(decoded.totalSleepScore == 73)
+        #expect(decoded.deepSleepScore == 96)
+        #expect(decoded.remSleepScore == 99)
+        #expect(decoded.efficiencyScore == 76)
+        #expect(decoded.latencyScore == 86)
+        #expect(decoded.restfulnessScore == 71)
+        #expect(decoded.timingScore == 71)
+
+        // All 5 real openring-sleep-audit.txt 0x58 vectors match 0x4C firmwareSleepScore (79, 75, 72, 63, 76)
+        let auditNights: [(raw: [UInt8], expectedFirmwareScore: Int)] = [
+            ([73, 96, 99, 76, 86, 71, 71], 79), // Dec 19
+            ([79, 59, 96, 79, 78, 71, 54], 75), // Dec 20
+            ([69, 89, 84, 60, 48, 83, 70], 72), // Dec 21
+            ([53, 95, 87, 74, 13, 73, 65], 63), // Dec 22
+            ([66, 96, 96, 83, 83, 85, 47], 76)  // Dec 23
+        ]
+        for night in auditNights {
+            let summary = SleepSummaryContributors(rawScores: night.raw)
+            let contributors = try #require(summary.toSleepContributors())
+            #expect(contributors.totalSleep == Int(night.raw[0]))
+            #expect(contributors.deepSleep == Int(night.raw[1]))
+            #expect(contributors.remSleep == Int(night.raw[2]))
+            #expect(contributors.efficiency == Int(night.raw[3]))
+            #expect(contributors.latency == Int(night.raw[4]))
+            #expect(contributors.restfulness == Int(night.raw[5]))
+            #expect(contributors.timing == Int(night.raw[6]))
+            #expect(contributors.compositeScore == night.expectedFirmwareScore)
+        }
+
+        // All-zero vector or wrong length returns nil from toSleepContributors()
+        #expect(SleepSummaryContributors(rawScores: [0, 0, 0, 0, 0, 0, 0]).toSleepContributors() == nil)
+        #expect(SleepSummaryContributors(rawScores: [73, 96, 99]).toSleepContributors() == nil)
 
         // Short (< 7B) payload falls back cleanly to .raw
         let shortBody = Data([0x49, 0x60, 0x63])
@@ -376,14 +407,16 @@ struct EventDecoderTests {
 
         let (name, payload) = RingEvent.decodeEventBody(tag: 0x4C, body: slice)
         #expect(name == "sleep_summary_2")
-        #expect(payload == .sleepSummary2(SleepSummary2(
+        let expected = SleepSummary2(
             stageEpochs30s: [112, 275, 330, 197],
             totalBedMinutes: 455,
             lowestHeartRateBpm: 60,
             efficiencyScore: 79,
             flags: 9,
             averageRmssdMs: 39
-        )))
+        )
+        #expect(payload == .sleepSummary2(expected))
+        #expect(expected.firmwareSleepScore == 79)
 
         let shortBody = Data([0x70, 0x00, 0x13, 0x01])
         let (nShort, pShort) = RingEvent.decodeEventBody(tag: 0x4C, body: shortBody)

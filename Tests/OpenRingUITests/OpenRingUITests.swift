@@ -90,12 +90,12 @@ struct OpenRingUITests {
         #expect(TemperatureUnit.current == .celsius)
     }
 
-    @Test("OpenRingVersion exposes canonical v0.7 app version, release tag, and GitHub release URL")
+    @Test("OpenRingVersion exposes canonical v0.7.5 app version, release tag, and GitHub release URL")
     func testOpenRingVersionMetadata() {
-        #expect(OpenRingVersion.appVersion == "0.7.0")
-        #expect(OpenRingVersion.releaseTag == "v0.7")
+        #expect(OpenRingVersion.appVersion == "0.7.5")
+        #expect(OpenRingVersion.releaseTag == "v0.7.5")
         #expect(OpenRingVersion.githubRepoURL.absoluteString == "https://github.com/AMathur20/OpenRing")
-        #expect(OpenRingVersion.githubReleaseURL.absoluteString == "https://github.com/AMathur20/OpenRing/releases/tag/v0.7")
+        #expect(OpenRingVersion.githubReleaseURL.absoluteString == "https://github.com/AMathur20/OpenRing/releases/tag/v0.7.5")
     }
 
     @Test("SettingsViewModel observes live LLMInferenceService runtime snapshots without app restart")
@@ -1139,7 +1139,7 @@ struct OpenRingUITests {
 
         let report = vm.formattedRawTagInspectorReport()
         #expect(report.contains("OpenRing Raw Event Tag Inspector Report"))
-        #expect(report.contains("Release Tag: v0.7"))
+        #expect(report.contains("Release Tag: v0.7.5"))
         #expect(report.contains("Ring Firmware: 3.0.1 | Battery: 84%"))
         #expect(report.contains("=== Observed Packet Tags (2) ==="))
         #expect(report.contains("0x80 green_ibi_quality [Recognized] | 2x"))
@@ -1813,5 +1813,118 @@ struct OpenRingUITests {
         await vm.refreshDailyActivity(forDate: "2026-06-28", stepGoal: 10_000)
         #expect(vm.dailyActivitySummary?.stepGoal == 10_000)
         #expect(vm.trendActivitySummaries.allSatisfy { $0.stepGoal == 10_000 })
+    }
+
+    @Test("SettingsViewModel.exportSleepFirmwareAuditToText writes openring-sleep-audit.txt and populates export preview")
+    @MainActor
+    func testSettingsExportSleepFirmwareAuditToText() async throws {
+        let logger = DiagnosticLogger(capacity: 50)
+        let db = try DatabaseService(inMemory: true, logger: logger)
+        let vm = SettingsViewModel(database: db, keyStore: InMemoryAuthKeyStore(), diagnosticLogger: logger)
+
+        let targetDate = "2026-06-29"
+        let wakeMs = try wakeTimestampMs(forDate: targetDate, hour: 7, minute: 0)
+        let startMs = wakeMs - 25_200_000 // 7h
+
+        try await db.saveSleepEpisode(SleepEpisodeRecord(
+            sessionId: "sleep_\(startMs)",
+            startTime: startMs,
+            endTime: wakeMs,
+            durationSeconds: 25_200,
+            efficiencyRatio: 0.85,
+            deepSleepSeconds: 3_600,
+            remSleepSeconds: 5_400,
+            lightSleepSeconds: 12_420,
+            awakeSeconds: 3_780,
+            lowestHeartRate: 54,
+            averageHeartRate: 59.0,
+            averageRmssd: 42.0,
+            temperatureDeviation: 0.0,
+            sleepStages: [.light, .deep, .rem, .light]
+        ))
+        try await db.saveDailyEvaluation(DailyEvaluationRecord(
+            evaluationDate: targetDate,
+            readinessScore: 84,
+            sleepScore: 86,
+            rhrBaseline: 53.0,
+            hrvBaseline: 44.0,
+            generatedAt: wakeMs
+        ))
+
+        // Seed 0x42 clock anchor + real captured 0x58 firmware sleep contributors
+        let unixSec = UInt32(wakeMs / 1000)
+        var timeSyncBody = Data()
+        var leUnix = unixSec.littleEndian
+        withUnsafeBytes(of: &leUnix) { timeSyncBody.append(contentsOf: $0) }
+        timeSyncBody.append(contentsOf: [0x00, 0x00, 0x00, 0x00])
+
+        try await db.saveRawPackets([
+            RawIngestionRecord(
+                receivedTimestamp: wakeMs,
+                packetType: 0x42,
+                sequenceId: 1,
+                framePayload: timeSyncBody,
+                ringTimestampDecisec: 500_000
+            ),
+            RawIngestionRecord(
+                receivedTimestamp: wakeMs + 1_000,
+                packetType: 0x58,
+                sequenceId: 2,
+                framePayload: Data([0x49, 0x60, 0x63, 0x4C, 0x56, 0x47, 0x47]),
+                ringTimestampDecisec: 500_010
+            )
+        ])
+
+        let reportText = await vm.exportSleepFirmwareAuditToText()
+        #expect(!reportText.isEmpty)
+        #expect(vm.exportFormat == "TXT")
+        #expect(vm.exportTitle == "Sleep Firmware Audit")
+        #expect(vm.showingExportSheet == true)
+        #expect(!vm.exportPreviewText.isEmpty)
+        #expect(vm.exportPreviewText.contains(targetDate))
+        #expect(reportText.contains("0x58"))
+        #expect(reportText.contains("73"))
+
+        let fileURL = try #require(vm.exportFileURL)
+        #expect(fileURL.lastPathComponent == "openring-sleep-audit.txt")
+        let diskContents = try String(contentsOf: fileURL, encoding: .utf8)
+        #expect(diskContents == reportText)
+    }
+
+    @Test("DateNavigationHeader formats labels, computes selectable calendar range, and snaps gap taps to nearest synced date")
+    func testDateNavigationHeaderMenuLabels() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        let tz = try #require(TimeZone(secondsFromGMT: 0))
+        calendar.timeZone = tz
+
+        let today = try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: 24, hour: 12)))
+
+        #expect(DateNavigationHeader.menuLabel(for: "2026-12-24", today: today, calendar: calendar) == "Dec 24, 2026 · Today")
+        #expect(DateNavigationHeader.menuLabel(for: "2026-12-23", today: today, calendar: calendar) == "Dec 23, 2026 · Yesterday")
+        #expect(DateNavigationHeader.menuLabel(for: "2026-12-22", today: today, calendar: calendar) == "Tue, Dec 22, 2026")
+        #expect(DateNavigationHeader.menuLabel(for: "2026-12-21", today: today, calendar: calendar) == "Mon, Dec 21, 2026")
+        #expect(DateNavigationHeader.menuLabel(for: "not-a-date", today: today, calendar: calendar) == "not-a-date")
+        #expect(DateNavigationHeader.menuLabel(for: "", today: today, calendar: calendar) == "")
+
+        // Graphical mini-calendar bounds & nearest-date resolution
+        let dates = ["2026-12-19", "2026-12-21", "2026-12-24"]
+        let range = DateNavigationHeader.availableDateRange(from: dates, fallbackDate: today, calendar: calendar)
+        #expect(DateNavigationHeader.formatDate(range.lowerBound, calendar: calendar) == "2026-12-19")
+        #expect(DateNavigationHeader.formatDate(range.upperBound, calendar: calendar) == "2026-12-24")
+
+        // Exact hit
+        let exactPick = try #require(DateNavigationHeader.parseDate("2026-12-21", calendar: calendar))
+        #expect(DateNavigationHeader.resolveSelection(for: exactPick, availableDates: dates, calendar: calendar) == "2026-12-21")
+
+        // Gap day closer to Dec 24 (Dec 23 -> 1 day from 24 vs 2 days from 21)
+        let gapCloserLater = try #require(DateNavigationHeader.parseDate("2026-12-23", calendar: calendar))
+        #expect(DateNavigationHeader.resolveSelection(for: gapCloserLater, availableDates: dates, calendar: calendar) == "2026-12-24")
+
+        // Exact midpoint tie (Dec 20 between Dec 19 and Dec 21 -> deterministic earlier date Dec 19)
+        let exactTie = try #require(DateNavigationHeader.parseDate("2026-12-20", calendar: calendar))
+        #expect(DateNavigationHeader.resolveSelection(for: exactTie, availableDates: dates, calendar: calendar) == "2026-12-19")
+
+        // Empty available dates
+        #expect(DateNavigationHeader.resolveSelection(for: exactPick, availableDates: [], calendar: calendar) == nil)
     }
 }

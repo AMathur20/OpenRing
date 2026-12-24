@@ -126,11 +126,36 @@ public struct BedtimePeriod: Sendable, Codable, Equatable {
 }
 
 /// 7-byte hardware sleep score contributor vector emitted in `sleep_summary_4` (Tag 0x58).
+/// Verified Gen 3 fw 2.10.4 byte order (DEC-030):
+/// `[0] Total Sleep (35%), [1] Deep (10%), [2] REM (10%), [3] Efficiency (10%), [4] Latency (10%), [5] Restfulness (15%), [6] Timing (10%)`.
 public struct SleepSummaryContributors: Sendable, Codable, Equatable {
     public let rawScores: [UInt8]
 
     public init(rawScores: [UInt8]) {
         self.rawScores = rawScores
+    }
+
+    public var totalSleepScore: Int? { rawScores.count == 7 ? Int(rawScores[0]) : nil }
+    public var deepSleepScore: Int? { rawScores.count == 7 ? Int(rawScores[1]) : nil }
+    public var remSleepScore: Int? { rawScores.count == 7 ? Int(rawScores[2]) : nil }
+    public var efficiencyScore: Int? { rawScores.count == 7 ? Int(rawScores[3]) : nil }
+    public var latencyScore: Int? { rawScores.count == 7 ? Int(rawScores[4]) : nil }
+    public var restfulnessScore: Int? { rawScores.count == 7 ? Int(rawScores[5]) : nil }
+    public var timingScore: Int? { rawScores.count == 7 ? Int(rawScores[6]) : nil }
+
+    /// Converts the 7-byte Gen 3 firmware contributor vector into `SleepContributors` (`DEC-030`).
+    /// Returns `nil` when `rawScores.count != 7` or all bytes are zero.
+    public func toSleepContributors() -> SleepContributors? {
+        guard rawScores.count == 7, rawScores.contains(where: { $0 > 0 }) else { return nil }
+        return SleepContributors(
+            totalSleep: Int(rawScores[0]),
+            efficiency: Int(rawScores[3]),
+            deepSleep: Int(rawScores[1]),
+            remSleep: Int(rawScores[2]),
+            latency: Int(rawScores[4]),
+            timing: Int(rawScores[6]),
+            restfulness: Int(rawScores[5])
+        )
     }
 }
 
@@ -178,6 +203,11 @@ public struct SleepSummary2: Sendable, Codable, Equatable {
         self.efficiencyScore = efficiencyScore
         self.flags = flags
         self.averageRmssdMs = averageRmssdMs
+    }
+
+    /// Overall firmware-computed Sleep Score (byte 11 of `0x4C`, matching the weighted `0x58` composite per DEC-030).
+    public var firmwareSleepScore: UInt8 {
+        efficiencyScore
     }
 }
 

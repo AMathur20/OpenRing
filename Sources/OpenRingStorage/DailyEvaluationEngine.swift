@@ -41,8 +41,12 @@ public actor DailyEvaluationEngine {
         let priorEvaluation = try await database.fetchLatestDailyEvaluation(before: evalDate)
         let existingToday = try await database.fetchDailyEvaluation(for: evalDate)
 
-        // 2. Fetch biometrics and temperatures during the sleep episode window
+        // 2. Fetch biometrics and temperatures during the sleep episode window.
+        //    Isolate nocturnal HRV/period biometrics from daytime/green-PPG 0x80 (`ibi_0x80`) rows (DEC-030)
+        //    so stray 0x80 artifacts cannot drag lowestHR down or dilute nocturnal high-motion ratios.
         let biometrics = try await database.fetchBiometrics(from: episode.startTime, to: episode.endTime)
+        let hrvSamples = biometrics.filter { $0.source != "ibi_0x80" }
+        let nocturnalBiometrics = !hrvSamples.isEmpty ? hrvSamples : biometrics
         let temps = try await database.fetchTemperature(from: episode.startTime, to: episode.endTime)
 
         // 3. Aggregate stillness-gated nocturnal physiological markers (excludes high-motion awake spikes when calm samples exist)
@@ -50,9 +54,9 @@ public actor DailyEvaluationEngine {
         var avgHr = episode.averageHeartRate
         var avgRmssd = episode.averageRmssd
 
-        if !biometrics.isEmpty {
+        if !nocturnalBiometrics.isEmpty {
             let vitals = SignalProcessor.aggregateNocturnalVitals(
-                samples: biometrics.map {
+                samples: nocturnalBiometrics.map {
                     (heartRateBpm: $0.heartRateBpm, rmssdMs: $0.rmssdMs, motionIntensity: $0.motionIntensity)
                 }
             )
@@ -85,7 +89,7 @@ public actor DailyEvaluationEngine {
             updatedTempBaseline = priorTempBaseline
         }
 
-        // 4. Update the sleep episode with correlated biometrics (preserving hardware sleepStages & respiratory rate)
+        // 4. Update the sleep episode with correlated biometrics (preserving hardware stages, resp rate & DEC-030 firmware fields)
         let updatedEpisode = SleepEpisodeRecord(
             sessionId: episode.sessionId,
             startTime: episode.startTime,
@@ -101,7 +105,12 @@ public actor DailyEvaluationEngine {
             averageRmssd: avgRmssd,
             temperatureDeviation: tempDev,
             sleepStages: episode.sleepStages,
-            averageRespiratoryRate: episode.averageRespiratoryRate
+            averageRespiratoryRate: episode.averageRespiratoryRate,
+            firmwareSleepScore: episode.firmwareSleepScore,
+            firmwareContributors: episode.firmwareContributors,
+            rawWakeTransitionsPerHour: episode.rawWakeTransitionsPerHour,
+            rawLatencyMinutes: episode.rawLatencyMinutes,
+            rawHighMotionBurstRatio: episode.rawHighMotionBurstRatio
         )
         try await database.saveSleepEpisode(updatedEpisode)
 
@@ -119,53 +128,66 @@ public actor DailyEvaluationEngine {
             return (existingToday, updatedEpisode)
         }
 
-        // 6. Compute DEC-024 7-factor Sleep Score v2 contributors
+        // 6. Compute DEC-030 / DEC-024 7-factor Sleep Score v2 contributors
+        //    Prefer verified Gen 3 firmware 0x58 contributors + 0x4C Sleep Score when present;
+        //    otherwise compute calibrated DEC-030 fallback using pre-downsampled 30s latency/wake/motion metrics.
         let asleepFromStages = updatedEpisode.deepSleepSeconds + updatedEpisode.remSleepSeconds + updatedEpisode.lightSleepSeconds
         let totalSleepSeconds = asleepFromStages > 0
             ? asleepFromStages
             : max(0, updatedEpisode.durationSeconds - updatedEpisode.awakeSeconds)
 
-        let latencyMinutes: Double?
-        let wakeTransitionsPerHour: Double
-        if let stages = updatedEpisode.sleepStages, !stages.isEmpty {
-            latencyMinutes = SignalProcessor.computeSleepLatencyMinutes(stages: stages, epochSeconds: 300.0)
-            wakeTransitionsPerHour = SignalProcessor.computeWakeTransitionsPerHour(
-                stages: stages,
-                totalSleepSeconds: Double(totalSleepSeconds)
+        let sleepContributors: SleepContributors
+        let sleepScore: Int
+        if let fwContributors = updatedEpisode.firmwareContributors {
+            sleepContributors = fwContributors
+            sleepScore = (updatedEpisode.firmwareSleepScore.flatMap { $0 > 0 ? $0 : nil }) ?? fwContributors.compositeScore
+        } else {
+            let latencyMinutes: Double?
+            let wakeTransitionsPerHour: Double
+            if let stages = updatedEpisode.sleepStages, !stages.isEmpty {
+                latencyMinutes = updatedEpisode.rawLatencyMinutes
+                    ?? SignalProcessor.computeSleepLatencyMinutes(stages: stages, epochSeconds: 300.0)
+                wakeTransitionsPerHour = updatedEpisode.rawWakeTransitionsPerHour
+                    ?? SignalProcessor.computeWakeTransitionsPerHour(
+                        stages: stages,
+                        totalSleepSeconds: Double(totalSleepSeconds)
+                    )
+            } else {
+                latencyMinutes = updatedEpisode.rawLatencyMinutes
+                wakeTransitionsPerHour = updatedEpisode.rawWakeTransitionsPerHour ?? 0.0
+            }
+
+            let midpointLocalHours = SignalProcessor.computeLocalMidpointHours(
+                startMs: updatedEpisode.startTime,
+                endMs: updatedEpisode.endTime,
+                timeZone: timeZone
             )
-        } else {
-            latencyMinutes = nil
-            wakeTransitionsPerHour = 0.0
+
+            let highMotionBurstRatio: Double
+            if let rawMotionRatio = updatedEpisode.rawHighMotionBurstRatio {
+                highMotionBurstRatio = rawMotionRatio
+            } else if !nocturnalBiometrics.isEmpty {
+                let highMotionCount = nocturnalBiometrics.filter { $0.motionIntensity > 0.30 }.count
+                highMotionBurstRatio = Double(highMotionCount) / Double(nocturnalBiometrics.count)
+            } else {
+                highMotionBurstRatio = 0.0
+            }
+
+            sleepContributors = SignalProcessor.computeSleepContributors(
+                totalSleepSeconds: totalSleepSeconds,
+                efficiencyRatio: updatedEpisode.efficiencyRatio,
+                deepSleepSeconds: updatedEpisode.deepSleepSeconds,
+                remSleepSeconds: updatedEpisode.remSleepSeconds,
+                latencyMinutes: latencyMinutes,
+                midpointLocalHours: midpointLocalHours,
+                wakeTransitionsPerHour: wakeTransitionsPerHour,
+                highMotionBurstRatio: highMotionBurstRatio
+            )
+            sleepScore = sleepContributors.compositeScore
         }
-
-        let midpointLocalHours = SignalProcessor.computeLocalMidpointHours(
-            startMs: updatedEpisode.startTime,
-            endMs: updatedEpisode.endTime,
-            timeZone: timeZone
-        )
-
-        let highMotionBurstRatio: Double
-        if !biometrics.isEmpty {
-            let highMotionCount = biometrics.filter { $0.motionIntensity > 0.30 }.count
-            highMotionBurstRatio = Double(highMotionCount) / Double(biometrics.count)
-        } else {
-            highMotionBurstRatio = 0.0
-        }
-
-        let sleepContributors = SignalProcessor.computeSleepContributors(
-            totalSleepSeconds: totalSleepSeconds,
-            efficiencyRatio: updatedEpisode.efficiencyRatio,
-            deepSleepSeconds: updatedEpisode.deepSleepSeconds,
-            remSleepSeconds: updatedEpisode.remSleepSeconds,
-            latencyMinutes: latencyMinutes,
-            midpointLocalHours: midpointLocalHours,
-            wakeTransitionsPerHour: wakeTransitionsPerHour,
-            highMotionBurstRatio: highMotionBurstRatio
-        )
-        let sleepScore = sleepContributors.compositeScore
 
         // 7. Compute Recovery Index (6-Hour Rule) from timestamped nocturnal heart rates
-        let nocturnalHeartRates: [(timestampMs: Int64, bpm: Double)] = biometrics.compactMap { sample in
+        let nocturnalHeartRates: [(timestampMs: Int64, bpm: Double)] = nocturnalBiometrics.compactMap { sample in
             guard sample.heartRateBpm > 0 else { return nil }
             return (timestampMs: sample.timestamp, bpm: sample.heartRateBpm)
         }

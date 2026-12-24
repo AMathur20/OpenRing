@@ -1,10 +1,10 @@
-# OpenRing Roadmap: `v0.7` → `v0.8` / `v0.9` → `v1.0` (and `v2.0` / `v3.0`)
+# OpenRing Roadmap: `v0.7.5` → `v0.8` / `v0.9` → `v1.0` (and `v2.0` / `v3.0`)
 
-This roadmap synthesizes every requirement, bug, architectural gap, and release gate across `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`/`OpenRingApp`, `OpenRing.xcodeproj`, and the project docs ([`Implementation Plan.md`](Implementation%20Plan.md), [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md), [`Decisions Log.md`](Decisions%20Log.md), [`RELEASE_v0.7.md`](releases/RELEASE_v0.7.md), [`RELEASE_v0.6.md`](releases/RELEASE_v0.6.md)).
+This roadmap synthesizes every requirement, bug, architectural gap, and release gate across `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`/`OpenRingApp`, `OpenRing.xcodeproj`, and the project docs ([`Implementation Plan.md`](Implementation%20Plan.md), [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md), [`Decisions Log.md`](Decisions%20Log.md), [`RELEASE_v0.7.5.md`](releases/RELEASE_v0.7.5.md), [`RELEASE_v0.7.md`](releases/RELEASE_v0.7.md), [`RELEASE_v0.6.md`](releases/RELEASE_v0.6.md)).
 
 > [!TIP]
-> **Current Build (`v0.7` / `0.7.0`, build `13` — Ready for Hardware Testing) & Next Up (`v0.8` Workouts → `v0.9` SpO2/Stress/Gen 3 Decoders → `v1.0` Production Sideload Release):**
-> **[`v0.7`](releases/RELEASE_v0.7.md)** (`DEC-029`, built on shipped [`v0.6`](https://github.com/AMathur20/OpenRing/releases/tag/v0.6) `ebcab70`) ships the **Daily Steps Counter**: calibrated Gen 3 `fw 2.10.4` `0x50` (`activity_info` 2-byte active pairs + quiet MET, validated at `7,230` vs. `6,937` iPhone Fitness steps on Dec 23), tightened `0x47` (`motion_event`), and `0x6B` (`motion_period`) decoders; `SignalProcessor` activity zones, distance & ACSM active-calorie estimators; idempotent SQLite `v7_activity_steps` storage (`activity_intervals`) with day-level `activity_0x50` > `motion_0x47` precedence and automatic `rawReprocessVersion = 8` purge-and-rebuild backfill; Recovery AI prompt enrichment with **Yesterday's Activity Load** & non-trivial **Today's Activity So Far**; Readiness [`DailyStepsCard`](../Sources/OpenRingUI/Components/DailyStepsCard.swift) with 24-hour distribution + clipped multi-day steps trend (`barWindowDomain` + compact `k` Y-axis); configurable **Daily Step Goal** (`4,000`–`20,000`, default `8,000`); and **Activity & Steps** CSV/JSON export — with **191 Swift Testing tests across 9 suites (`77/10/47/21/36`)** + **58 `TestRunner` tests** (0 errors, 0 warnings; pending final dual-toolchain & physical iPhone verification before tagging). **Next up:** **`v0.8`** (5th Tab — Workout Tracking via `0x22`) → **`v0.9`** (Remaining Gen 3 `.raw` Decoders, Overnight SpO2 & Daytime Stress) → **`v1.0`** (Production Sideload Release).
+> **Current Release (`v0.7.5` / `0.7.5`, build `14`) & Next Up (`v0.8` Workouts → `v0.9` SpO2/Stress/Gen 3 Decoders → `v1.0` Production Sideload Release):**
+> **[`v0.7.5`](releases/RELEASE_v0.7.5.md)** (`DEC-030`, built on shipped [`v0.7`](releases/RELEASE_v0.7.md) `43d538e`) delivers **Sleep & Readiness Firmware Calibration & UI Polish**: exact Gen 3 Ring Burst `0x58`/`0x4C` Sleep Score & 7-contributor parity (`MAE = 0.17 pts`, 5/5 exact matches `79, 75, 72, 63, 76`), recalibrated morning `Raw Sensors` fallback curves (`MAE = 3.0 pts`, `35/10/10/10/10/15/10` weights), additive SQLite `v8_sleep_firmware_calibration` persisting raw 30-second `0x5A` latency/wake transitions & `0x72`/`0x6A` motion burst ratios, `0x80` nocturnal `lowestHR` isolation (`rawReprocessVersion = 9`), read-only **Sleep Firmware Audit (.txt)** export, reusable graphical mini-calendar [`DateNavigationHeader`](../Sources/OpenRingUI/Components/DateNavigationHeader.swift) across Readiness/Sleep/Recovery, and aligned `+1 day` X-axis padding across all 4 Readiness trend charts — with **199 Swift Testing tests across 9 suites (`78/10/52/21/38`)** + **58 `TestRunner` tests** (0 errors, 0 warnings on Swift `6.1.2` & `6.4.4`). **Next up:** **`v0.8`** (5th Tab — Workout Tracking via `0x22`) → **`v0.9`** (Remaining Gen 3 `.raw` Decoders, Overnight SpO2 & Daytime Stress) → **`v1.0`** (Production Sideload Release).
 
 ---
 
@@ -12,8 +12,9 @@ This roadmap synthesizes every requirement, bug, architectural gap, and release 
 
 ```mermaid
 flowchart LR
-    V06["v0.6 Alignment, AI Memory & UI Polish (ebcab70)"] --> V07["v0.7 Daily Steps Counter (Current — Build 13)"]
-    V07 --> V08["v0.8 5th Tab: Workout Tracking (Next)"]
+    V06["v0.6 Alignment, AI Memory & UI Polish (ebcab70)"] --> V07["v0.7 Daily Steps Counter (43d538e)"]
+    V07 --> V075["v0.7.5 Sleep Calibration & Mini Calendar (Current)"]
+    V075 --> V08["v0.8 5th Tab: Workout Tracking (Next)"]
     V08 --> V09["v0.9 Gen 3 Decoders, SpO2 & Stress"]
     V09 --> V10["v1.0 Production Sideload Release"]
     V10 --> V20["v2.0 Model Updater & Platforms"]
@@ -203,7 +204,7 @@ flowchart LR
 
 - [ ] **Live HR Streaming (`0x22` Feature Mode, `OpenRingCore`):** Implement BLE `0x22` feature-mode activation/teardown to stream real-time heart rate during active workouts with clean disconnect/stop recovery.
 - [ ] **Workout Session Persistence (`OpenRingStorage`):** Persist workout sessions (start/end timestamps, activity type, duration, average/max HR, HR zone breakdown) locally in SQLite WAL with CSV/JSON export support.
-- [ ] **Dedicated 5th Tab UI (`OpenRingUI`):** Add a dedicated **Workouts** 5th tab in `MainTabView` with live HR zone visualization, start/pause/finish session controls, and workout history.
+- [ ] **Dedicated 5th Tab UI (`OpenRingUI`):** Add a dedicated **Workouts** 5th tab in `MainTabView` with live HR zone visualization, start/pause/finish session controls, workout history, and the shared tappable `DateNavigationHeader` date-picker component (matching Readiness, Sleep, and Recovery).
 
 ---
 

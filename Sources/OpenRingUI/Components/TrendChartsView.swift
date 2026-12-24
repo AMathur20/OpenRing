@@ -89,9 +89,10 @@ public struct TrendChartsView: View {
         selectedRange.dateDomain(endingAt: windowEndDate)
     }
 
-    /// Extends the upper bound by 1 day so `BarMark(..., unit: .day)` for the latest day
-    /// sits completely inside the plot area without overlapping trailing Y-axis labels.
-    private var barWindowDomain: ClosedRange<Date> {
+    /// Extends the upper bound by 1 day so `unit: .day` marks (both line/point and bar marks)
+    /// for the latest day sit completely inside the plot area without crowding trailing Y-axis labels,
+    /// keeping exact vertical day-for-day alignment across all 4 trend charts.
+    private var paddedWindowDomain: ClosedRange<Date> {
         let domain = windowDomain
         let extendedUpper = Calendar.current.date(byAdding: .day, value: 1, to: domain.upperBound) ?? domain.upperBound
         return domain.lowerBound...extendedUpper
@@ -235,7 +236,24 @@ public struct TrendChartsView: View {
                 }
             }
             .chartYScale(domain: 0...100)
-            .chartXScale(domain: windowDomain)
+            .chartXScale(domain: paddedWindowDomain)
+            .chartPlotStyle { plotArea in
+                plotArea.clipped()
+            }
+            .chartYAxis {
+                AxisMarks(position: .trailing, values: [0, 25, 50, 75, 100]) { value in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 2]))
+                        .foregroundStyle(Color.secondary.opacity(0.15))
+                    AxisValueLabel {
+                        if let score = value.as(Int.self) {
+                            Text("\(score)")
+                                .font(.caption2)
+                                .monospacedDigit()
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+            }
             .chartXAxis {
                 AxisMarks(values: .stride(by: .day, count: selectedRange.xAxisStrideDays)) { value in
                     AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
@@ -303,7 +321,24 @@ public struct TrendChartsView: View {
                     .symbolSize(26)
                 }
             }
-            .chartXScale(domain: windowDomain)
+            .chartXScale(domain: paddedWindowDomain)
+            .chartPlotStyle { plotArea in
+                plotArea.clipped()
+            }
+            .chartYAxis {
+                AxisMarks(position: .trailing, values: .automatic(desiredCount: 4)) { value in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 2]))
+                        .foregroundStyle(Color.secondary.opacity(0.15))
+                    AxisValueLabel {
+                        if let metric = value.as(Double.self) {
+                            Text("\(Int(round(metric)))")
+                                .font(.caption2)
+                                .monospacedDigit()
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+            }
             .chartXAxis {
                 AxisMarks(values: .stride(by: .day, count: selectedRange.xAxisStrideDays)) { value in
                     AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
@@ -358,7 +393,24 @@ public struct TrendChartsView: View {
                     .symbolSize(26)
                 }
             }
-            .chartXScale(domain: windowDomain)
+            .chartXScale(domain: paddedWindowDomain)
+            .chartPlotStyle { plotArea in
+                plotArea.clipped()
+            }
+            .chartYAxis {
+                AxisMarks(position: .trailing, values: .automatic(desiredCount: 4)) { value in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 2]))
+                        .foregroundStyle(Color.secondary.opacity(0.15))
+                    AxisValueLabel {
+                        if let delta = value.as(Double.self) {
+                            Text(abs(delta) < 0.05 ? "0.0" : String(format: "%+.1f", delta))
+                                .font(.caption2)
+                                .monospacedDigit()
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+            }
             .chartXAxis {
                 AxisMarks(values: .stride(by: .day, count: selectedRange.xAxisStrideDays)) { value in
                     AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
@@ -406,7 +458,7 @@ public struct TrendChartsView: View {
                     .cornerRadius(3)
                 }
             }
-            .chartXScale(domain: barWindowDomain)
+            .chartXScale(domain: paddedWindowDomain)
             .chartPlotStyle { plotArea in
                 plotArea.clipped()
             }

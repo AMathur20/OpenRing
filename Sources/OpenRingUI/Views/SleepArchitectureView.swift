@@ -42,7 +42,17 @@ public struct SleepArchitectureView: View {
                     }
 
                     if viewModel.availableDates.count > 1 {
-                        dateNavigationHeader
+                        DateNavigationHeader(
+                            selectedDateString: viewModel.selectedDateString,
+                            availableDates: viewModel.availableDates,
+                            canSelectPrevious: viewModel.canSelectPreviousDay,
+                            canSelectNext: viewModel.canSelectNextDay,
+                            previousAccessibilityLabel: "Previous sleep night",
+                            nextAccessibilityLabel: "Next sleep night",
+                            onSelectPrevious: { Task { await viewModel.selectPreviousDay() } },
+                            onSelectNext: { Task { await viewModel.selectNextDay() } },
+                            onSelectDate: { date in Task { await viewModel.selectDate(date) } }
+                        )
                     }
 
                     if !viewModel.hasSleepSession {
@@ -110,48 +120,6 @@ public struct SleepArchitectureView: View {
     }
 
     // MARK: - Subviews
-
-    private var dateNavigationHeader: some View {
-        HStack {
-            Button {
-                Task { await viewModel.selectPreviousDay() }
-            } label: {
-                Image(systemName: "chevron.left.circle.fill")
-                    .font(.title3)
-                    .foregroundColor(viewModel.canSelectPreviousDay ? Theme.nominal : .secondary.opacity(0.35))
-            }
-            .disabled(!viewModel.canSelectPreviousDay)
-            .accessibilityLabel("Previous sleep night")
-
-            Spacer()
-
-            HStack(spacing: 6) {
-                Image(systemName: "calendar")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                Text(viewModel.selectedDateString)
-                    .font(.subheadline)
-                    .fontWeight(.semibold)
-                    .foregroundColor(.primary)
-            }
-
-            Spacer()
-
-            Button {
-                Task { await viewModel.selectNextDay() }
-            } label: {
-                Image(systemName: "chevron.right.circle.fill")
-                    .font(.title3)
-                    .foregroundColor(viewModel.canSelectNextDay ? Theme.nominal : .secondary.opacity(0.35))
-            }
-            .disabled(!viewModel.canSelectNextDay)
-            .accessibilityLabel("Next sleep night")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(Theme.secondaryBackground)
-        .cornerRadius(10)
-    }
 
     private var stageBreakdownCard: some View {
         VStack(alignment: .leading, spacing: 14) {

@@ -1,6 +1,6 @@
 # Testing & Verification Guide
 
-OpenRing ships with **191 Swift Testing tests across 5 SwiftPM test targets (9 suites)** plus a **58-test standalone `TestRunner`** — all hermetic, zero-network, and Keychain-isolated (`InMemoryAuthKeyStore`). Every build and test suite compiles and passes with **0 errors and 0 warnings** on **both** Apple Command Line Tools (`Swift 6.1.2` / Xcode 16) and Xcode 27.3 (`Swift 6.4.4`).
+OpenRing ships with **199 Swift Testing tests across 5 SwiftPM test targets (9 suites)** plus a **58-test standalone `TestRunner`** — all hermetic, zero-network, and Keychain-isolated (`InMemoryAuthKeyStore`). Every build and test suite compiles and passes with **0 errors and 0 warnings** on **both** Apple Command Line Tools (`Swift 6.1.2` / Xcode 16) and Xcode 27.3 (`Swift 6.4.4`).
 
 This guide covers automated tests, virtual BLE mock testing (`MockRunner`), local project hygiene verification, and physical iPhone + Oura Ring Gen 3 sideloading & pairing.
 
@@ -14,21 +14,21 @@ This guide covers automated tests, virtual BLE mock testing (`MockRunner`), loca
 
 ---
 
-## Automated Test Suite Overview (`v0.7`)
+## Automated Test Suite Overview (`v0.7.5`)
 
 | Target / Runner | Suites | Tests | Coverage Highlights |
 | :--- | :-: | :-: | :--- |
-| [`OpenRingCoreTests`](../Tests/OpenRingCoreTests) | 5 | **77** | Calibrated `0x50` active-pair (`b >= 50` steps+MET, `9...49` quiet MET, `< 9` header skip; Dec 23 25B walk `1,088` steps / `7.9` peak MET), tightened `0x47` (`motion_event`), `0x6B` (`motion_period`) & `SignalProcessor` activity zones/steps/distance/ACSM calories; percentile+ultradian nocturnal staging & stillness-gated vitals; packet framing, `4096 B` cap & desync recovery, FIFO BLE pump, `0x25`-gated `provisionAuthKey`, `0x0D` charging, AES-128-ECB, `0x5A`+`0x76`, `0x58`, structural `0x49`/`0x4C`/`0x4F`/`0x44`/`0x6F`/`0x70`, `0x6A`/`0x72`/`0x60`/`0x75`, adjacent-pair rMSSD, `DEC-024` |
+| [`OpenRingCoreTests`](../Tests/OpenRingCoreTests) | 5 | **78** | `DEC-030` 5/5 exact `0x58` → `0x4C` firmware Sleep Score parity (`79, 75, 72, 63, 76`) & calibrated 5-night fallback MAE; calibrated `0x50` active-pair (`b >= 50` steps+MET, `9...49` quiet MET, `< 9` header skip; Dec 23 25B walk `1,088` steps / `7.9` peak MET), tightened `0x47`, `0x6B` & `SignalProcessor` activity DSP; percentile+ultradian nocturnal staging & stillness-gated vitals; packet framing, `4096 B` cap & desync recovery, FIFO BLE pump, `0x25`-gated `provisionAuthKey`, `0x0D` charging, AES-128-ECB, `0x5A`+`0x76`, `0x58`, structural `0x49`/`0x4C`/`0x4F`/`0x44`/`0x6F`/`0x70`, `0x6A`/`0x72`/`0x60`/`0x75`, adjacent-pair rMSSD |
 | [`OpenRingMockTests`](../Tests/OpenRingMockTests) | 1 | **10** | MTU-chunked FIFO notifications, odd Gen 3 response opcodes (`0x0D`/`0x09`/`0x11`/`0x13`/`0x25`), today-anchored `0x42` stream, 4-stage packing |
-| [`OpenRingStorageTests`](../Tests/OpenRingStorageTests) | 1 | **47** | SQLite WAL `v1`–`v7_activity_steps` (`activity_intervals`, per-minute & day-level `activity_0x50` > `motion_0x47` precedence, 24h `DailyActivitySummary`, `DatabaseStats.activityCount`, `deleteAllActivityIntervals()` purge + lossless raw backfill `rawReprocessVersion = 8`); `≥ 3h` primary & Ring Burst priority, `< 15m`/all-awake heuristic rejection, cross-restart `0x6A` respiratory rate inheritance, `fetchPreviousDailyEvaluation`, persistent `0x42` clock anchor, `DEC-024` 14d/60d EMA cascade, 30-day query benchmark (`< 1 ms`) |
-| [`OpenRingAITests`](../Tests/OpenRingAITests) | 1 | **21** | Linked with real `llama.xcframework` `b13556`; `PromptBuilder` + `LLMInferenceService` daily activity load injection (Yesterday's Steps & Distance `mi`/`km`, Active Burn kcal + Med/High min, non-trivial Today's Activity `>= 500` steps / `>= 50` kcal); memory-warning interruption notice & `raw_sensors`/`ring_burst` synthesis metadata, `ProcessMemorySampler` & `InferencePerformanceMetrics` live snapshots, `PromptBuilder` `priorEvaluation` pre-night EMA alignment & `v5`/`v6` column preservation, `EdgeModelCatalog`, `ModelDownloadManager` streaming SHA-256, Qwen3 `/no_think`, dynamic Mock fallback |
-| [`OpenRingUITests`](../Tests/OpenRingUITests) | 1 | **36** | `OpenRingVersion` (`0.7.0` / `v0.7`), `DailyStepGoalPreference` & `TemperatureUnit.formatDistance`, `SettingsViewModel` `totalActivityIntervals` & activity CSV/JSON exports, `DashboardViewModel` `dailyActivitySummary` / `trendActivitySummaries` / goal refresh, `TrendChartsView` `+1 day` clipped Steps bar chart (`barWindowDomain`, compact `k` Y-axis), `SleepViewModel.refresh(for:)` date auto-advance, `CoachViewModel` stale Ring Burst banner, Ring Charging, Active Model dropdown, atomic `SleepViewModel`, `TrendRange`, `ScoreTier` |
-| **SwiftPM Total (`swift test`)** | **9** | **191** | **0 errors, 0 warnings** on Swift `6.1.2` & Swift `6.4.4` *(final full-suite run verified ahead of `v0.7` tag)* |
+| [`OpenRingStorageTests`](../Tests/OpenRingStorageTests) | 1 | **52** | SQLite WAL `v1`–`v8_sleep_firmware_calibration` (`SleepFirmwareAuditBuilder`, `0x58`/`0x4C` exact Ring Burst parity, raw 30s `0x5A` wake/latency & `0x72`/`0x6A` motion persistence, `0x80` nocturnal `lowestHR` isolation, `rawReprocessVersion = 9`); `v7_activity_steps` (`activity_intervals`, day-level `activity_0x50` > `motion_0x47`, `deleteAllActivityIntervals()`); `≥ 3h` primary & Ring Burst priority, `< 15m`/all-awake rejection, `0x6A` resp rate inheritance, persistent `0x42` anchor, 30-day query benchmark (`< 1 ms`) |
+| [`OpenRingAITests`](../Tests/OpenRingAITests) | 1 | **21** | Linked with real `llama.xcframework` `b13556`; `PromptBuilder` + `LLMInferenceService` daily activity load injection (`mi`/`km` via `DistanceUnit`, Active Burn, non-trivial Today's Activity); memory-warning interruption notice & `raw_sensors`/`ring_burst` synthesis metadata, `ProcessMemorySampler` & `InferencePerformanceMetrics`, `priorEvaluation` EMA alignment, `EdgeModelCatalog`, `ModelDownloadManager` streaming SHA-256, Qwen3 `/no_think`, dynamic Mock fallback |
+| [`OpenRingUITests`](../Tests/OpenRingUITests) | 1 | **38** | `OpenRingVersion` (`0.7.5` / `v0.7.5`), `DateNavigationHeader` graphical mini-calendar range & nearest-day snapping, `exportSleepFirmwareAuditToText`, `DistanceUnit` (`mi`/`km`) & `DailyStepGoalPreference`, `SettingsViewModel` activity exports, `DashboardViewModel` activity summaries, `TrendChartsView` unified `+1 day` `paddedWindowDomain` across all 4 charts, `SleepViewModel` auto-advance, `CoachViewModel` stale Ring Burst banner, Ring Charging, Active Model dropdown |
+| **SwiftPM Total (`swift test`)** | **9** | **199** | **0 errors, 0 warnings** on Swift `6.1.2` & Swift `6.4.4` |
 | [`TestRunner`](../Tests/TestRunner/main.swift) | 11 sections | **58** | Consolidated end-to-end Swift 6 runner (`expect()`/`fail()`, Qwen3 `/no_think` & `.llama3` prompts, `DEC-024` contributors & `ScoreTier`, `InMemoryAuthKeyStore`) |
 
 ---
 
-## 1. Run SwiftPM Tests (`swift test` — 191 Tests)
+## 1. Run SwiftPM Tests (`swift test` — 199 Tests)
 
 Run the full Swift Testing suite from the repository root:
 

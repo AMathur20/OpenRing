@@ -1,12 +1,12 @@
 # Math Logic
 
-This document details OpenRing's **currently shipped `v0.3.2`–`v0.5` (`DEC-024` / `DEC-026`)** deterministic scoring algorithms and preserves the legacy `v0.3.1.1` (`DEC-016`) formulas for historical comparison.
+This document details OpenRing's **currently shipped (`DEC-024`, `DEC-026`, `DEC-028`, `DEC-030`)** deterministic scoring algorithms and preserves the legacy `v0.3.1.1` (`DEC-016`) formulas for historical comparison.
 
-> **Transparency Note:** Oura's Pulse Blog publishes contributor definitions, optimal physiological ranges, and qualitative score tiers, **not** proprietary internal regression weights. OpenRing therefore implements explicit, auditable, open-source contributor weights and piecewise curves in [`SignalProcessor.swift`](../Sources/OpenRingCore/DSP/SignalProcessor.swift), calibrated against real multi-night Gen 3 (`fw 2.10.4`) hardware telemetry.
+> **Transparency Note:** OpenRing implements explicit, auditable, 100% offline scoring in [`SignalProcessor.swift`](../Sources/OpenRingCore/DSP/SignalProcessor.swift). On finalized Gen 3 **Ring Burst** nights, `DEC-030` reads the ring's own decoded `0x58` (`SleepSummaryContributors`) and `0x4C` (`firmwareSleepScore`) directly for exact hardware parity (`5/5` exact matches, `MAE = 0.17 pts` across a 5-night physical `fw 2.10.4` audit); on morning **Raw Sensors** nights (before Ring Burst arrives), OpenRing runs recalibrated open-source fallback curves (`MAE = 3.0 pts`) backed by un-downsampled 30-second motion/fragmentation metrics.
 
 ---
 
-## 1. Currently Shipped (`v0.3.2` – `v0.5` / `DEC-024` & `DEC-026`)
+## 1. Currently Shipped (`DEC-024` / `DEC-026` / `DEC-028` / `DEC-030`)
 
 ### 1.1 Standard, Clinically Grounded Signal Primitives
 1. **HRV (rMSSD):** Standard time-domain parasympathetic HRV metric (Task Force 1996 / Shaffer & Ginsberg 2017) — root mean square of successive **originally adjacent** normal-to-normal IBI differences (`350...1800 ms` in `SignalProcessor.computeRmssd`, `300...2000 ms` in `0x80` ingestion, with adjacent-beat jump rejection `|diff| <= 300 ms`).
@@ -20,23 +20,33 @@ This document details OpenRing's **currently shipped `v0.3.2`–`v0.5` (`DEC-024
 
 ---
 
-### 1.2 Sleep Score v2: 7 Contributors (`SleepContributors`, $S_{\text{sleep,v2}} \in [0, 100]$)
+### 1.2 Sleep Score v3: Exact Ring Burst Parity & Calibrated 7-Contributor Fallback (`DEC-030`, $S_{\text{sleep}} \in [0, 100]$)
 
-Implemented in `SignalProcessor.computeSleepContributors(...)` ([`SignalProcessor.swift`](../Sources/OpenRingCore/DSP/SignalProcessor.swift)). Each contributor $c_i \in [0, 100]$ is scored independently and combined via transparent open-source weights:
+Implemented in `SignalProcessor.computeSleepContributors(...)` ([`SignalProcessor.swift`](../Sources/OpenRingCore/DSP/SignalProcessor.swift)), [`EventPayloads.swift`](../Sources/OpenRingCore/Decoders/EventPayloads.swift), and [`DailyEvaluationEngine.swift`](../Sources/OpenRingStorage/DailyEvaluationEngine.swift):
 
-$$S_{\text{sleep,v2}} = \text{clamp}_{[0,100]}\!\left(\text{round}\!\left(\sum_{i=1}^{7} w_i \cdot c_i\right)\right), \quad \sum_{i=1}^{7} w_i = 1.00$$
+#### A. Finalized Ring Burst Precedence (`0x58` + `0x4C` — Exact Firmware Parity)
+Validated against a 5-night physical Gen 3 `fw 2.10.4` audit (`2026-12-19`–`2026-12-23`, `openring-sleep-audit.txt`):
+* **`0x58` (`SleepSummaryContributors.toSleepContributors()`):** Maps the ring's 7-byte contributor vector `[c0, c1, c2, c3, c4, c5, c6]` in verified firmware order **`[Total (35%), Deep (10%), REM (10%), Efficiency (10%), Latency (10%), Restfulness (15%), Timing (10%)]`**.
+* **`0x4C` (`SleepSummary2.firmwareSleepScore`, byte 11):** Stores the ring's overall firmware Sleep Score (`79, 75, 72, 63, 76` across the 5 audit nights), matching the weighted `0x58` composite at **`MAE = 0.17 pts`** (`5/5` exact integer matches).
+* When `SleepEpisodeRecord.firmwareContributors` is present on a finalized Ring Burst episode, `DailyEvaluationEngine` adopts `firmwareContributors` and `firmwareSleepScore` (falling back to `firmwareContributors.compositeScore` if `0x4C` is absent).
 
-| # | Contributor | Published Optimal Target | Shipped `v0.3.2` Curve ($c_i \in [0, 100]$) | Signal Source (`fw 2.10.4`) | Weight $w_i$ |
-| :-: | :--- | :--- | :--- | :--- | :-: |
-| 1 | **Total Sleep** | **`7–9 h`** (adults) | `100` for $T_{\text{sleep}} \in [420, 540]\text{ min}$; linear ramp `0 → 100` from `0 → 420 min`; gentle taper above `600 min` down to `80` at `≥ 720 min` | `0x5A` (`Deep + Light + REM`) | `0.30` |
-| 2 | **Efficiency** | **`≥ 85%`** | `100 * clamp(efficiencyRatio / 0.85, 0, 1)` | `0x5A` asleep / `0x76` time in bed | `0.15` |
-| 3 | **Deep Sleep** | **`13–23%`** of total sleep *(blended with duration)* | `60%` ratio score `clamp(deepPct / 0.13, 0, 1)` + `40%` duration floor `clamp(deepMin / 60.0, 0, 1)` (saturates at `100` across `13–23%` & `≥ 60 min`) | `0x5A` (`stage == .deep`) | `0.15` |
-| 4 | **REM Sleep** | **`20–25%`** of total sleep | `100 * clamp(remPct / 0.20, 0, 1)` | `0x5A` (`stage == .rem`) | `0.15` |
-| 5 | **Latency** | **`10–20 min`** *(U-curve)* | `100` for $L \in [10, 20]\text{ min}$; `< 10 min`: linear `60` at `0m` → `100` at `10m` (sleep deprivation crash); `> 20 min`: linear `100` at `20m` → `0` at `≥ 90m`; `85` neutral if `nil` | `computeSleepLatencyMinutes` (`0x76` → first asleep `0x5A` epoch) | `0.08` |
-| 6 | **Timing** | Midpoint **`12:00 AM – 3:00 AM`** | Local midpoint $m \in [0, 24)$: `100` for $m \in [0.0, 3.0]$; `-15 pts/hr` circular distance outside `[0, 3]`, clamped `[0, 100]`; `85` neutral if `nil` | `computeLocalMidpointHours` (`0x76` start/end) | `0.07` |
-| 7 | **Restfulness** | Low wake-ups & quiet sleep | Starts at `100`; deducts `12 pts` per wake transition/hour above `0.5/hr` and `10 pts` per high-motion burst ratio unit, clamped `[0, 100]` | `computeWakeTransitionsPerHour` (`0x5A` + `0x72`/`0x6A` motion) | `0.10` |
+#### B. Calibrated Fallback Curves (`DEC-030` — Morning Raw Sensors / Missing `0x58`)
+When `0x58` has not yet arrived, each contributor $c_i \in [0, 100]$ is computed using `DEC-030` fallback curves calibrated against the 5-night physical audit (`MAE = 3.0 pts`) and combined with the verified firmware weights:
 
-* **Hardware Cross-Check (`0x58` `sleep_summary_4`):** Decoded as `SleepSummaryContributors(rawScores: [UInt8])` in [`EventPayloads.swift`](../Sources/OpenRingCore/Decoders/EventPayloads.swift) / [`RingEvent.swift`](../Sources/OpenRingCore/Decoders/RingEvent.swift) (e.g., `[73, 96, 99, 76, 86, 71, 71]` from real hardware capture) and marked **Recognized** in `RawTagSummary`.
+$$S_{\text{sleep}} = \text{clamp}_{[0,100]}\!\left(\text{round}\!\left(\sum_{i=1}^{7} w_i \cdot c_i\right)\right), \quad \sum_{i=1}^{7} w_i = 1.00$$
+
+| # | Contributor | Calibrated `DEC-030` Fallback Curve ($c_i \in [0, 100]$) | Signal Source (`fw 2.10.4`) | Weight $w_i$ |
+| :-: | :--- | :--- | :--- | :-: |
+| 1 | **Total Sleep** | `0` at $T_{\text{sleep}} \le 110\text{ min}$; linear `(sleepMin - 110) / 4.0` from `110 → 510 min` (`8h 30m`); `100` for `[510, 600] min`; gentle taper above `600 min` down to `80` at `≥ 720 min` | `0x5A` or heuristic (`Deep + Light + REM`) | `0.35` |
+| 2 | **Deep Sleep** | `100 * clamp(deepMin / 80.0, 0, 1)` (`≥ 80 min` → `100`) | `0x5A` / heuristic (`stage == .deep`) | `0.10` |
+| 3 | **REM Sleep** | `100 * clamp(remMin / 110.0, 0, 1)` (`≥ 110 min` → `100`) | `0x5A` / heuristic (`stage == .rem`) | `0.10` |
+| 4 | **Efficiency** | `100 * clamp((efficiencyRatio - 0.50) / 0.44, 0, 1)` (`≤ 50%` → `0`, `≥ 94%` → `100`) | Asleep / Time in Bed | `0.10` |
+| 5 | **Latency** | U-curve: `< 10 min`: `20 + 80 * (L / 10)`; `100` for `[10, 20] min`; `> 20 min`: `max(0, 100 * (1 - (L - 20) / 55))` (`0` at `≥ 75 min`); `75` neutral if `nil` | Raw 30s `rawLatencyMinutes` (`0x5A` pre-downsampling) or 5m fallback | `0.10` |
+| 6 | **Restfulness** | `clamp(100 - 7.5 * max(0, wakesPerHr - 0.5) - 35.0 * max(0, highMotionBurstRatio - 0.05), 0, 100)` | Raw 30s `rawWakeTransitionsPerHour` (`0x5A`) & raw 30s `0x72`/`0x6A` `rawHighMotionBurstRatio` | `0.15` |
+| 7 | **Timing** | Local midpoint $m \in [0, 24)$: `100` for `12:00 AM – 2:15 AM` ($m \in [0.0, 2.25]$); `-22 pts/hr` circular distance `min(m - 2.25, 24 - m)` outside `[0, 2.25]`, clamped `[0, 100]`; `75` neutral if `nil` | `computeLocalMidpointHours` (`0x76` / episode bounds) | `0.10` |
+
+* **Raw 30-Second Fidelity (`v8_sleep_firmware_calibration`):** `SyncCoordinator` computes `rawLatencyMinutes` and `rawWakeTransitionsPerHour` on un-downsampled 30-second `0x5A` arrays *before* 5-minute hypnogram downsampling (preserving brief `0.5–2.5 min` awakenings) and computes `rawHighMotionBurstRatio` directly from raw 30-second `0x72`/`0x6A` frames (`> 0.30`) rather than 5-minute averaged bins.
+* **Nocturnal Vital Isolation (`DEC-030`):** `SyncCoordinator` tags `0x5D` (`"hrv_0x5D"`) vs. daytime/green-PPG `0x80` (`"ibi_0x80"`) in `biometric_samples.source`; `DailyEvaluationEngine` restricts nocturnal RHR, HRV, Recovery Index, and fallback motion calculations to `source != "ibi_0x80"` when `0x5D` rows are present, preventing `0x80` green-PPG spikes from distorting nocturnal lowest HR.
 
 ---
 
@@ -71,7 +81,7 @@ $$\text{BodyBalance} = \begin{cases} 0.65 \cdot c_{\text{Temp}} + 0.35 \cdot c_{
 * **Nocturnal Respiratory Rate (`respiratoryRateScore`, live in `v0.5` via `0x6A` `sleep_period_info`):**
   * `SyncCoordinator` aggregates valid `0x6A` `breathRatePerMin` (`b[4] / 8.0`, filtered to physiological `8.0...28.0 brpm`) medians across each sleep episode's `[startTime, endTime]` window (both live sync and `reprocessStoredRawPackets()`), persisting `sleep_episodes.average_respiratory_rate`.
   * `DailyEvaluationEngine` maintains a 14-day rolling EMA (`daily_evaluations.respiratory_rate_baseline`) and passes both into `SignalProcessor.computeReadinessContributors(nightlyRespiratoryRate:respiratoryRateBaseline:)`: $\lvert \Delta \rvert \le 1.0\text{ brpm} \implies 100$; `-15 pts/brpm` beyond `±1.0 brpm` (gracefully falls back to `BodyBalance = c_Temp` when `0x6A` respiratory rate is absent).
-* **No Direct Step Penalty:** Readiness does not penalize previous-day step counts (Daily Steps Counter is tracked independently for `v2.0` per `DEC-022`).
+* **No Direct Step Penalty:** Readiness does not penalize previous-day step counts (Daily Steps Counter shipped independently in `v0.7` per `DEC-022`/`DEC-029`, while `PromptBuilder` optionally surfaces recent activity load for Recovery coaching).
 
 #### D. Composite Score & Qualitative Tiers (`ScoreTier`)
 $$S_{\text{readiness,v2}} = \text{clamp}_{[0,100]}\!\left(\text{round}\!\left(0.45 \cdot \text{Recovery} + 0.35 \cdot \text{Sleep} + 0.20 \cdot \text{BodyBalance}\right)\right)$$
@@ -83,18 +93,16 @@ $$S_{\text{readiness,v2}} = \text{clamp}_{[0,100]}\!\left(\text{round}\!\left(0.
 | **`60 – 69`** | `.fair` | **Fair** |
 | **`0 – 59`** | `.payAttention` | **Pay Attention** |
 
-#### E. Persistence, Pre-Night Prompt Alignment & Storage Touchpoints (`v4` & `v5`)
-* [`DatabaseService.swift`](../Sources/OpenRingStorage/DatabaseService.swift) (`v4_dec024_scoring_v2` & `v5_respiratory_rate` idempotent migrations) & [`Models.swift`](../Sources/OpenRingStorage/Models.swift) persist `rhr_baseline_60d`, `hrv_baseline_60d`, `sleep_duration_baseline_14d`, `sleep_duration_baseline_60d`, `recovery_index_hours`, `sleep_contributors_json`, `readiness_contributors_json`, `nocturnal_respiratory_rate`, and `respiratory_rate_baseline` on `daily_evaluations` (plus `average_respiratory_rate` on `sleep_episodes`), preserved across AI synthesis writes (`LLMInferenceService`) and automatically backfilled on launch (`org.openring.rawReprocessVersion = 4`).
+#### E. Persistence, Pre-Night Prompt Alignment & Storage Touchpoints (`v4` – `v8`)
+* [`DatabaseService.swift`](../Sources/OpenRingStorage/DatabaseService.swift) (`v4_dec024_scoring_v2`, `v5_respiratory_rate`, `v6_ai_synthesis_metadata`, `v7_activity_steps`, and `v8_sleep_firmware_calibration` idempotent migrations) & [`Models.swift`](../Sources/OpenRingStorage/Models.swift) persist 60-day baselines, contributor JSON, respiratory rate, AI synthesis source metadata, `activity_intervals`, `biometric_samples.source` (`"hrv_0x5D"` / `"ibi_0x80"`), and `sleep_episodes` firmware/raw-30s fields (`firmwareSleepScore`, `firmwareContributorsJson`, `rawWakeTransitionsPerHour`, `rawLatencyMinutes`, `rawHighMotionBurstRatio`), automatically self-healed on launch via `org.openring.rawReprocessVersion = 9`.
 * **Pre-Night EMA Prompt Alignment (`v0.5` / `DEC-026`):** `LLMInferenceService.synthesizeDailyRecovery` fetches `DatabaseService.fetchPreviousDailyEvaluation(before:)` and passes `priorEvaluation` into [`PromptBuilder.swift`](../Sources/OpenRingAI/Prompt/PromptBuilder.swift) so LLM RHR, HRV, and respiratory-rate deltas reflect uncontaminated pre-night 14-day EMAs rather than post-night updated baselines.
 
 ---
 
-### 1.4 Heuristic Sleep Stage Fallback (`DEC-011` / `DEC-022`)
-Used only when post-wake hardware `0x5A`/`0x4B`/`0x4E` hypnograms have not yet arrived (Gen 3 `fw 2.10.4` typically finalizes `0x5A`/`0x76`/`0x58` ~3–4 hours post-wake). Open threshold classifier in [`SignalProcessor.swift`](../Sources/OpenRingCore/DSP/SignalProcessor.swift) using `0x72`/`0x6A` motion (`madTmean / 200.0`) + HR vs. nocturnal median:
-* `motion > 0.30` → **Awake**
-* `HR <= 0.95 × median` & `motion < 0.05` → **Deep**
-* `HR > 1.05 × median` & `motion < 0.15` → **REM**
-* Otherwise → **Light**
+### 1.4 Heuristic Sleep Stage Fallback (`v0.6` `DEC-028`, Replaces Legacy `±5%` Classifier)
+Used only on morning **Raw Sensors** syncs before post-wake hardware `0x5A`/`0x76`/`0x58` Ring Burst arrives (~3–4 hours post-wake). Implemented in `SignalProcessor.classifyNocturnalSleepStages(epochs:)` & `aggregateNocturnalVitals(...)` ([`SignalProcessor.swift`](../Sources/OpenRingCore/DSP/SignalProcessor.swift), inspired by [`Th0rgal/open_oura`](https://github.com/Th0rgal/open_oura) / `ecore`):
+* **Within-Night Percentile & Ultradian Staging:** Replaces the legacy fixed `±5%` HR band (`v0.3.1`–`v0.5.5`) with within-night HR percentiles (`p18/p25/p28/p50/p70/p78/p92`) separated around median nocturnal HR (`p50 ± 0.5 bpm`), circadian first-half Deep / post-onset REM weighting, optional HRV confirmation, and 3-epoch interior temporal smoothing (preserving onset latency and high-motion Awake bursts `motionIntensity > 0.30`).
+* **Stillness-Gated Nocturnal Vitals:** Excludes high-motion awake spikes (`motionIntensity > 0.30`) when computing nocturnal lowest HR and mean rMSSD whenever calm nocturnal `0x5D` samples exist.
 
 ---
 
