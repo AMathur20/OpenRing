@@ -1,0 +1,6 @@
+// Local untracked signing configuration for Xcode sideloading.
+// Copy this file to `Config/LocalSigning.xcconfig` (gitignored) and replace with your Apple Team ID.
+// Optional: override PRODUCT_BUNDLE_IDENTIFIER if your Personal Team requires a unique identifier.
+
+DEVELOPMENT_TEAM = YOUR_APPLE_TEAM_ID
+// PRODUCT_BUNDLE_IDENTIFIER = org.openring.OpenRingApp

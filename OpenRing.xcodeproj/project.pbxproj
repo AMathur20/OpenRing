@@ -3,7 +3,7 @@
 	archiveVersion = 1;
 	classes = {
 	};
-	objectVersion = 56;
+	objectVersion = 60;
 	objects = {
 
 /* Begin PBXBuildFile section */
@@ -13,12 +13,15 @@
 		A1000004 /* OpenRingAI in Frameworks */ = {isa = PBXBuildFile; productRef = C1000003 /* OpenRingAI */; };
 		A1000005 /* OpenRingUI in Frameworks */ = {isa = PBXBuildFile; productRef = C1000004 /* OpenRingUI */; };
 		A1000006 /* libsqlite3.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = B1000002 /* libsqlite3.tbd */; };
+		A1000007 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = B1000005 /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		B1000001 /* OpenRingApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenRingApp.swift; sourceTree = "<group>"; };
 		B1000002 /* libsqlite3.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = libsqlite3.tbd; path = usr/lib/libsqlite3.tbd; sourceTree = SDKROOT; };
 		B1000004 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		B1000005 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		B1000006 /* OpenRing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = OpenRing.xcconfig; path = Config/OpenRing.xcconfig; sourceTree = "<group>"; };
 		P1000001 /* OpenRing.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = OpenRing.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -41,17 +44,19 @@
 		G1000001 = {
 			isa = PBXGroup;
 			children = (
-				G1000002 /* Sources */,
+				B1000006 /* OpenRing.xcconfig */,
+				G1000002 /* Sources/OpenRingApp */,
 				G1000004 /* Frameworks */,
 				G1000005 /* Products */,
 			);
 			sourceTree = "<group>";
 		};
-		G1000002 /* Sources */ = {
+		G1000002 /* Sources/OpenRingApp */ = {
 			isa = PBXGroup;
 			children = (
 				B1000001 /* OpenRingApp.swift */,
 				B1000004 /* Info.plist */,
+				B1000005 /* Assets.xcassets */,
 			);
 			path = Sources/OpenRingApp;
 			sourceTree = "<group>";
@@ -109,7 +114,6 @@
 				TargetAttributes = {
 					T1000001 = {
 						CreatedOnToolsVersion = 16.0;
-						DevelopmentTeam = "";
 						ProvisioningStyle = Automatic;
 					};
 				};
@@ -140,6 +144,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A1000007 /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -269,7 +274,7 @@
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				SDKROOT = iphoneos;
-				SWIFT_COMPILATION_MODE = "wholemodule";
+				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				VALIDATE_PRODUCT = YES;
 			};
@@ -277,10 +282,12 @@
 		};
 		BC100003 /* Debug */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = B1000006 /* OpenRing.xcconfig */;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Sources/OpenRingApp/OpenRing.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
-				DEVELOPMENT_TEAM = "";
+				CURRENT_PROJECT_VERSION = 18;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Sources/OpenRingApp/Info.plist;
@@ -288,7 +295,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.0;
+				MARKETING_VERSION = 1.0.0;
 				PRODUCT_BUNDLE_IDENTIFIER = org.openring.OpenRingApp;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -300,10 +307,12 @@
 		};
 		BC100004 /* Release */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = B1000006 /* OpenRing.xcconfig */;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Sources/OpenRingApp/OpenRing.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
-				DEVELOPMENT_TEAM = "";
+				CURRENT_PROJECT_VERSION = 18;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Sources/OpenRingApp/Info.plist;
@@ -311,7 +320,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.0;
+				MARKETING_VERSION = 1.0.0;
 				PRODUCT_BUNDLE_IDENTIFIER = org.openring.OpenRingApp;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -373,7 +382,6 @@
 			productName = OpenRingUI;
 		};
 /* End XCSwiftPackageProductDependency section */
-
 	};
 	rootObject = PR100001 /* Project object */;
 }

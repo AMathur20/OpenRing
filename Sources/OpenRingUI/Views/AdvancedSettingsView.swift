@@ -306,6 +306,15 @@ public struct AdvancedSettingsView: View {
 
             // Section 4: Sync Maintenance
             Section {
+                HStack {
+                    Text("Background BLE Sync")
+                    Spacer()
+                    Text(viewModel.backgroundSyncSummary)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.trailing)
+                }
+
                 Button {
                     Task { await viewModel.requestFullHistoryResync() }
                 } label: {
@@ -340,6 +349,15 @@ public struct AdvancedSettingsView: View {
                     Text("SQLite 3 (WAL Mode)")
                         .font(.subheadline)
                         .foregroundColor(.secondary)
+                }
+
+                HStack {
+                    Text("Encryption at Rest")
+                    Spacer()
+                    Text(viewModel.databaseProtectionLevel)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.trailing)
                 }
 
                 HStack {
@@ -409,7 +427,7 @@ public struct AdvancedSettingsView: View {
                 HStack {
                     Text("Database Size")
                     Spacer()
-                    Text("\(viewModel.databaseSizeKB) KB")
+                    Text(formattedDatabaseSize(viewModel.databaseSizeKB))
                         .fontWeight(.medium)
                         .foregroundColor(.secondary)
                 }
@@ -459,6 +477,13 @@ public struct AdvancedSettingsView: View {
     }
 
     // MARK: - Data Export Helpers & Sheet
+
+    private func formattedDatabaseSize(_ sizeKB: Int) -> String {
+        if sizeKB >= 1024 {
+            return String(format: "%.1f MB", Double(sizeKB) / 1024.0)
+        }
+        return "\(sizeKB) KB"
+    }
 
     private func exportRowLabel(title: String, icon: String) -> some View {
         HStack {

@@ -9,9 +9,64 @@ import UIKit
 import AppKit
 #endif
 
-/// OpenRing iOS & macOS Application Entry Point (DEC-001, DEC-018).
+#if canImport(UIKit)
+/// Lightweight UIKit AppDelegate bridging CoreBluetooth `willRestoreState` background launches
+/// and bounded `UIBackgroundTaskIdentifier` lifecycles into `OpenRingApp` (`v1.0`, FR-BLE-02).
+@MainActor
+final class OpenRingAppDelegate: NSObject, UIApplicationDelegate {
+    private var activeBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var onExpiration: (@MainActor () -> Void)?
+    private(set) var launchedForBluetoothRestoration: Bool = false
+
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        if let restoredCentralIDs = launchOptions?[.bluetoothCentrals] as? [String],
+           !restoredCentralIDs.isEmpty {
+            launchedForBluetoothRestoration = true
+            DiagnosticLogger.shared.logAsync(
+                .ble,
+                level: .info,
+                "iOS cold-launched app in background for CoreBluetooth restoration: \(restoredCentralIDs.joined(separator: ", "))"
+            )
+            beginBoundedBackgroundSyncTask()
+        }
+        return true
+    }
+
+    func beginBoundedBackgroundSyncTask(onExpiration: (@MainActor () -> Void)? = nil) {
+        if let onExpiration {
+            self.onExpiration = onExpiration
+        }
+        guard activeBackgroundTaskID == .invalid else { return }
+        activeBackgroundTaskID = UIApplication.shared.beginBackgroundTask(
+            withName: "org.openring.ble.backgroundSync"
+        ) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.onExpiration?()
+                self.endBoundedBackgroundSyncTask()
+            }
+        }
+    }
+
+    func endBoundedBackgroundSyncTask() {
+        guard activeBackgroundTaskID != .invalid else { return }
+        let taskID = activeBackgroundTaskID
+        activeBackgroundTaskID = .invalid
+        UIApplication.shared.endBackgroundTask(taskID)
+    }
+}
+#endif
+
+/// OpenRing iOS & macOS Application Entry Point (DEC-001, DEC-018, FR-BLE-02).
 @main
 struct OpenRingApp: App {
+
+    #if canImport(UIKit)
+    @UIApplicationDelegateAdaptor(OpenRingAppDelegate.self) private var appDelegate
+    #endif
 
     private struct CoreSubsystem {
         let database: DatabaseService
@@ -80,11 +135,18 @@ struct OpenRingApp: App {
             )
 
             // 4. Initialize Edge AI Inference Service & On-Device Model Download Manager (Phase 6B: Qwen3 Metal + Mock Fallback)
+            // Start with actual UIApplication foreground state so background CoreBluetooth wakes never load Metal weights (FR-BLE-02).
+            let initialIsForeground: Bool
+            #if canImport(UIKit)
+            initialIsForeground = UIApplication.shared.applicationState == .active
+            #else
+            initialIsForeground = true
+            #endif
             let fallbackBackend = MockInferenceBackend(isLoadedInitially: true)
             let infService = LLMInferenceService(
                 backend: fallbackBackend,
                 database: db,
-                isForeground: true,
+                isForeground: initialIsForeground,
                 logger: logger
             )
             let downloadManager = ModelDownloadManager()
@@ -102,11 +164,14 @@ struct OpenRingApp: App {
             )
             self.databaseInitError = nil
 
-            logger.logAsync(.app, level: .info, "Initialized OpenRing v0.9 (0.9.0) with dynamic Edge AI runtime")
+            logger.logAsync(.app, level: .info, "Initialized OpenRing v1.0 (1.0.0) with dynamic Edge AI runtime (isForeground=\(initialIsForeground))")
 
-            // 5. Connect BLE event stream to SyncCoordinator immediately before BLE events arrive
+            // 5. Connect BLE event stream to SyncCoordinator and start CBCentralManager immediately so
+            // iOS background `willRestoreState` handoffs never wait for SwiftUI `.task` (FR-BLE-02).
             Task {
                 await coordinator.startSync(from: ble.events)
+                await ble.setBackgroundMode(!initialIsForeground)
+                await ble.start(restoreIdentifier: "OpenRingCentralRestoreID")
             }
         } catch {
             self.subsystem = nil
@@ -128,16 +193,47 @@ struct OpenRingApp: App {
                     diagnosticLogger: diagnosticLogger
                 )
                 .task {
+                    // Wire bounded background BLE sync completion & iOS expiration handling (FR-BLE-02)
+                    #if canImport(UIKit)
+                    appDelegate.beginBoundedBackgroundSyncTask { [subsystem] in
+                        Task {
+                            await subsystem.bleEngine.handleBackgroundTaskExpiring()
+                            try? await subsystem.database.checkpointWAL()
+                        }
+                    }
+                    await subsystem.bleEngine.setBackgroundSyncCompletionHandler { [subsystem, diagnosticLogger] telemetry in
+                        // Allow SyncCoordinator debounce/persistence to settle before WAL checkpoint
+                        try? await Task.sleep(for: .milliseconds(350))
+                        try? await subsystem.database.checkpointWAL()
+                        let rssText = ProcessMemorySampler.formattedBytes(
+                            ProcessMemorySampler.currentPhysicalFootprintBytes()
+                        )
+                        await diagnosticLogger.log(
+                            .ble,
+                            level: .info,
+                            "Background BLE sync finalized: outcome=\(telemetry.lastOutcome), events=\(telemetry.lastEventsDrained), ram=\(rssText)"
+                        )
+                        await MainActor.run {
+                            appDelegate.endBoundedBackgroundSyncTask()
+                        }
+                    }
+                    if scenePhase == .active {
+                        appDelegate.endBoundedBackgroundSyncTask()
+                    }
+                    #endif
+
                     // Activate any previously downloaded Qwen3 GGUF model (or fall back seamlessly to MockInferenceBackend)
                     await subsystem.inferenceService.configureActiveModel(
                         descriptor: subsystem.modelDownloadManager.activeModelDescriptor(),
                         fileURL: subsystem.modelDownloadManager.activeModelFileURL()
                     )
-                    // Initialize CBCentralManager on startup so iOS prompts for Bluetooth permission
-                    await subsystem.bleEngine.start()
-                    _ = await subsystem.bleEngine.reconnectLastRing()
-                    await subsystem.inferenceService.setForeground(scenePhase == .active)
-                    if scenePhase == .active {
+                    // Ensure CBCentralManager is started and reconnect last ring when foregrounded
+                    await subsystem.bleEngine.start(restoreIdentifier: "OpenRingCentralRestoreID")
+                    let isActive = (scenePhase == .active)
+                    await subsystem.bleEngine.setBackgroundMode(!isActive)
+                    await subsystem.inferenceService.setForeground(isActive)
+                    if isActive {
+                        _ = await subsystem.bleEngine.reconnectLastRing()
                         Task {
                             _ = await subsystem.inferenceService.preloadModelIfAwaitingOvernightData()
                         }
@@ -157,14 +253,21 @@ struct OpenRingApp: App {
                             level: .info,
                             "ScenePhase changed to \(String(describing: newPhase)) (isForeground=\(isForeground))"
                         )
+                        await subsystem.bleEngine.setBackgroundMode(!isForeground)
                         await subsystem.inferenceService.setForeground(isForeground)
                         if isForeground {
+                            #if canImport(UIKit)
+                            appDelegate.endBoundedBackgroundSyncTask()
+                            #endif
                             _ = await subsystem.bleEngine.reconnectLastRing()
                             if !(await subsystem.inferenceService.isWorkoutActive) {
                                 Task {
                                     _ = await subsystem.inferenceService.preloadModelIfAwaitingOvernightData()
                                 }
                             }
+                        } else {
+                            // Flush WAL on background transition so restored/locked wakes start clean
+                            try? await subsystem.database.checkpointWAL()
                         }
                     }
                 }

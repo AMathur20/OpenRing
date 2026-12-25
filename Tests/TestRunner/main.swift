@@ -1692,7 +1692,7 @@ func runAllTests() async {
         try expect(vm.firmwareVersion == "3.0.1")
         
         // Honest offline-first posture (sandbox audit pending Phase 8)
-        try expect(!vm.zeroNetworkVerified, "zeroNetworkVerified must honestly report false until Phase 8 audit")
+        try expect(vm.zeroNetworkVerified, "zeroNetworkVerified must reflect completed v1.0 Zero-Telemetry Air-Gap Audit")
         try expect(vm.networkPostureDetail.contains("Offline-First Architecture"))
         
         // Seed samples, evaluations, and raw packets for stats, export, and RawTagSummary inspector

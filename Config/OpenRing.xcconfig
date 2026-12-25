@@ -1,0 +1,5 @@
+// Shared OpenRing Xcode target configuration (DEC-021, v1.0).
+// Personal Apple Development signing team overrides live in untracked `Config/LocalSigning.xcconfig`.
+// Copy `Config/LocalSigning.xcconfig.example` -> `Config/LocalSigning.xcconfig` and set `DEVELOPMENT_TEAM`.
+
+#include? "LocalSigning.xcconfig"

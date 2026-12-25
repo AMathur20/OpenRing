@@ -3,7 +3,7 @@ import OpenRingCore
 
 /// Dedicated About OpenRing sub-page navigated from Settings (`v0.7`).
 /// Houses zero-telemetry architecture posture, app version, GitHub release link,
-/// open-source license, credits (`AMathur20`), and the Product Roadmap (`v0.9 – v3.0`).
+/// open-source license, credits (`AMathur20`), and the Product Roadmap (`v1.0 – v3.0`).
 public struct AboutOpenRingView: View {
     @ObservedObject public var viewModel: SettingsViewModel
 
@@ -57,9 +57,9 @@ public struct AboutOpenRingView: View {
                     roadmapView
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Product Roadmap (v0.9 – v3.0)")
+                        Text("Product Roadmap (v1.0 – v3.0)")
                             .foregroundColor(.primary)
-                        Text("Milestones through v1.0, v2.0 & v3.0")
+                        Text("Milestones for v1.0, v2.0 & v3.0")
                             .font(.caption2)
                             .foregroundColor(.secondary)
                     }
@@ -138,9 +138,10 @@ public struct AboutOpenRingView: View {
                 roadmapMilestoneRow(
                     icon: "checkmark.seal.fill",
                     color: Theme.optimal,
-                    title: "v0.9 — Current Release",
+                    title: "v1.0 — Production Sideload Release",
                     badge: "Shipped",
                     items: [
+                        "Production Hardening, Background BLE Sync & Encryption at Rest (v1.0, DEC-034): full CoreBluetooth willRestoreState background BLE sync via OpenRingAppDelegate + bounded 25s UIBackgroundTask incremental drain & WAL checkpoint (keeping Metal GPU weights strictly foreground-only), native Apple hardware AES-256 SQLite Data Protection (SQLITE_OPEN_FILEPROTECTION_COMPLETEUNTILFIRSTUSERAUTHENTICATION + FileProtectionType upgrade matching Keychain AfterFirstUnlock), verified 100,000-sample on-disk WAL scale benchmark (< 250 MB/yr, < 50 ms 30d range queries), automated Zero-Telemetry Biometric Air-Gap & DEC-005/DEC-014 audit, custom 1024×1024 App Icon + obsidian Launch Screen, and clean Config/OpenRing.xcconfig local signing.",
                         "Gen 3 Decoders, Overnight SpO2 & Daytime Stress (v0.9, DEC-033): upgraded multi-sample 0x6F/0x70 SpO2 & 0x77 optical DC decoders, newly decoded 0x6C feature sessions, 0x43/0x45/0x61 ASCII firmware diagnostics, 0x4A PPG amplitude, 0x5C sleep metadata, 0x6D signed sensor blocks (9B/13B), and labeled 0x7E/0x7F Real Steps ML vectors; hardware-verified opt-in Overnight SpO2 Sensing (0x04) toggle in Ring Connection; SQLite v10_spo2_and_stress storage (rawReprocessVersion=10, zero Readiness penalty); non-diagnostic OvernightSpO2Card on Sleep (with Breathing Regularity tiers & 1-tap Ring Features link); stillness-gated 15-min DaytimeStressCard & multi-day Restored vs. Stressed trend chart on Readiness; compact SpO2/Stress Recovery AI context preserving DEC-031 KV cache; and SpO2/Stress CSV & JSON exports.",
                         "5th Tab — Workout Tracking & Hardware-Verified Exercise HR (v0.8, DEC-032): live Gen 3 Exercise HR streaming (2f 03 22 03 02 start / 2f 03 22 03 00 guaranteed LED-off stop, paired 0x73 PPG+ACM FFT peak decoder with motion-artifact & harmonic rejection, 0x74 ACM intensity, 6s cursor-isolated micro-poll & mid-workout reconnect re-arming), SQLite v9_workout_sessions crash-safe 15s WAL checkpointing & relaunch recovery, 5-tab bar (Readiness | Sleep | Workouts | Recovery | Settings) with swipe-safe dropdown activity picker (8 ring-safe types), opt-in Keep Screen Awake toggle, WorkoutDetailSheet timeline & 5-zone breakdown, inline Age + Heart Rate Zones view in Settings (Tanaka Max HR + manual override + 5 standard zones), compact Recovery AI workout context (preserving DEC-031 KV cache & active-workout preload suppression), and Workouts CSV/JSON exports.",
                         "Edge AI Latency Optimization & Step-by-Step Telemetry (v0.7.6, DEC-031): conditional morning launch/sync model preload + system-prompt KV-cache pre-warm (only when today has no overnight data yet, foreground-only with memory-warning & background guards), token-level KV prefix reuse via llama_memory_seq_rm, compact PromptBuilder format + Metal Flash Attention (LLAMA_FLASH_ATTN_TYPE_ENABLED) & n_ctx=1024 (-31% Peak RAM, 2× faster Qwen3-4B synthesis), and 3-step Load/Prefill/Decode telemetry strip with KV hit counter & Warm badge.",
@@ -160,26 +161,10 @@ public struct AboutOpenRingView: View {
 
             Section {
                 roadmapMilestoneRow(
-                    icon: "lock.shield.fill",
-                    color: Theme.strain,
-                    title: "v1.0 — Production Sideload Release",
-                    badge: "Up Next",
-                    items: [
-                        "Background willRestoreState BLE sync (< 30 s execution, 30–60 MB RAM).",
-                        "Native Apple SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN encryption at rest.",
-                        "Dedicated App Icon & Launch Screen, zero-telemetry biometric air-gap audit, and wellness copy review."
-                    ]
-                )
-            } header: {
-                Text("Road to v1.0")
-            }
-
-            Section {
-                roadmapMilestoneRow(
                     icon: "sparkles.rectangle.stack.fill",
                     color: Theme.remSleep,
-                    title: "v2.0 — Future",
-                    badge: "v2.0",
+                    title: "v2.0 — Model Updater & Platforms",
+                    badge: "Up Next",
                     items: [
                         "Opt-in in-app model updater for similar-size (~1.1 GB / ~2.5 GB) model upgrades with pinned SHA-256.",
                         "Custom .gguf model swapping via the iOS Files app.",

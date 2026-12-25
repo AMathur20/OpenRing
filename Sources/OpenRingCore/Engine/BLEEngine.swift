@@ -144,6 +144,47 @@ public struct LiveHeartRateSample: Sendable, Codable, Equatable {
     }
 }
 
+/// Diagnostics snapshot for the most recent CoreBluetooth `willRestoreState` / background sync wake (`v1.0`, FR-BLE-02).
+public struct BackgroundSyncTelemetry: Sendable, Equatable {
+    public let lastWakeDate: Date?
+    public let wakeCount: Int
+    public let lastDurationSeconds: Double?
+    public let lastEventsDrained: Int
+    public let lastOutcome: String
+
+    public init(
+        lastWakeDate: Date? = nil,
+        wakeCount: Int = 0,
+        lastDurationSeconds: Double? = nil,
+        lastEventsDrained: Int = 0,
+        lastOutcome: String = "Idle"
+    ) {
+        self.lastWakeDate = lastWakeDate
+        self.wakeCount = wakeCount
+        self.lastDurationSeconds = lastDurationSeconds
+        self.lastEventsDrained = lastEventsDrained
+        self.lastOutcome = lastOutcome
+    }
+}
+
+/// CoreBluetooth peripheral connection state captured during `willRestoreState` (`v1.0`, FR-BLE-02).
+public enum RestoredPeripheralState: Sendable, Equatable {
+    case connected(hasServices: Bool)
+    case connecting
+    case disconnected
+}
+
+/// Sendable descriptor representing a `CBPeripheral` restored by iOS CoreBluetooth state restoration (`v1.0`, FR-BLE-02).
+public struct RestoredPeripheralDescriptor: Sendable, Equatable {
+    public let identifier: UUID
+    public let state: RestoredPeripheralState
+
+    public init(identifier: UUID, state: RestoredPeripheralState) {
+        self.identifier = identifier
+        self.state = state
+    }
+}
+
 /// Errors thrown by `BLEEngine` control and key management APIs.
 public enum BLEEngineError: Error, Sendable, Equatable, LocalizedError {
     case invalidAuthKeyLength(Int)
@@ -325,6 +366,17 @@ public actor BLEEngine {
     private var pendingFeatureSetContinuation: CheckedContinuation<UInt8, any Error>? = nil
     private var featureSetTimeoutTask: Task<Void, Never>? = nil
 
+    // CoreBluetooth Background State Restoration & Bounded Drain State (v1.0 — FR-BLE-02)
+    public private(set) var isBackgroundMode: Bool = false
+    public private(set) var backgroundSyncTelemetry: BackgroundSyncTelemetry = BackgroundSyncTelemetry()
+    private var pendingRestoredPeripheral: RestoredPeripheralDescriptor? = nil
+    private var isBackgroundSyncSessionActive: Bool = false
+    private var backgroundSyncSessionStartedAt: Date? = nil
+    private var backgroundSyncDeadlineTask: Task<Void, Never>? = nil
+    private var backgroundSyncCompletionHandler: (@Sendable (BackgroundSyncTelemetry) async -> Void)? = nil
+    internal var backgroundSyncDeadlineNanos: UInt64 = 25_000_000_000
+    internal var backgroundMaxPages: Int = 64
+
     private let incomingActionContinuation: AsyncStream<IncomingBLEAction>.Continuation
     private var incomingActionPumpTask: Task<Void, Never>?
 
@@ -467,6 +519,7 @@ public actor BLEEngine {
         pendingWorkoutActivationContinuation?.resume(returning: false)
         pendingWorkoutActivationContinuation = nil
         featureStatusTimeoutTask?.cancel()
+        backgroundSyncDeadlineTask?.cancel()
         pendingFeatureStatusContinuation?.resume(throwing: BLEEngineError.notConnected)
         pendingFeatureStatusContinuation = nil
         pendingFeatureStatusFeature = nil
@@ -494,6 +547,34 @@ public actor BLEEngine {
         guard bridge == nil else { return }
         log(.info, "Starting CBCentralManager (restoreID=\(restoreIdentifier ?? "none"))")
         self.bridge = BLECentralBridge(engine: self, restoreIdentifier: restoreIdentifier)
+    }
+
+    /// Updates whether the host app is currently running in the background (`v1.0`, FR-BLE-02).
+    public func setBackgroundMode(_ inBackground: Bool) {
+        guard isBackgroundMode != inBackground else { return }
+        isBackgroundMode = inBackground
+        log(.info, "BLEEngine execution mode updated: \(inBackground ? "background" : "foreground")")
+    }
+
+    /// Registers an optional async callback fired whenever a bounded background sync session completes or hits its deadline.
+    public func setBackgroundSyncCompletionHandler(
+        _ handler: (@Sendable (BackgroundSyncTelemetry) async -> Void)?
+    ) {
+        self.backgroundSyncCompletionHandler = handler
+    }
+
+    /// Returns the latest `willRestoreState` / background BLE sync telemetry snapshot.
+    public func currentBackgroundSyncTelemetry() -> BackgroundSyncTelemetry {
+        backgroundSyncTelemetry
+    }
+
+    /// Cancels any active background BLE sync session gracefully when iOS fires a background-task expiration warning.
+    public func handleBackgroundTaskExpiring() {
+        guard isBackgroundSyncSessionActive || paginationState.isActive else { return }
+        log(.warning, "iOS background task expiring; cancelling bounded history sync and preserving incremental cursor")
+        let drained = paginationState.totalEventsReceived
+        cancelPagination(reason: "ios_background_expiring")
+        finishBackgroundSyncSession(outcome: "OS Expiration", eventsDrained: drained)
     }
 
     // MARK: - Auth Key Management
@@ -1368,7 +1449,9 @@ public actor BLEEngine {
             if state == .poweredOff || state == .unauthorized || state == .unsupported {
                 updateState(.disconnected)
             }
-            if pendingAutoReconnect, !userInitiatedDisconnect, state == .disconnected, let uuid = lastRingUUID {
+            if pendingRestoredPeripheral != nil {
+                processPendingRestoredPeripheral()
+            } else if pendingAutoReconnect, !userInitiatedDisconnect, state == .disconnected, let uuid = lastRingUUID {
                 pendingAutoReconnect = false
                 log(.info, "Bluetooth powered on; executing queued auto-reconnect for \(uuid.uuidString)")
                 _ = initiateConnect(to: uuid)
@@ -1445,6 +1528,9 @@ public actor BLEEngine {
             log(.warning, "Failed to connect to peripheral")
             updateState(.disconnected)
         }
+        if isBackgroundSyncSessionActive {
+            finishBackgroundSyncSession(outcome: "Connect Failed", eventsDrained: 0)
+        }
     }
 
     internal func handleDisconnected(error: (any Error)?) {
@@ -1487,6 +1573,11 @@ public actor BLEEngine {
             flushPendingWorkoutEhrEvents()
             updateWorkoutStreamState(.reconnecting)
             scheduleWorkoutReconnect()
+        } else if isBackgroundSyncSessionActive {
+            finishBackgroundSyncSession(
+                outcome: "Disconnected",
+                eventsDrained: paginationState.totalEventsReceived
+            )
         }
     }
 
@@ -1976,8 +2067,205 @@ public actor BLEEngine {
               !workoutProbeActive else {
             return
         }
-        log(.info, "Auto-sync on connect: syncing battery, firmware, and incremental history")
-        await syncDataAndTelemetry(includeFirmware: true)
+        if isBackgroundSyncSessionActive || isBackgroundMode {
+            log(.info, "Auto-sync on connect (background): running bounded incremental history drain (maxPages=\(backgroundMaxPages))")
+            requestBatteryStatus()
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled, canWriteToRing, !paginationState.isActive else { return }
+            requestHistorySync(startTimestamp: nil, maxEventsPerPage: 64, maxPages: backgroundMaxPages)
+        } else {
+            log(.info, "Auto-sync on connect: syncing battery, firmware, and incremental history")
+            await syncDataAndTelemetry(includeFirmware: true)
+        }
+    }
+
+    // MARK: - CoreBluetooth Background State Restoration (v1.0 — FR-BLE-02)
+
+    /// Handles peripherals restored by iOS CoreBluetooth `centralManager(_:willRestoreState:)`.
+    internal func handleWillRestoreState(descriptors: [RestoredPeripheralDescriptor]) {
+        guard !descriptors.isEmpty else {
+            log(.info, "CoreBluetooth willRestoreState invoked with 0 peripherals")
+            return
+        }
+        // Prefer an already-connected peripheral, then connecting, then disconnected (preferring lastRingUUID on ties).
+        let chosen = descriptors.min { lhs, rhs in
+            let lRank = restorationPriority(lhs)
+            let rRank = restorationPriority(rhs)
+            if lRank != rRank { return lRank < rRank }
+            let lMatches = (lhs.identifier == lastRingUUID)
+            let rMatches = (rhs.identifier == lastRingUUID)
+            return lMatches && !rMatches
+        }!
+
+        pendingRestoredPeripheral = chosen
+        saveLastRingUUID(chosen.identifier)
+        log(.info, "CoreBluetooth willRestoreState restored \(descriptors.count) peripheral(s); selected=\(chosen.identifier.uuidString) state=\(chosen.state)")
+
+        if isCentralPoweredOn {
+            processPendingRestoredPeripheral()
+        }
+    }
+
+    private func restorationPriority(_ descriptor: RestoredPeripheralDescriptor) -> Int {
+        switch descriptor.state {
+        case .connected: return 0
+        case .connecting: return 1
+        case .disconnected: return 2
+        }
+    }
+
+    private func processPendingRestoredPeripheral() {
+        guard let descriptor = pendingRestoredPeripheral else { return }
+        pendingRestoredPeripheral = nil
+
+        guard !wantsWorkoutStream && !workoutProbeActive else {
+            recordBackgroundTelemetry(durationSeconds: 0, eventsDrained: 0, outcome: "Skipped (Active Stream)")
+            return
+        }
+
+        beginBackgroundSyncSession(reason: "willRestoreState(\(descriptor.state))")
+
+        let livePeripheral = bridge?.storedPeripheral(for: descriptor.identifier)
+        switch descriptor.state {
+        case .connected(let hasServices):
+            if let peripheral = livePeripheral {
+                reattachRestoredConnectedPeripheral(peripheral, hasRestoredServices: hasServices)
+            } else {
+                // Unit-test path without a live CoreBluetooth peripheral instance
+                resetConnectionHandshakeState()
+                updateState(.discoveringServices)
+                log(.info, "Restored connected peripheral \(descriptor.identifier.uuidString) awaiting characteristic readiness")
+            }
+
+        case .connecting:
+            resetConnectionHandshakeState()
+            self.activePeripheral = livePeripheral
+            updateState(.connecting)
+            log(.info, "Restored connecting peripheral \(descriptor.identifier.uuidString); waiting for didConnect")
+
+        case .disconnected:
+            if userInitiatedDisconnect {
+                finishBackgroundSyncSession(outcome: "Skipped (User Disconnected)", eventsDrained: 0)
+            } else {
+                log(.info, "Restored disconnected peripheral \(descriptor.identifier.uuidString); arming pending background reconnect")
+                _ = initiateConnect(to: descriptor.identifier)
+                finishBackgroundSyncSession(outcome: "Pending Reconnect", eventsDrained: 0)
+            }
+        }
+    }
+
+    private func reattachRestoredConnectedPeripheral(_ peripheral: CBPeripheral, hasRestoredServices: Bool) {
+        scanTimeoutTask?.cancel()
+        scanTimeoutTask = nil
+        autoSyncTask?.cancel()
+        autoSyncTask = nil
+        resetConnectionHandshakeState()
+        self.activePeripheral = peripheral
+
+        // Inspect already-restored GATT services/characteristics before forcing rediscovery
+        if hasRestoredServices, let services = peripheral.services, !services.isEmpty {
+            var foundWrite = false
+            var foundNotify = false
+            for service in services {
+                if let chars = service.characteristics, !chars.isEmpty {
+                    for char in chars {
+                        if char.uuid == GATTConstants.writeUUID {
+                            self.writeCharacteristic = char
+                            self.isWriteReady = true
+                            foundWrite = true
+                        } else if char.uuid == GATTConstants.notifyUUID {
+                            self.notifyCharacteristic = char
+                            self.isNotifyReady = true
+                            self.isNotifyEnabled = char.isNotifying
+                            foundNotify = true
+                            if !char.isNotifying {
+                                peripheral.setNotifyValue(true, for: char)
+                            }
+                        } else if char.uuid == GATTConstants.batteryLevelUUID {
+                            self.batteryLevelCharacteristic = char
+                            peripheral.readValue(for: char)
+                        } else if char.uuid == GATTConstants.firmwareRevisionUUID {
+                            self.firmwareRevisionCharacteristic = char
+                        }
+                    }
+                }
+            }
+            if foundWrite && foundNotify {
+                updateState(.discoveringServices)
+                log(.info, "Re-attached restored connected peripheral \(peripheral.identifier.uuidString) with cached GATT characteristics (isNotifying=\(isNotifyEnabled))")
+                beginAuthIfReady()
+                return
+            }
+        }
+
+        updateState(.discoveringServices)
+        log(.info, "Re-attached restored connected peripheral \(peripheral.identifier.uuidString); rediscovering GATT services")
+        peripheral.discoverServices([
+            GATTConstants.serviceUUID,
+            GATTConstants.batteryServiceUUID,
+            GATTConstants.deviceInformationServiceUUID
+        ])
+    }
+
+    private func beginBackgroundSyncSession(reason: String) {
+        backgroundSyncDeadlineTask?.cancel()
+        backgroundSyncDeadlineTask = nil
+        isBackgroundSyncSessionActive = true
+        backgroundSyncSessionStartedAt = Date()
+        let deadlineNanos = backgroundSyncDeadlineNanos
+        log(.info, "Started bounded background BLE sync session (reason=\(reason), deadline=\(String(format: "%.1fs", Double(deadlineNanos) / 1_000_000_000.0)))")
+        backgroundSyncDeadlineTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: deadlineNanos)
+            guard !Task.isCancelled else { return }
+            await self?.handleBackgroundSyncDeadlineReached()
+        }
+    }
+
+    private func handleBackgroundSyncDeadlineReached() {
+        guard isBackgroundSyncSessionActive else { return }
+        let drained = paginationState.totalEventsReceived
+        log(.warning, "Bounded background BLE sync reached deadline (eventsDrained=\(drained)); checkpointing cursor and stopping")
+        if paginationState.isActive {
+            cancelPagination(reason: "background_deadline")
+        }
+        finishBackgroundSyncSession(outcome: "Deadline Reached", eventsDrained: drained)
+    }
+
+    private func finishBackgroundSyncSession(outcome: String, eventsDrained: Int) {
+        guard isBackgroundSyncSessionActive else { return }
+        isBackgroundSyncSessionActive = false
+        backgroundSyncDeadlineTask?.cancel()
+        backgroundSyncDeadlineTask = nil
+        let duration = backgroundSyncSessionStartedAt.map { max(0.0, Date().timeIntervalSince($0)) } ?? 0.0
+        backgroundSyncSessionStartedAt = nil
+        let snapshot = recordBackgroundTelemetry(
+            durationSeconds: duration,
+            eventsDrained: eventsDrained,
+            outcome: outcome
+        )
+        log(.info, "Finished background BLE sync session: outcome=\(outcome), events=\(eventsDrained), duration=\(String(format: "%.2fs", duration))")
+        if let handler = backgroundSyncCompletionHandler {
+            Task {
+                await handler(snapshot)
+            }
+        }
+    }
+
+    @discardableResult
+    private func recordBackgroundTelemetry(
+        durationSeconds: Double,
+        eventsDrained: Int,
+        outcome: String
+    ) -> BackgroundSyncTelemetry {
+        let updated = BackgroundSyncTelemetry(
+            lastWakeDate: Date(),
+            wakeCount: backgroundSyncTelemetry.wakeCount + 1,
+            lastDurationSeconds: durationSeconds,
+            lastEventsDrained: eventsDrained,
+            lastOutcome: outcome
+        )
+        backgroundSyncTelemetry = updated
+        return updated
     }
 
     // MARK: - Live Workout HR Stream Helpers
@@ -2511,6 +2799,9 @@ public actor BLEEngine {
                 level: .info,
                 "History sync completed (pages=\(pages), totalEvents=\(total), lastSyncedTs=\(lastSyncedRingTimestamp), reason=\(reason))"
             )
+            if isBackgroundSyncSessionActive {
+                finishBackgroundSyncSession(outcome: "Completed", eventsDrained: total)
+            }
         }
     }
 
@@ -2931,6 +3222,10 @@ private final class BLECentralBridge: NSObject, CBCentralManagerDelegate, CBPeri
         return Array(discoveredPeripherals.values)
     }
 
+    func storedPeripheral(for identifier: UUID) -> CBPeripheral? {
+        peripheral(for: identifier)
+    }
+
     func startScanning() {
         centralManager.scanForPeripherals(
             withServices: [GATTConstants.serviceUUID],
@@ -2980,11 +3275,37 @@ private final class BLECentralBridge: NSObject, CBCentralManagerDelegate, CBPeri
     }
 
     func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
-        if let peripherals = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] {
-            for peripheral in peripherals {
-                storePeripheral(peripheral)
-                peripheral.delegate = self
+        guard let peripherals = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] else {
+            Task { [weak engine] in
+                await engine?.handleWillRestoreState(descriptors: [])
             }
+            return
+        }
+        var descriptors: [RestoredPeripheralDescriptor] = []
+        descriptors.reserveCapacity(peripherals.count)
+        for peripheral in peripherals {
+            storePeripheral(peripheral)
+            peripheral.delegate = self
+            let restoredState: RestoredPeripheralState
+            switch peripheral.state {
+            case .connected:
+                let hasServices = !(peripheral.services?.isEmpty ?? true)
+                restoredState = .connected(hasServices: hasServices)
+            case .connecting:
+                restoredState = .connecting
+            case .disconnected, .disconnecting:
+                restoredState = .disconnected
+            @unknown default:
+                restoredState = .disconnected
+            }
+            descriptors.append(RestoredPeripheralDescriptor(
+                identifier: peripheral.identifier,
+                state: restoredState
+            ))
+        }
+        let snapshot = descriptors
+        Task { [weak engine] in
+            await engine?.handleWillRestoreState(descriptors: snapshot)
         }
     }
 

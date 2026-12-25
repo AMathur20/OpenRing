@@ -90,12 +90,12 @@ struct OpenRingUITests {
         #expect(TemperatureUnit.current == .celsius)
     }
 
-    @Test("OpenRingVersion exposes canonical v0.9 app version, release tag, and GitHub release URL")
+    @Test("OpenRingVersion exposes canonical v1.0 app version, release tag, and GitHub release URL")
     func testOpenRingVersionMetadata() {
-        #expect(OpenRingVersion.appVersion == "0.9.0")
-        #expect(OpenRingVersion.releaseTag == "v0.9")
+        #expect(OpenRingVersion.appVersion == "1.0.0")
+        #expect(OpenRingVersion.releaseTag == "v1.0")
         #expect(OpenRingVersion.githubRepoURL.absoluteString == "https://github.com/AMathur20/OpenRing")
-        #expect(OpenRingVersion.githubReleaseURL.absoluteString == "https://github.com/AMathur20/OpenRing/releases/tag/v0.9")
+        #expect(OpenRingVersion.githubReleaseURL.absoluteString == "https://github.com/AMathur20/OpenRing/releases/tag/v1.0")
     }
 
     @Test("SettingsViewModel observes live LLMInferenceService runtime snapshots without app restart")
@@ -883,8 +883,8 @@ struct OpenRingUITests {
         #expect(vm.aiIsSimulated == true)
         #expect(vm.aiModelTag == "simulated-mock-v0.1")
         #expect(vm.aiBackendDisplayName.contains("Simulated AI"))
-        #expect(vm.zeroNetworkVerified == false)
-        #expect(vm.networkPostureDetail.contains("Sandbox Audit Pending Phase 8"))
+        #expect(vm.zeroNetworkVerified == true)
+        #expect(vm.networkPostureDetail.contains("Zero-Telemetry Biometric Air-Gap Verified"))
 
         // Raw Event Tag Inspector & raw packet count checks
         #expect(vm.totalRawPackets == 5)
@@ -2441,5 +2441,65 @@ struct OpenRingUITests {
                 #expect(!lowered.contains(term), "Forbidden clinical term '\(term)' found in '\(label)'")
             }
         }
+    }
+
+    @Test("v1.0 Zero-Telemetry Biometric Air-Gap static audit and DEC-014 GPLv3 attribution verification")
+    func testV10ZeroTelemetryBiometricAirGapAndLicenseAudit() throws {
+        // Resolve repository root from this test file's path
+        let testFileURL = URL(fileURLWithPath: #filePath)
+        let repoRoot = testFileURL
+            .deletingLastPathComponent() // OpenRingUITests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // OpenRing
+        let sourcesDir = repoRoot.appendingPathComponent("Sources", isDirectory: true)
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(at: sourcesDir, includingPropertiesForKeys: nil) else {
+            Issue.record("Failed to enumerate Sources directory at \(sourcesDir.path)")
+            return
+        }
+
+        let forbiddenNetworkAPIs = [
+            "URLSession", "NWConnection", "CFNetwork", "NSURLConnection", "WKWebView", "SFSafariViewController"
+        ]
+        var scannedFileCount = 0
+
+        for case let fileURL as URL in enumerator where fileURL.pathExtension == "swift" {
+            scannedFileCount += 1
+            let relativePath = fileURL.path.replacingOccurrences(of: repoRoot.path + "/", with: "")
+            let contents = try String(contentsOf: fileURL, encoding: .utf8)
+
+            // 1. Network APIs are strictly confined to ModelDownloadManager.swift (user-triggered GGUF download only)
+            if relativePath != "Sources/OpenRingAI/Model/ModelDownloadManager.swift" {
+                for api in forbiddenNetworkAPIs {
+                    #expect(!contents.contains(api), "Unauthorized network API '\(api)' found in \(relativePath)")
+                }
+            } else {
+                // ModelDownloadManager must use ephemeral session and NEVER reference biometric storage types
+                #expect(contents.contains("URLSessionConfiguration.ephemeral"))
+                let forbiddenBiometricRefs = [
+                    "BiometricSampleRecord", "SleepEpisodeRecord", "DailyEvaluationRecord",
+                    "WorkoutSessionRecord", "SpO2SampleRecord", "TemperatureTelemetryRecord", "DatabaseService"
+                ]
+                for ref in forbiddenBiometricRefs {
+                    #expect(!contents.contains(ref), "ModelDownloadManager must never reference biometric type '\(ref)'")
+                }
+            }
+
+            // 2. External http(s) URLs are strictly confined to EdgeModelCatalog.swift (pinned HuggingFace weights)
+            //    and Theme.swift (informational GitHub repo/release links).
+            if relativePath != "Sources/OpenRingAI/Model/EdgeModelCatalog.swift"
+                && relativePath != "Sources/OpenRingUI/Theme/Theme.swift"
+            {
+                #expect(!contents.contains("http://"), "Unexpected http:// URL in \(relativePath)")
+                #expect(!contents.contains("https://"), "Unexpected https:// URL in \(relativePath)")
+            }
+        }
+        #expect(scannedFileCount >= 40)
+
+        // 3. Verify DEC-014 GPLv3 + Mobile Store Section 7 Exception in LICENSE
+        let licenseURL = repoRoot.appendingPathComponent("LICENSE")
+        let licenseText = try String(contentsOf: licenseURL, encoding: .utf8)
+        #expect(licenseText.contains("GNU GENERAL PUBLIC LICENSE"))
+        #expect(licenseText.contains("App Store"))
     }
 }

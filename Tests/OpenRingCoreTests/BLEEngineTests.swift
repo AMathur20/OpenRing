@@ -1624,9 +1624,122 @@ struct BLEEngineTests {
             _ = try await pendingTask.value
         }
     }
+
+    @Test("v1.0 willRestoreState handles connected/disconnected peripherals, bounded background sync, deadline cutoff, and cursor preservation")
+    func testWillRestoreStateBackgroundSyncAndDeadline() async throws {
+        let logger = DiagnosticLogger(capacity: 100)
+        let engine = BLEEngine(authKey: Data(repeating: 0x33, count: 16), logger: logger, autoSyncOnConnect: true)
+        await engine.setBackgroundMode(true)
+        await engine.setBackgroundTimingForTesting(deadlineNanos: 3_000_000_000, maxPages: 8)
+
+        final class SyncCapture: @unchecked Sendable {
+            private let lock = NSLock()
+            var writtenPackets: [Data] = []
+            var completedTelemetry: [BackgroundSyncTelemetry] = []
+            var connectedUUIDs: [UUID] = []
+
+            func recordWrite(_ data: Data) {
+                lock.lock(); defer { lock.unlock() }
+                writtenPackets.append(data)
+            }
+            func recordCompletion(_ t: BackgroundSyncTelemetry) {
+                lock.lock(); defer { lock.unlock() }
+                completedTelemetry.append(t)
+            }
+            func recordConnect(_ id: UUID) {
+                lock.lock(); defer { lock.unlock() }
+                connectedUUIDs.append(id)
+            }
+            func snapshot() -> ([Data], [BackgroundSyncTelemetry], [UUID]) {
+                lock.lock(); defer { lock.unlock() }
+                return (writtenPackets, completedTelemetry, connectedUUIDs)
+            }
+        }
+        let capture = SyncCapture()
+        await engine.setTestWriteHandler { data in
+            capture.recordWrite(data)
+            if data.first == 0x10 {
+                // Reply with 1 valid 0x80 event (ringTs=4200) + 0x11 completion (bytesLeft=0)
+                let ts: UInt32 = 4200
+                var evBody = withUnsafeBytes(of: ts.littleEndian) { Data($0) }
+                evBody.append(contentsOf: [0x60, 0x05])
+                let evPkt = Packet(tag: 0x80, payload: evBody).encode()
+                let donePkt = Packet(tag: 0x11, payload: Data([0x01, 0x00, 0x00, 0x00, 0x00, 0x00])).encode()
+                Task {
+                    await engine.handleIncomingNotification(data: evPkt)
+                    await engine.handleIncomingNotification(data: donePkt)
+                }
+            }
+        }
+        await engine.setTestConnectHandler { id in
+            capture.recordConnect(id)
+            return true
+        }
+        await engine.setBackgroundSyncCompletionHandler { telemetry in
+            capture.recordCompletion(telemetry)
+        }
+
+        // 1. Restore connected peripheral BEFORE poweredOn -> queued until .poweredOn
+        let ringUUID = UUID()
+        await engine.handleWillRestoreState(descriptors: [
+            RestoredPeripheralDescriptor(identifier: ringUUID, state: .connected(hasServices: true))
+        ])
+        #expect(await engine.lastConnectedRingUUID() == ringUUID)
+
+        // Power on triggers restoration handoff -> simulate GATT readiness -> auth 0x2F/0x2E OK -> bounded background drain
+        await engine.handleCentralStateChange(cbState: .poweredOn, authStatus: .allowedAlways)
+        #expect(await engine.state == .discoveringServices)
+        await engine.simulateCharacteristicReadiness(writeReady: true, notifyReady: true, isNotifying: true)
+        await engine.handleIncomingNotification(data: Packet(tag: 0x2F, payload: Data([0x2E, 0x00])).encode())
+
+        // Wait briefly for 250ms auto-sync + 150ms battery spacing + 0x10 reply
+        try? await Task.sleep(nanoseconds: 650_000_000)
+
+        let bgStats = await engine.currentBackgroundSyncTelemetry()
+        #expect(bgStats.wakeCount == 1)
+        #expect(bgStats.lastOutcome == "Completed")
+        #expect(bgStats.lastEventsDrained == 1)
+        #expect(await engine.lastSyncedTimestamp() == 4200)
+
+        let (_, completions1, _) = capture.snapshot()
+        #expect(completions1.count == 1)
+        #expect(completions1.first?.lastOutcome == "Completed")
+
+        // 2. Bounded deadline cutoff cancels an active stall cleanly and preserves incremental cursor
+        await engine.setTestWriteHandler { data in
+            capture.recordWrite(data)
+            // Intentionally never reply to 0x10 so deadline triggers
+        }
+        await engine.setBackgroundTimingForTesting(deadlineNanos: 120_000_000, maxPages: 8)
+        await engine.handleWillRestoreState(descriptors: [
+            RestoredPeripheralDescriptor(identifier: ringUUID, state: .connecting)
+        ])
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        let deadlineStats = await engine.currentBackgroundSyncTelemetry()
+        #expect(deadlineStats.wakeCount == 2)
+        #expect(deadlineStats.lastOutcome == "Deadline Reached")
+        #expect(await engine.lastSyncedTimestamp() == 4200)
+
+        // 3. Restored disconnected peripheral arms pending reconnect without scanning
+        await engine.setBackgroundTimingForTesting(deadlineNanos: 2_000_000_000, maxPages: 8)
+        await engine.handleWillRestoreState(descriptors: [
+            RestoredPeripheralDescriptor(identifier: ringUUID, state: .disconnected)
+        ])
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let disconnectStats = await engine.currentBackgroundSyncTelemetry()
+        #expect(disconnectStats.wakeCount == 3)
+        #expect(disconnectStats.lastOutcome == "Pending Reconnect")
+        let (_, _, connects) = capture.snapshot()
+        #expect(connects.contains(ringUUID))
+    }
 }
 
 private extension BLEEngine {
+    func setBackgroundTimingForTesting(deadlineNanos: UInt64, maxPages: Int) {
+        self.backgroundSyncDeadlineNanos = deadlineNanos
+        self.backgroundMaxPages = maxPages
+    }
+
     func setFeatureQueryTimingForTesting(timeoutNanos: UInt64, spacingNanos: UInt64) {
         self.featureQueryTimeoutNanos = timeoutNanos
         self.featureQuerySpacingNanos = spacingNanos

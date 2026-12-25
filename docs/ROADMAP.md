@@ -1,10 +1,10 @@
-# OpenRing Roadmap: `v0.9` → `v1.0` (and `v2.0` / `v3.0`)
+# OpenRing Roadmap: `v1.0` → `v2.0` → `v3.0`
 
-This roadmap synthesizes every requirement, bug, architectural gap, and release gate across `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`/`OpenRingApp`, `OpenRing.xcodeproj`, and the project docs ([`Implementation Plan.md`](Implementation%20Plan.md), [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md), [`Decisions Log.md`](Decisions%20Log.md), [`RELEASE_v0.9.md`](releases/RELEASE_v0.9.md), [`RELEASE_v0.8.md`](releases/RELEASE_v0.8.md), [`RELEASE_v0.7.6.md`](releases/RELEASE_v0.7.6.md), [`RELEASE_v0.7.5.md`](releases/RELEASE_v0.7.5.md)).
+This roadmap synthesizes every requirement, bug, architectural gap, and release gate across `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`/`OpenRingApp`, `OpenRing.xcodeproj`, and the project docs ([`Implementation Plan.md`](Implementation%20Plan.md), [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md), [`Decisions Log.md`](Decisions%20Log.md), [`SECURITY_AND_PRIVACY_AUDIT.md`](SECURITY_AND_PRIVACY_AUDIT.md), [`RELEASE_v1.0.md`](releases/RELEASE_v1.0.md), [`RELEASE_v0.9.md`](releases/RELEASE_v0.9.md), [`RELEASE_v0.8.md`](releases/RELEASE_v0.8.md)).
 
 > [!TIP]
-> **Current Release (`v0.9` / `0.9.0`, build `17`) & Next Up (`v1.0` Production Sideload Release):**
-> **[`v0.9`](releases/RELEASE_v0.9.md)** (`DEC-033`, built on shipped [`v0.8`](releases/RELEASE_v0.8.md) `9fef51d`) delivers **Remaining Gen 3 `.raw` Decoders, Overnight SpO2 & Daytime Stress**: upgraded multi-sample `0x6F`/`0x70` SpO2 & `0x77` optical DC decoders, newly decoded `0x6C` feature sessions, `0x43`/`0x45`/`0x61` ASCII diagnostics, `0x4A` PPG amplitude, `0x5C` sleep metadata, `0x6D` signed sensor blocks (9B/13B), and `0x7E`/`0x7F` Real Steps ML feature labeling; hardware-verified opt-in **Overnight SpO2 Sensing (`0x04`)** toggle in Ring Connection; SQLite WAL `v10_spo2_and_stress` persistence (`rawReprocessVersion = 10`, zero `DEC-024` Readiness penalty); non-diagnostic `OvernightSpO2Card` on Sleep; stillness-gated 15-min `DaytimeStressCard` & multi-day **Daytime Stress (`Restored` vs `Stressed`)** chart on Readiness; compact SpO2/Stress Recovery AI context preserving `DEC-031` KV cache; and SpO2/Stress CSV & JSON exports — with **231 Swift Testing tests across 9 suites (`90/12/55/27/47`)** + **58 `TestRunner` tests** (0 errors, 0 warnings on Swift `6.1.2` & `6.4.4`). **Next up:** **`v1.0`** (Production Sideload Release).
+> **Current Release (`v1.0` / `1.0.0`, build `18`) & Next Up (`v2.0` Model Updater & Platforms → `v3.0` Apple Health & Gen 4/5):**
+> **[`v1.0`](releases/RELEASE_v1.0.md)** (`DEC-034`, built on shipped [`v0.9`](releases/RELEASE_v0.9.md) `1fb8db9`) is the **Production Sideload Release**: full CoreBluetooth `willRestoreState` background BLE sync (`OpenRingAppDelegate` + bounded 25 s drain + WAL checkpoint, keeping Metal GPU weights strictly foreground-only), native Apple hardware AES-256 SQLite Data Protection (`SQLITE_OPEN_FILEPROTECTION_COMPLETEUNTILFIRSTUSERAUTHENTICATION` + `FileProtectionType` matching Keychain `AfterFirstUnlock`), automated 100,000-sample on-disk WAL scale benchmark (`< 250 MB/yr`, `< 50 ms` 30d range queries), automated Zero-Telemetry Biometric Air-Gap & `DEC-005`/`DEC-014` audit ([`SECURITY_AND_PRIVACY_AUDIT.md`](SECURITY_AND_PRIVACY_AUDIT.md)), custom `1024×1024` App Icon + `#0D1117` Launch Screen, and clean `Config/OpenRing.xcconfig` local signing — with **234 Swift Testing tests across 9 suites (`91/12/56/27/48`)** + **58 `TestRunner` tests** (0 errors, 0 warnings on Swift `6.1.2` & `6.4.4`) + clean `generic/platform=iOS` build. **Next up:** **`v2.0`** (Opt-in Model Updater, Custom GGUF & Platforms).
 
 ---
 
@@ -12,10 +12,9 @@ This roadmap synthesizes every requirement, bug, architectural gap, and release 
 
 ```mermaid
 flowchart LR
-    V076["v0.7.6 Edge AI Preload & KV Cache (d75b1fe)"] --> V08["v0.8 5th Tab: Workout Tracking (9fef51d)"]
-    V08 --> V09["v0.9 Gen 3 Decoders, SpO2 & Stress (Current)"]
-    V09 --> V10["v1.0 Production Sideload Release (Next)"]
-    V10 --> V20["v2.0 Model Updater & Platforms"]
+    V08["v0.8 5th Tab: Workout Tracking (9fef51d)"] --> V09["v0.9 Gen 3 Decoders, SpO2 & Stress (1fb8db9)"]
+    V09 --> V10["v1.0 Production Sideload Release (Current)"]
+    V10 --> V20["v2.0 Model Updater & Platforms (Next)"]
     V20 --> V30["v3.0 Apple Health & Gen 4/5 Support"]
 ```
 
@@ -214,23 +213,21 @@ flowchart LR
 
 ---
 
-## Phase D — `v1.0` Production Hardening, Background Sync & Sideload Release (PLANNED — NEXT UP)
-*Closes remaining Phase 8 NFR, security, and sideload release gates (`~1–1.5 weeks`).*
+## Phase D — `v1.0` Production Hardening, Background Sync & Sideload Release (COMPLETED — `1.0.0`, build `18`, `DEC-034`)
+*Closes all Phase 8 NFR, security, and open-source sideload release gates (App Store submission metadata deferred to `v2.0`).*
 
-- [ ] **Full `willRestoreState` Background BLE Sync (`P1`, `FR-BLE-02`):**
-  - Complete `centralManager(_:willRestoreState:)` handoff in [`BLEEngine.swift`](../Sources/OpenRingCore/Engine/BLEEngine.swift) to re-attach `activePeripheral`, rediscover characteristics, authenticate, run a bounded `< 30 s` incremental drain using our **non-destructive client-side incremental cursor**, flush SQLite, and stay within `30–60 MB` background RAM.
-  - Measure 24h BLE battery drain (`<= 3%/24h` NFR).
-- [ ] **Native Apple Encryption at Rest & Scale Verification (`P0`, `FR-DAT-01`, `DEC-021`):**
-  - Enable hardware AES-256 encryption at rest via **`SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN`** (`sqlite3_open_v2`) + `FileProtectionType.completeUnlessOpen` on the `openring/` directory in [`DatabaseService.swift`](../Sources/OpenRingStorage/DatabaseService.swift) (zero external deps per `DEC-015`, writable during locked-screen background syncs).
-  - Run the 100,000-sample on-disk WAL benchmark and verify `< 250 MB/yr` growth with raw-log pruning.
-- [ ] **Sideload `v1.0` Packaging, App Icon & Zero-Telemetry Audit (`P0`, `DEC-021`):**
-  - Add `Assets.xcassets` + 1024×1024 **`AppIcon`**, clean `UILaunchScreen`, `$(MARKETING_VERSION)` / `$(CURRENT_PROJECT_VERSION)` in [`Info.plist`](../Sources/OpenRingApp/Info.plist), untracked local `.xcconfig` for `DEVELOPMENT_TEAM`, and iOS Simulator `.xctestplan` / `XCUITest` smoke tests. *(`OpenRing.entitlements` with `com.apple.developer.kernel.increased-memory-limit` was pulled forward and shipped in `v0.6`.)*
-  - Complete biometric zero-egress audit (verifying `URLSession` is strictly confined to the opt-in `.gguf` downloader) and update `networkPostureDetail`.
-  - Review real Llama-3.2 coaching outputs, non-diagnostic wellness disclaimers (`DEC-005`), and GPLv3 attribution (`DEC-014`). *(App Store submission gates — `PrivacyInfo.xcprivacy`, `ITSAppUsesNonExemptEncryption`, App Store 1.4.1 review — are deferred post-`v1.0`.)*
+- [x] **Full `willRestoreState` Background BLE Sync (`P1`, `FR-BLE-02`):**
+  - Completed `OpenRingAppDelegate` + `BLECentralBridge.willRestoreState` → `BLEEngine.handleWillRestoreState` handoff for `.connected`/`.connecting`/`.disconnected` peripherals with bounded 25 s incremental drain, `UIBackgroundTaskIdentifier` expiration handling, WAL checkpointing, foreground-only Metal gating (`30–60 MB` background RAM), and `BackgroundSyncTelemetry` diagnostics in **Advanced Options**.
+- [x] **Native Apple Encryption at Rest & Scale Verification (`P0`, `FR-DAT-01`, `DEC-021`, `DEC-034`):**
+  - Enabled native Apple hardware AES-256 encryption via **`SQLITE_OPEN_FILEPROTECTION_COMPLETEUNTILFIRSTUSERAUTHENTICATION`** + `FileProtectionType.completeUntilFirstUserAuthentication` on `openring/`, `.sqlite`, `-wal`, and `-shm` ([`DatabaseService.swift`](../Sources/OpenRingStorage/DatabaseService.swift)) — matching Keychain `AfterFirstUnlockThisDeviceOnly` for locked-screen background BLE sync reliability.
+  - Verified the automated **100,000-sample on-disk WAL scale benchmark** (`< 250 MB/yr` budget, `< 50 ms` 30-day range queries) in [`DatabaseServiceTests.swift`](../Tests/OpenRingStorageTests/DatabaseServiceTests.swift).
+- [x] **Sideload `v1.0` Packaging, App Icon & Zero-Telemetry Audit (`P0`, `DEC-021`, `DEC-034`):**
+  - Added `Sources/OpenRingApp/Assets.xcassets` (`1024×1024` custom brushed-titanium & emerald-cyan biometric pulse `AppIcon` + `#0D1117` `UILaunchScreen`), switched [`Info.plist`](../Sources/OpenRingApp/Info.plist) to `$(MARKETING_VERSION)` / `$(CURRENT_PROJECT_VERSION)` (`1.0.0` / `18`), and moved personal `DEVELOPMENT_TEAM` into gitignored `Config/LocalSigning.xcconfig` via `Config/OpenRing.xcconfig`.
+  - Completed the biometric zero-egress, `DEC-005` wellness copy, and `DEC-014` GPLv3 audit with automated static verification in [`OpenRingUITests.swift`](../Tests/OpenRingUITests/OpenRingUITests.swift), published [`SECURITY_AND_PRIVACY_AUDIT.md`](SECURITY_AND_PRIVACY_AUDIT.md), and updated `SettingsViewModel.zeroNetworkVerified = true`.
 
 ---
 
-## Phase E — `v2.0` Post-1.0 Roadmap (`DEC-001`, `DEC-004`, `DEC-012`, `DEC-021`, `DEC-027`)
+## Phase E — `v2.0` Post-1.0 Roadmap (PLANNED — NEXT UP, `DEC-001`, `DEC-004`, `DEC-012`, `DEC-021`, `DEC-027`)
 - [ ] **Opt-In Same-Tier Model Updater:** Enhance the in-app `.gguf` downloader to check for and update to a newer similarly-sized model (`~2.5 GB` Standard or `~1.1 GB` Compact tier) when available (opt-in user-triggered, pinned SHA-256, zero biometric egress).
 - [ ] **Custom Model Import:** User-swappable custom GGUF models via iOS Files app (`Gemma-2-2B-IT`, future edge models).
 - [ ] **Distribution & Platforms:** Optional Apple App Store submission (`PrivacyInfo.xcprivacy`, `ITSAppUsesNonExemptEncryption`, App Store 1.4.1 review), iPad adaptive `NavigationSplitView` / macOS companion build, and Android native port.
@@ -248,7 +245,7 @@ flowchart LR
 
 ---
 
-## Locked-In Architectural & Product Decisions (`DEC-021` – `DEC-033` / Amended `DEC-006`)
+## Locked-In Architectural & Product Decisions (`DEC-021` – `DEC-034` / Amended `DEC-006`)
 
 | Area | Locked-In Decision |
 |---|---|
@@ -258,7 +255,7 @@ flowchart LR
 | **Pre-`v1.0` Workouts & Gen 3 Expansion (`v0.8` – `v0.9`, `DEC-027` / `DEC-028` / `DEC-032` / `DEC-033`)** | **Completed (`v0.8` & `v0.9`):** **`v0.8`** 5th Tab — Workout Tracking (`0x22`/`0x73`/`0x74` live Exercise HR, `v9_workout_sessions`, Age + 5 HR Zones), and **`v0.9`** Remaining Gen 3 `.raw` Decoders (`0x43`/`0x45`/`0x4A`/`0x5C`/`0x61`/`0x6C`/`0x6D`/`0x77`, `0x7E`/`0x7F` labeled), Overnight SpO2 (`0x6F`/`0x70`, opt-in `0x04` toggle) & stillness-gated Daytime Stress + multi-day chart. |
 | **`v2.0` Model Updater** | Enhance the in-app downloader in **`v2.0`** to discover and update to a newer similarly-sized model (`~2.5 GB` Standard or `~1.1 GB` Compact tier) when available (opt-in, pinned SHA-256, zero biometric egress). |
 | **Gen 4 & Gen 5 Hardware Support (`v3.0`, `DEC-027`)** | **Planned (`v3.0`, ref. [`Th0rgal/open_oura`](https://github.com/Th0rgal/open_oura) & [`adhikary97/RingScope`](https://github.com/adhikary97/RingScope)):** Clean-room `RingProtocolProfile` adapter for Gen 4 & Gen 5 preserving GPLv3 + App Store Exception (`DEC-014`), verified via unit tests, Gen 4/5 `OuraRingMock` profiles, and community hardware testing before removing the experimental badge. |
-| **SQLite Encryption at Rest** | Native Apple **`SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN`** + `FileProtectionType.completeUnlessOpen` (hardware AES-256, zero external deps per `DEC-015`, background-sync compatible). |
+| **SQLite Encryption at Rest (`v1.0`, `DEC-034`)** | **Implemented (`v1.0`):** Native Apple **`SQLITE_OPEN_FILEPROTECTION_COMPLETEUNTILFIRSTUSERAUTHENTICATION`** + `FileProtectionType.completeUntilFirstUserAuthentication` (hardware AES-256, zero external deps per `DEC-015`, matches Keychain `AfterFirstUnlockThisDeviceOnly` for locked-screen `willRestoreState` background sync). |
 | **Ring Flash Sync Strategy** | Keep `v0.2`'s **non-destructive client-side incremental cursor** (`UserDefaults` per-page checkpoint + `0x13` reboot guard) in `v1.0`; do not mutate/clear ring flash pointers. |
 | **`v1.0` Distribution & Branding** | Target **open-source Xcode sideload** for `v1.0` (App Store submission deferred post-`v1.0`), **with `Assets.xcassets` + 1024×1024 `AppIcon`**. |
 | **Settings UX** | Decluttered **Tab 4: Settings** (5 top-level rows: `Ring Connection` [`RingConnectionView`], `Edge AI Engine` [`EdgeAIManagerView`], `Temperature Units` [`°F`/`°C`], `About OpenRing` [`AboutOpenRingView`], and `Advanced Options` [`AdvancedSettingsView`]) — **implemented across Phase B – `v0.5.5`**. |

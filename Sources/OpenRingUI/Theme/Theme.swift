@@ -9,10 +9,10 @@ import AppKit
 
 /// Canonical OpenRing app version, release tag, and GitHub links.
 public enum OpenRingVersion: Sendable {
-    public static let appVersion = "0.9.0"
-    public static let releaseTag = "v0.9"
+    public static let appVersion = "1.0.0"
+    public static let releaseTag = "v1.0"
     public static let githubRepoURL = URL(string: "https://github.com/AMathur20/OpenRing")!
-    public static let githubReleaseURL = URL(string: "https://github.com/AMathur20/OpenRing/releases/tag/v0.9")!
+    public static let githubReleaseURL = URL(string: "https://github.com/AMathur20/OpenRing/releases/tag/v1.0")!
 }
 
 /// User-selectable daily step goal preference persisted in `UserDefaults` (DEC-022, v0.7).

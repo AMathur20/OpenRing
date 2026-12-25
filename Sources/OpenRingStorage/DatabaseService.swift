@@ -34,7 +34,21 @@ public actor DatabaseService {
     private nonisolated(unsafe) var db: OpaquePointer?
     private var transactionDepth: Int = 0
     public let databasePath: String
+    public let fileProtectionLevel: String
     public let logger: DiagnosticLogger
+
+    /// Returns the canonical `sqlite3_open_v2` flags, enabling native Apple hardware AES-256 Data Protection
+    /// (`SQLITE_OPEN_FILEPROTECTION_COMPLETEUNTILFIRSTUSERAUTHENTICATION`) for on-disk iOS stores so locked-screen
+    /// `willRestoreState` background BLE syncs work reliably after first unlock (`v1.0`, FR-DAT-01 / DEC-021).
+    public static func sqliteOpenFlags(inMemory: Bool) -> Int32 {
+        var flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
+        #if os(iOS)
+        if !inMemory {
+            flags |= SQLITE_OPEN_FILEPROTECTION_COMPLETEUNTILFIRSTUSERAUTHENTICATION
+        }
+        #endif
+        return flags
+    }
 
     /// Initializes DatabaseService with an in-memory database or persistent file.
     /// - Parameters:
@@ -50,8 +64,17 @@ public actor DatabaseService {
 
         if inMemory {
             self.databasePath = ":memory:"
+            self.fileProtectionLevel = "In-Memory (Ephemeral)"
         } else if let customPath = customPath {
             self.databasePath = customPath
+            let parentURL = URL(fileURLWithPath: customPath).deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: parentURL, withIntermediateDirectories: true)
+            #if os(iOS)
+            Self.applyDirectoryProtection(at: parentURL, logger: logger)
+            self.fileProtectionLevel = "Apple Data Protection (After First Unlock)"
+            #else
+            self.fileProtectionLevel = "macOS FileVault / APFS"
+            #endif
         } else {
             let fileManager = FileManager.default
             let appSupportURL = try fileManager.url(
@@ -62,11 +85,17 @@ public actor DatabaseService {
             ).appendingPathComponent("openring", isDirectory: true)
 
             try fileManager.createDirectory(at: appSupportURL, withIntermediateDirectories: true)
+            #if os(iOS)
+            Self.applyDirectoryProtection(at: appSupportURL, logger: logger)
+            self.fileProtectionLevel = "Apple Data Protection (After First Unlock)"
+            #else
+            self.fileProtectionLevel = "macOS FileVault / APFS"
+            #endif
             self.databasePath = appSupportURL.appendingPathComponent("openring.sqlite").path
         }
 
         var connection: OpaquePointer?
-        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
+        let flags = Self.sqliteOpenFlags(inMemory: inMemory)
         if sqlite3_open_v2(self.databasePath, &connection, flags, nil) != SQLITE_OK {
             let errMsg = connection != nil ? String(cString: sqlite3_errmsg(connection)) : "Unknown"
             sqlite3_close_v2(connection)
@@ -78,7 +107,12 @@ public actor DatabaseService {
         do {
             try Self.configurePragmas(db: connection, logger: logger)
             try Self.runMigrations(db: connection, logger: logger)
-            logger.logAsync(.database, level: .info, "Initialized SQLite database at '\(self.databasePath)'")
+            #if os(iOS)
+            if !inMemory {
+                Self.applyDatabaseFileProtection(databasePath: self.databasePath, logger: logger)
+            }
+            #endif
+            logger.logAsync(.database, level: .info, "Initialized SQLite database at '\(self.databasePath)' (protection=\(self.fileProtectionLevel))")
         } catch {
             sqlite3_close_v2(connection)
             self.db = nil
@@ -86,6 +120,33 @@ public actor DatabaseService {
             throw error
         }
     }
+
+    #if os(iOS)
+    private static func applyDirectoryProtection(at directoryURL: URL, logger: DiagnosticLogger) {
+        do {
+            try FileManager.default.setAttributes(
+                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                ofItemAtPath: directoryURL.path
+            )
+        } catch {
+            logger.logAsync(.database, level: .warning, "Failed to apply iOS Data Protection to '\(directoryURL.path)': \(error.localizedDescription)")
+        }
+    }
+
+    private static func applyDatabaseFileProtection(databasePath: String, logger: DiagnosticLogger) {
+        let fm = FileManager.default
+        for path in [databasePath, "\(databasePath)-wal", "\(databasePath)-shm"] where fm.fileExists(atPath: path) {
+            do {
+                try fm.setAttributes(
+                    [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                    ofItemAtPath: path
+                )
+            } catch {
+                logger.logAsync(.database, level: .warning, "Failed to apply iOS Data Protection to '\(path)': \(error.localizedDescription)")
+            }
+        }
+    }
+    #endif
 
     deinit {
         if let db = db {
@@ -2632,6 +2693,7 @@ public actor DatabaseService {
         public let workoutCount: Int
         public let spo2Count: Int
         public let sizeKB: Int
+        public let protectionLevel: String
 
         public init(
             biometricCount: Int,
@@ -2642,7 +2704,8 @@ public actor DatabaseService {
             activityCount: Int = 0,
             workoutCount: Int = 0,
             spo2Count: Int = 0,
-            sizeKB: Int
+            sizeKB: Int,
+            protectionLevel: String = ""
         ) {
             self.biometricCount = biometricCount
             self.temperatureCount = temperatureCount
@@ -2653,6 +2716,7 @@ public actor DatabaseService {
             self.workoutCount = workoutCount
             self.spo2Count = spo2Count
             self.sizeKB = sizeKB
+            self.protectionLevel = protectionLevel
         }
     }
 
@@ -2687,7 +2751,8 @@ public actor DatabaseService {
             activityCount: activities,
             workoutCount: workouts,
             spo2Count: spo2,
-            sizeKB: sizeKB
+            sizeKB: sizeKB,
+            protectionLevel: fileProtectionLevel
         )
     }
 

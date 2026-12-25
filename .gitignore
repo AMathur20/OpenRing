@@ -1,11 +1,13 @@
 # Xcode & Swift
 .build/
+.build-clt/
 DerivedData/
 .swift-version
 .swiftpm/
 *.xcodeproj/xcuserdata/
 *.xcodeproj/project.xcworkspace/
 *.xcworkspace/xcuserdata/
+Config/LocalSigning.xcconfig
 
 # Local Tooling / Installers
 *.pkg

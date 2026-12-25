@@ -76,10 +76,12 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var totalRawPackets: Int = 0
     @Published public var isReprocessingRawData: Bool = false
     @Published public private(set) var databaseSizeKB: Int = 0
+    @Published public private(set) var databaseProtectionLevel: String = "Apple Data Protection"
+    @Published public private(set) var backgroundSyncSummary: String = "Idle (0 wakes)"
     @Published public private(set) var lastDatabaseError: String?
-    @Published public private(set) var zeroNetworkVerified: Bool = false
+    @Published public private(set) var zeroNetworkVerified: Bool = true
     @Published public private(set) var networkPostureHeadline: String = "Zero-Telemetry Biometric Air-Gap"
-    @Published public private(set) var networkPostureDetail: String = "Offline-First Architecture — Zero-Telemetry Biometric Air-Gap (User-Triggered GGUF Download Only; Sandbox Audit Pending Phase 8)"
+    @Published public private(set) var networkPostureDetail: String = "Offline-First Architecture — Zero-Telemetry Biometric Air-Gap Verified (User-Triggered GGUF Download Only)"
 
     // Edge AI Backend Status
     @Published public private(set) var aiModelTag: String = "Unavailable"
@@ -199,11 +201,23 @@ public final class SettingsViewModel: ObservableObject {
             self.totalSpO2Samples = stats.spo2Count
             self.totalRawPackets = stats.rawPacketCount
             self.databaseSizeKB = stats.sizeKB
+            if !stats.protectionLevel.isEmpty {
+                self.databaseProtectionLevel = stats.protectionLevel
+            }
             self.lastDatabaseError = nil
         } catch {
             let message = "Failed to refresh database statistics: \(error.localizedDescription)"
             self.lastDatabaseError = message
             await diagnosticLogger.log(.database, level: .error, message)
+        }
+        if let engine = bleEngine {
+            let bg = await engine.currentBackgroundSyncTelemetry()
+            if bg.wakeCount == 0 {
+                self.backgroundSyncSummary = "Idle (0 wakes)"
+            } else {
+                let dur = bg.lastDurationSeconds.map { String(format: "%.1fs", $0) } ?? "—"
+                self.backgroundSyncSummary = "\(bg.lastOutcome) • \(bg.wakeCount) wake\(bg.wakeCount == 1 ? "" : "s") (\(bg.lastEventsDrained) ev, \(dur))"
+            }
         }
     }
 

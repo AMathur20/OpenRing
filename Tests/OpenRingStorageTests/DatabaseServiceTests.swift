@@ -3863,4 +3863,86 @@ struct DatabaseServiceTests {
         #expect(multiDay[0].dateString == "2026-12-24")
         #expect(multiDay[0].validBucketCount == 2)
     }
+
+    // MARK: - v1.0 Native Apple Encryption at Rest & 100,000-Sample On-Disk WAL Scale Verification
+
+    @Test("v1.0 SQLite open flags, file protection metadata, and 100,000-sample on-disk WAL scale benchmark (< 250 MB/yr, < 50 ms 30d query)")
+    func testV10NativeEncryptionFlagsAnd100kOnDiskWALScaleBenchmark() async throws {
+        // 1. Verify SQLite open flags include native Apple Data Protection on iOS and remain WAL-safe
+        let onDiskFlags = DatabaseService.sqliteOpenFlags(inMemory: false)
+        #expect((onDiskFlags & SQLITE_OPEN_READWRITE) != 0)
+        #expect((onDiskFlags & SQLITE_OPEN_CREATE) != 0)
+        #expect((onDiskFlags & SQLITE_OPEN_FULLMUTEX) != 0)
+        #if os(iOS)
+        #expect((onDiskFlags & SQLITE_OPEN_FILEPROTECTION_COMPLETEUNTILFIRSTUSERAUTHENTICATION) != 0)
+        #endif
+
+        // 2. Open a real on-disk temporary SQLite WAL database
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openring-v1-scale-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let dbPath = tempDir.appendingPathComponent("openring-scale.sqlite").path
+
+        let logger = DiagnosticLogger(capacity: 50)
+        let db = try DatabaseService(inMemory: false, customPath: dbPath, logger: logger)
+
+        // 3. Insert 100,000 5-minute biometric samples (~347 days, ~1 full year) in 10,000-row batches
+        let baseTs: Int64 = 1_767_225_600_000 // 2026-01-01T00:00:00Z
+        let intervalMs: Int64 = 300_000 // 5 minutes
+        let totalSamples = 100_000
+        let batchSize = 10_000
+
+        for batchStart in stride(from: 0, to: totalSamples, by: batchSize) {
+            var batch: [BiometricSampleRecord] = []
+            batch.reserveCapacity(batchSize)
+            for idx in batchStart..<(batchStart + batchSize) {
+                batch.append(BiometricSampleRecord(
+                    timestamp: baseTs + Int64(idx) * intervalMs,
+                    heartRateBpm: 54.0 + Double(idx % 25),
+                    rmssdMs: 42.0 + Double(idx % 30),
+                    motionIntensity: Double(idx % 10) * 0.05,
+                    ppgSignalQuality: 0.95,
+                    source: "hrv_0x5D"
+                ))
+            }
+            try await db.saveBiometricSamples(batch)
+        }
+
+        // Insert 3,000 representative 30-day rolling raw packets
+        var rawBatch: [RawIngestionRecord] = []
+        rawBatch.reserveCapacity(3_000)
+        let payload = Data([0x6C, 0x42, 0x3D, 0x2C, 0x3A, 0x52, 0x14, 0x0C, 0x18, 0x0C, 0x18, 0x8A, 0x36, 0x36])
+        for seq in 1...3_000 {
+            rawBatch.append(RawIngestionRecord(
+                receivedTimestamp: baseTs + Int64(seq) * 60_000,
+                packetType: 0x60,
+                sequenceId: seq,
+                framePayload: payload,
+                ringTimestampDecisec: Int64(seq) * 600
+            ))
+        }
+        try await db.saveRawPackets(rawBatch)
+        try await db.checkpointWAL()
+
+        let stats = try await db.fetchDatabaseStats()
+        #expect(stats.biometricCount == totalSamples)
+        #expect(stats.rawPacketCount == 3_000)
+        #expect(!stats.protectionLevel.isEmpty)
+        // Strict < 250 MB/yr NFR budget (256,000 KB); 100k samples + 3k raw packets should sit ~8-20 MB
+        #expect(stats.sizeKB > 100)
+        #expect(stats.sizeKB < 256_000, "Expected on-disk WAL DB < 250 MB/yr budget, got \(stats.sizeKB) KB")
+
+        // 4. Verify 30-day range query latency over 100,000 on-disk rows (< 50 ms)
+        let queryEnd = baseTs + Int64(totalSamples - 1) * intervalMs
+        let queryStart = queryEnd - (30 * 86_400 * 1_000)
+        let t0 = ContinuousClock.now
+        let windowSamples = try await db.fetchBiometrics(from: queryStart, to: queryEnd)
+        let elapsed = ContinuousClock.now - t0
+        let elapsedMs = Double(elapsed.components.seconds) * 1000.0
+            + Double(elapsed.components.attoseconds) / 1e15
+
+        #expect(windowSamples.count >= 8_600)
+        #expect(elapsedMs < 50.0, "30-day range query over 100,000 on-disk rows took \(String(format: "%.2f", elapsedMs)) ms (expected < 50 ms)")
+    }
 }
