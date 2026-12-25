@@ -155,6 +155,36 @@ public struct AdvancedSettingsView: View {
                     exportRowLabel(title: "Workouts (JSON)", icon: "figure.run.circle")
                 }
                 .disabled(viewModel.isExporting)
+
+                Button {
+                    Task {
+                        _ = await viewModel.exportSpO2ToCSV()
+                        viewModel.showingExportSheet = true
+                    }
+                } label: {
+                    exportRowLabel(title: "SpO2 (CSV)", icon: "lungs.fill")
+                }
+                .disabled(viewModel.isExporting)
+
+                Button {
+                    Task {
+                        _ = await viewModel.exportDaytimeStressToCSV()
+                        viewModel.showingExportSheet = true
+                    }
+                } label: {
+                    exportRowLabel(title: "Daytime Stress (CSV)", icon: "waveform.path.ecg")
+                }
+                .disabled(viewModel.isExporting)
+
+                Button {
+                    Task {
+                        _ = await viewModel.exportDaytimeStressToJSON()
+                        viewModel.showingExportSheet = true
+                    }
+                } label: {
+                    exportRowLabel(title: "Daytime Stress (JSON)", icon: "waveform.path.ecg.rectangle")
+                }
+                .disabled(viewModel.isExporting)
             }
 
             // Section 3: Diagnostics & Hardware Triage
@@ -356,6 +386,14 @@ public struct AdvancedSettingsView: View {
                     Text("Workouts")
                     Spacer()
                     Text("\(viewModel.totalWorkouts)")
+                        .fontWeight(.medium)
+                        .foregroundColor(.secondary)
+                }
+
+                HStack {
+                    Text("SpO2 Samples")
+                    Spacer()
+                    Text("\(viewModel.totalSpO2Samples)")
                         .fontWeight(.medium)
                         .foregroundColor(.secondary)
                 }

@@ -510,6 +510,7 @@ public actor LLMInferenceService {
         let todayActivity: DailyActivitySummary?
         let priorDayWorkouts: [WorkoutSessionRecord]
         let todayWorkouts: [WorkoutSessionRecord]
+        let priorDayStress: DaytimeStressSummary?
         let modelLoadSeconds: Double
         let wasPreloaded: Bool
         let prefillStartTime: Date
@@ -559,6 +560,14 @@ public actor LLMInferenceService {
                 todayWorkouts = fetchedTodayWorkouts
             } else {
                 todayWorkouts = []
+            }
+
+            if let prevDate = Self.previousCalendarDate(before: date),
+               let fetchedStress = try? await database.fetchDaytimeStressSummary(forDate: prevDate),
+               fetchedStress.validBucketCount >= 8 {
+                priorDayStress = fetchedStress
+            } else {
+                priorDayStress = nil
             }
 
             // 4. Coalesce with any in-flight morning preload (weights + system-prompt KV pre-warm),
@@ -635,6 +644,7 @@ public actor LLMInferenceService {
                 todayActivity: todayActivity,
                 priorDayWorkouts: priorDayWorkouts,
                 todayWorkouts: todayWorkouts,
+                priorDayStress: priorDayStress,
                 useMetricDistance: useMetricDistance,
                 format: .qwen3NoThink
             )
@@ -733,6 +743,8 @@ public actor LLMInferenceService {
                         aiModelTag: backendTag,
                         aiSynthesisGeneratedAt: completedAtMs,
                         aiSynthesisSource: synthesisSource,
+                        overnightSpO2Average: evaluation.overnightSpO2Average,
+                        breathingRegularityTier: evaluation.breathingRegularityTier,
                         generatedAt: completedAtMs
                     )
 

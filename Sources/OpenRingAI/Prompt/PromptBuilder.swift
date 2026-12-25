@@ -1,4 +1,5 @@
 import Foundation
+import OpenRingCore
 import OpenRingStorage
 
 /// Prompt template format supported by `PromptBuilder`.
@@ -80,6 +81,7 @@ public enum PromptBuilder {
         todayActivity: DailyActivitySummary? = nil,
         priorDayWorkouts: [WorkoutSessionRecord] = [],
         todayWorkouts: [WorkoutSessionRecord] = [],
+        priorDayStress: DaytimeStressSummary? = nil,
         useMetricDistance: Bool = false,
         format: PromptFormat = .qwen3NoThink
     ) -> String {
@@ -91,6 +93,7 @@ public enum PromptBuilder {
             todayActivity: todayActivity,
             priorDayWorkouts: priorDayWorkouts,
             todayWorkouts: todayWorkouts,
+            priorDayStress: priorDayStress,
             useMetricDistance: useMetricDistance
         )
         
@@ -138,6 +141,7 @@ public enum PromptBuilder {
         todayActivity: DailyActivitySummary? = nil,
         priorDayWorkouts: [WorkoutSessionRecord] = [],
         todayWorkouts: [WorkoutSessionRecord] = [],
+        priorDayStress: DaytimeStressSummary? = nil,
         useMetricDistance: Bool = false
     ) -> String {
         let baselineSource = priorEvaluation ?? evaluation
@@ -304,6 +308,26 @@ public enum PromptBuilder {
         }
         if let todayWorkoutLine = Self.formatWorkoutsLine(label: "Today Workouts", workouts: todayWorkouts) {
             lines.append(todayWorkoutLine)
+        }
+
+        // 10. Optional Overnight SpO2 Context (strictly non-diagnostic wellness framing per DEC-005; zero Readiness penalty)
+        if let avgSpO2 = episode?.averageSpO2 ?? evaluation.overnightSpO2Average {
+            var detailParts: [String] = []
+            if let lowSpO2 = episode?.lowestSpO2 {
+                detailParts.append("min \(Int(round(lowSpO2)))%")
+            }
+            if let tier = episode?.breathingRegularityTier ?? evaluation.breathingRegularityTier {
+                detailParts.append("Breathing Regularity: \(tier.displayName)")
+            }
+            let detailSuffix = detailParts.isEmpty ? "" : " (\(detailParts.joined(separator: ", ")))"
+            lines.append(String(format: "SpO2: %.1f%% avg%@", avgSpO2, detailSuffix))
+        }
+
+        // 11. Optional Prior-Day Daytime Stress Context (requires >= 8 valid 15-min calm buckets = >= 2h; strictly non-diagnostic)
+        if let stress = priorDayStress, stress.validBucketCount >= 8 {
+            lines.append(
+                "Yesterday Stress: Restored \(stress.restoredMinutes)m, Relaxed \(stress.relaxedMinutes)m, Engaged \(stress.engagedMinutes)m, Stressed \(stress.stressedMinutes)m"
+            )
         }
 
         return lines.joined(separator: "\n")

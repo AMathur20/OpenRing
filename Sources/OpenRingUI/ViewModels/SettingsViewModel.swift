@@ -29,6 +29,17 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var syncProgressText: String? = nil
     @Published public private(set) var lastSyncSummary: String?
 
+    // Gen 3 Ring Features (0x2F 0x20 / 0x2F 0x22)
+    @Published public private(set) var ringFeatureStatuses: [RingFeatureStatus] = []
+    @Published public private(set) var isRefreshingFeatures: Bool = false
+    @Published public private(set) var isUpdatingSpO2Mode: Bool = false
+    @Published public var featureStatusError: String? = nil
+
+    /// Whether Overnight SpO2 (`0x04`) is currently reported enabled by the ring.
+    public var isSpO2SensingEnabled: Bool {
+        ringFeatureStatuses.first(where: { $0.feature == .spo2 })?.isEnabled ?? false
+    }
+
     /// Convenience alias for `ringBatteryLevel`.
     public var batteryPercent: Int? { ringBatteryLevel }
 
@@ -61,6 +72,7 @@ public final class SettingsViewModel: ObservableObject {
     @Published public private(set) var totalDailyEvaluations: Int = 0
     @Published public private(set) var totalActivityIntervals: Int = 0
     @Published public private(set) var totalWorkouts: Int = 0
+    @Published public private(set) var totalSpO2Samples: Int = 0
     @Published public var totalRawPackets: Int = 0
     @Published public var isReprocessingRawData: Bool = false
     @Published public private(set) var databaseSizeKB: Int = 0
@@ -184,6 +196,7 @@ public final class SettingsViewModel: ObservableObject {
             self.totalDailyEvaluations = stats.evalCount
             self.totalActivityIntervals = stats.activityCount
             self.totalWorkouts = stats.workoutCount
+            self.totalSpO2Samples = stats.spo2Count
             self.totalRawPackets = stats.rawPacketCount
             self.databaseSizeKB = stats.sizeKB
             self.lastDatabaseError = nil
@@ -427,6 +440,10 @@ public final class SettingsViewModel: ObservableObject {
         }
         if !isConnected {
             self.isRingCharging = false
+            self.ringFeatureStatuses = []
+            self.featureStatusError = nil
+            self.isRefreshingFeatures = false
+            self.isUpdatingSpO2Mode = false
         }
         if state == .disconnected {
             self.isScanning = false
@@ -535,6 +552,83 @@ public final class SettingsViewModel: ObservableObject {
     public func disconnectRing() {
         Task {
             await disconnect()
+        }
+    }
+
+    // MARK: - Gen 3 Ring Features (0x2F 0x20 / 0x2F 0x22)
+
+    /// Queries live Gen 3 hardware feature statuses (`0x02`, `0x03`, `0x04`, `0x0B`, `0x0D`) over BLE.
+    public func refreshRingFeatureStatuses() async {
+        guard !isRefreshingFeatures else { return }
+        guard isConnectedAndAuthenticated, let engine = bleEngine else {
+            self.ringFeatureStatuses = []
+            return
+        }
+
+        isRefreshingFeatures = true
+        featureStatusError = nil
+        defer { isRefreshingFeatures = false }
+
+        do {
+            let statuses = try await engine.queryAllFeatureStatuses()
+            self.ringFeatureStatuses = statuses
+            await diagnosticLogger.log(
+                .ble,
+                level: .info,
+                "Refreshed \(statuses.count) Gen 3 ring feature statuses"
+            )
+        } catch {
+            let message = "Failed to query Gen 3 ring features: \(error.localizedDescription)"
+            self.featureStatusError = message
+            await diagnosticLogger.log(.ble, level: .warning, message)
+        }
+    }
+
+    /// Toggles opt-in Overnight SpO2 Sensing (`0x04`) via `0x2F 0x22 0x04 0x01/0x00` and verifies ring state.
+    public func setSpO2SensingEnabled(_ enabled: Bool) async {
+        guard !isUpdatingSpO2Mode else { return }
+        guard isConnectedAndAuthenticated, let engine = bleEngine else {
+            let message = "Connect and authenticate your Oura Ring to change Overnight SpO2 sensing."
+            self.featureStatusError = message
+            await diagnosticLogger.log(.ble, level: .warning, message)
+            return
+        }
+
+        isUpdatingSpO2Mode = true
+        defer { isUpdatingSpO2Mode = false }
+        featureStatusError = nil
+
+        let targetMode: OuraFeatureMode = enabled ? .automatic : .off
+        do {
+            let updated = try await engine.setFeatureMode(.spo2, mode: targetMode)
+            var nextStatuses = ringFeatureStatuses
+            if let existingIndex = nextStatuses.firstIndex(where: { $0.feature == .spo2 }) {
+                nextStatuses[existingIndex] = updated
+            } else {
+                nextStatuses.append(updated)
+                nextStatuses.sort { lhs, rhs in
+                    let lIdx = OuraFeatureId.allCases.firstIndex(of: lhs.feature) ?? Int.max
+                    let rIdx = OuraFeatureId.allCases.firstIndex(of: rhs.feature) ?? Int.max
+                    return lIdx < rIdx
+                }
+            }
+            self.ringFeatureStatuses = nextStatuses
+
+            if updated.isEnabled != enabled {
+                let message = "Ring firmware kept Overnight SpO2 sensing in \(updated.modeDisplayName) mode."
+                self.featureStatusError = message
+                await diagnosticLogger.log(.ble, level: .warning, message)
+            } else {
+                await diagnosticLogger.log(
+                    .ble,
+                    level: .info,
+                    "Updated Overnight SpO2 sensing to \(updated.modeDisplayName)"
+                )
+            }
+        } catch {
+            let message = "Failed to update Overnight SpO2 sensing: \(error.localizedDescription)"
+            self.featureStatusError = message
+            await diagnosticLogger.log(.ble, level: .error, message)
         }
     }
 
@@ -1052,6 +1146,116 @@ public final class SettingsViewModel: ObservableObject {
                 filename: "openring-workouts.json",
                 format: "JSON",
                 title: "Workouts (JSON)"
+            )
+            return "[]"
+        }
+    }
+
+    @discardableResult
+    public func exportSpO2ToCSV() async -> String {
+        isExporting = true
+        defer { isExporting = false }
+
+        let header = "timestampMs,date,spo2Percent,qualityOrFlags,tag\n"
+        do {
+            let samples = try await database.fetchAllSpO2Samples()
+            let formatter = DateFormatter()
+            formatter.calendar = Calendar(identifier: .gregorian)
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = .current
+            formatter.dateFormat = "yyyy-MM-dd"
+
+            var csv = header
+            for s in samples {
+                let dateStr = formatter.string(from: Date(timeIntervalSince1970: Double(s.timestamp) / 1000.0))
+                let tagHex = String(format: "0x%02X", s.tag)
+                csv.append("\(s.timestamp),\(dateStr),\(String(format: "%.1f", s.spo2Percent)),\(s.qualityOrFlags),\(tagHex)\n")
+            }
+            await finalizeExport(
+                content: csv,
+                filename: "openring-spo2.csv",
+                format: "CSV",
+                title: "Overnight SpO2 (CSV)"
+            )
+            return csv
+        } catch {
+            let message = "Failed to export SpO2 CSV: \(error.localizedDescription)"
+            await diagnosticLogger.log(.database, level: .error, message)
+            await finalizeExport(
+                content: header,
+                filename: "openring-spo2.csv",
+                format: "CSV",
+                title: "Overnight SpO2 (CSV)"
+            )
+            return header
+        }
+    }
+
+    @discardableResult
+    public func exportDaytimeStressToCSV() async -> String {
+        isExporting = true
+        defer { isExporting = false }
+
+        let header = "date,bucketStartMs,state,stressIndex,avgHrBpm,avgRmssdMs,tempDeltaC,sampleCount\n"
+        do {
+            let summaries = try await database.fetchDaytimeStressSummaries(from: "2000-01-01", to: "2099-12-31")
+            var csv = header
+            for summary in summaries {
+                for bucket in summary.buckets {
+                    let tempStr = bucket.temperatureDeltaC.map { String(format: "%.2f", $0) } ?? ""
+                    csv.append("\(summary.dateString),\(bucket.bucketStartMs),\(bucket.state.rawValue),\(String(format: "%.1f", bucket.stressIndex)),\(String(format: "%.1f", bucket.averageHeartRate)),\(String(format: "%.1f", bucket.averageRmssd)),\(tempStr),\(bucket.sampleCount)\n")
+                }
+            }
+            await finalizeExport(
+                content: csv,
+                filename: "openring-daytime-stress.csv",
+                format: "CSV",
+                title: "Daytime Stress (CSV)"
+            )
+            return csv
+        } catch {
+            let message = "Failed to export daytime stress CSV: \(error.localizedDescription)"
+            await diagnosticLogger.log(.database, level: .error, message)
+            await finalizeExport(
+                content: header,
+                filename: "openring-daytime-stress.csv",
+                format: "CSV",
+                title: "Daytime Stress (CSV)"
+            )
+            return header
+        }
+    }
+
+    @discardableResult
+    public func exportDaytimeStressToJSON() async -> String {
+        isExporting = true
+        defer { isExporting = false }
+
+        do {
+            let summaries = try await database.fetchDaytimeStressSummaries(from: "2000-01-01", to: "2099-12-31")
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let jsonString: String
+            if let data = try? encoder.encode(summaries), let encoded = String(data: data, encoding: .utf8) {
+                jsonString = encoded
+            } else {
+                jsonString = "[]"
+            }
+            await finalizeExport(
+                content: jsonString,
+                filename: "openring-daytime-stress.json",
+                format: "JSON",
+                title: "Daytime Stress (JSON)"
+            )
+            return jsonString
+        } catch {
+            let message = "Failed to export daytime stress JSON: \(error.localizedDescription)"
+            await diagnosticLogger.log(.database, level: .error, message)
+            await finalizeExport(
+                content: "[]",
+                filename: "openring-daytime-stress.json",
+                format: "JSON",
+                title: "Daytime Stress (JSON)"
             )
             return "[]"
         }

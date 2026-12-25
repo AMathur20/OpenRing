@@ -1,10 +1,10 @@
-# OpenRing Roadmap: `v0.8` → `v0.9` → `v1.0` (and `v2.0` / `v3.0`)
+# OpenRing Roadmap: `v0.9` → `v1.0` (and `v2.0` / `v3.0`)
 
-This roadmap synthesizes every requirement, bug, architectural gap, and release gate across `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`/`OpenRingApp`, `OpenRing.xcodeproj`, and the project docs ([`Implementation Plan.md`](Implementation%20Plan.md), [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md), [`Decisions Log.md`](Decisions%20Log.md), [`RELEASE_v0.8.md`](releases/RELEASE_v0.8.md), [`RELEASE_v0.7.6.md`](releases/RELEASE_v0.7.6.md), [`RELEASE_v0.7.5.md`](releases/RELEASE_v0.7.5.md), [`RELEASE_v0.7.md`](releases/RELEASE_v0.7.md)).
+This roadmap synthesizes every requirement, bug, architectural gap, and release gate across `OpenRingCore`, `OpenRingStorage`, `OpenRingAI`, `OpenRingUI`/`OpenRingApp`, `OpenRing.xcodeproj`, and the project docs ([`Implementation Plan.md`](Implementation%20Plan.md), [`OpenRing App Engineering Docs.md`](OpenRing%20App%20Engineering%20Docs.md), [`Decisions Log.md`](Decisions%20Log.md), [`RELEASE_v0.9.md`](releases/RELEASE_v0.9.md), [`RELEASE_v0.8.md`](releases/RELEASE_v0.8.md), [`RELEASE_v0.7.6.md`](releases/RELEASE_v0.7.6.md), [`RELEASE_v0.7.5.md`](releases/RELEASE_v0.7.5.md)).
 
 > [!TIP]
-> **Current Release (`v0.8` / `0.8.0`, build `16`) & Next Up (`v0.9` SpO2/Stress/Gen 3 Decoders → `v1.0` Production Sideload Release):**
-> **[`v0.8`](releases/RELEASE_v0.8.md)** (`DEC-032`, built on shipped [`v0.7.6`](releases/RELEASE_v0.7.6.md) `d75b1fe`) delivers the **5th Tab — Workout Tracking**: hardware-verified Gen 3 Exercise HR streaming (`2f 03 22 03 02` start / `2f 03 22 03 00` guaranteed LED-off stop, paired `0x73` PPG+ACM FFT peak decoder with motion-artifact & harmonic rejection, `0x74` ACM intensity, 6s cursor-isolated micro-poll & mid-workout reconnect re-arming), crash-safe SQLite `v9_workout_sessions` persistence, 5-tab bar (`Readiness | Sleep | Workouts | Recovery | Settings`) with swipe-safe dropdown activity picker (8 ring-safe types), opt-in Keep Screen Awake toggle, `WorkoutDetailSheet` timeline & 5-zone breakdown, inline **Age** + **Heart Rate Zones** view in Settings (Tanaka Max HR + manual override + 5 standard zones), compact Recovery AI workout context (`DEC-031` KV cache preserved), and Workouts CSV/JSON exports — with **219 Swift Testing tests across 9 suites (`86/11/53/26/43`)** + **58 `TestRunner` tests** (0 errors, 0 warnings on Swift `6.1.2` & `6.4.4`). **Next up:** **`v0.9`** (Remaining Gen 3 `.raw` Decoders, Overnight SpO2 & Daytime Stress) → **`v1.0`** (Production Sideload Release).
+> **Current Release (`v0.9` / `0.9.0`, build `17`) & Next Up (`v1.0` Production Sideload Release):**
+> **[`v0.9`](releases/RELEASE_v0.9.md)** (`DEC-033`, built on shipped [`v0.8`](releases/RELEASE_v0.8.md) `9fef51d`) delivers **Remaining Gen 3 `.raw` Decoders, Overnight SpO2 & Daytime Stress**: upgraded multi-sample `0x6F`/`0x70` SpO2 & `0x77` optical DC decoders, newly decoded `0x6C` feature sessions, `0x43`/`0x45`/`0x61` ASCII diagnostics, `0x4A` PPG amplitude, `0x5C` sleep metadata, `0x6D` signed sensor blocks (9B/13B), and `0x7E`/`0x7F` Real Steps ML feature labeling; hardware-verified opt-in **Overnight SpO2 Sensing (`0x04`)** toggle in Ring Connection; SQLite WAL `v10_spo2_and_stress` persistence (`rawReprocessVersion = 10`, zero `DEC-024` Readiness penalty); non-diagnostic `OvernightSpO2Card` on Sleep; stillness-gated 15-min `DaytimeStressCard` & multi-day **Daytime Stress (`Restored` vs `Stressed`)** chart on Readiness; compact SpO2/Stress Recovery AI context preserving `DEC-031` KV cache; and SpO2/Stress CSV & JSON exports — with **231 Swift Testing tests across 9 suites (`90/12/55/27/47`)** + **58 `TestRunner` tests** (0 errors, 0 warnings on Swift `6.1.2` & `6.4.4`). **Next up:** **`v1.0`** (Production Sideload Release).
 
 ---
 
@@ -12,10 +12,9 @@ This roadmap synthesizes every requirement, bug, architectural gap, and release 
 
 ```mermaid
 flowchart LR
-    V075["v0.7.5 Sleep Calibration & Mini Calendar (1432140)"] --> V076["v0.7.6 Edge AI Preload, KV Cache & Flash Attn (d75b1fe)"]
-    V076 --> V08["v0.8 5th Tab: Workout Tracking (Current)"]
-    V08 --> V09["v0.9 Gen 3 Decoders, SpO2 & Stress (Next)"]
-    V09 --> V10["v1.0 Production Sideload Release"]
+    V076["v0.7.6 Edge AI Preload & KV Cache (d75b1fe)"] --> V08["v0.8 5th Tab: Workout Tracking (9fef51d)"]
+    V08 --> V09["v0.9 Gen 3 Decoders, SpO2 & Stress (Current)"]
+    V09 --> V10["v1.0 Production Sideload Release (Next)"]
     V10 --> V20["v2.0 Model Updater & Platforms"]
     V20 --> V30["v3.0 Apple Health & Gen 4/5 Support"]
 ```
@@ -207,15 +206,15 @@ flowchart LR
 
 ---
 
-## Phase C.6 — `v0.9`: Remaining Gen 3 `.raw` Decoders, Overnight SpO2 & Daytime Stress (PLANNED — NEXT UP, `DEC-028`)
-*Unlocks additional Gen 3 hardware telemetry already captured in OpenRing's lossless `raw_ingestion_log` (reference: [`Th0rgal/open_oura`](https://github.com/Th0rgal/open_oura)).*
+## Phase C.6 — `v0.9`: Remaining Gen 3 `.raw` Decoders, Overnight SpO2 & Daytime Stress (COMPLETED — `0.9.0`, build `17`, `DEC-028`, `DEC-033`)
+*Hardware-verified on physical Oura Ring Gen 3 (`fw 2.10.4` / `api 1.18.0`) — opt-in `0x04` Overnight SpO2 (`2f 03 22 04 01` → `Automatic`) & `0x0B` Real Steps (`0x7E`/`0x7F` 28-byte ML vectors identified).*
 
-- [ ] **Remaining Gen 3 `.raw` Tags & Capabilities (`OpenRingCore`):** Implement Gen 3 capability/feature queries (e.g., `CAP_CVA_PPG_SAMPLER`) and decode remaining archived Gen 3 `.raw` tags (`0x4A`, `0x5C`, `0x6C`, `0x6D`).
-- [ ] **Overnight SpO2 (`0x6F`/`0x70`) & Daytime Stress (`OpenRingStorage` / `OpenRingUI`):** Persist and surface overnight blood oxygen saturation from OpenRing's already-decoded `0x6F`/`0x70` SpO2 packets alongside daytime autonomic stress/IBI trends.
+- [x] **Remaining Gen 3 `.raw` Tags & Feature Queries (`OpenRingCore`, `OpenRingMock`):** Upgraded multi-sample `0x6F`/`0x70` SpO2 decoder, added `0x77` (`SpO2DCEvent`), `0x6C` (`FeatureSessionEvent`), `0x43`/`0x45`/`0x61` (`RingDebugEvent` with ASCII), `0x4A` (`PPGAmplitudeEvent`), `0x5C` (`SleepSessionMetaEvent`), and `0x6D` (`SignedSensorBlockEvent`, 9B/13B); added `OuraFeatureId` (`0x02`/`0x03`/`0x04`/`0x0B`/`0x0D`) & auth-gated/workout-excluded `queryFeatureStatus` / `queryAllFeatureStatuses` / `setFeatureMode`; labeled `0x7E`/`0x7F` in `RawTagSummary` as `real_steps_features_1/2 (raw)`.
+- [x] **Overnight SpO2 (`0x6F`/`0x70`) & Daytime Stress (`OpenRingStorage`, `OpenRingAI`, `OpenRingUI`):** Shipped SQLite WAL migration `v10_spo2_and_stress` (`spo2_samples`, nullable SpO2 columns, `rawReprocessVersion = 10`, zero `DEC-024` Readiness penalty), strictly non-diagnostic (`DEC-005`) `computeSpO2Summary` + `OvernightSpO2Card` on Sleep (with 2-line empty state & 1-tap Ring Features link), stillness-gated 15-min `computeDaytimeStress` + `DaytimeStressCard` & multi-day **Daytime Stress (`Restored` vs `Stressed`)** chart on Readiness, opt-in **Overnight SpO2 Sensing (`0x04`)** toggle in `RingConnectionView`, compact SpO2/Stress Recovery AI context preserving `DEC-031` KV cache, and SpO2/Stress CSV & JSON exports.
 
 ---
 
-## Phase D — `v1.0` Production Hardening, Background Sync & Sideload Release (PLANNED)
+## Phase D — `v1.0` Production Hardening, Background Sync & Sideload Release (PLANNED — NEXT UP)
 *Closes remaining Phase 8 NFR, security, and sideload release gates (`~1–1.5 weeks`).*
 
 - [ ] **Full `willRestoreState` Background BLE Sync (`P1`, `FR-BLE-02`):**
@@ -249,14 +248,14 @@ flowchart LR
 
 ---
 
-## Locked-In Architectural & Product Decisions (`DEC-021` – `DEC-029` / Amended `DEC-006`)
+## Locked-In Architectural & Product Decisions (`DEC-021` – `DEC-033` / Amended `DEC-006`)
 
 | Area | Locked-In Decision |
 |---|---|
 | **Scoring Calibration (`v0.3.2`, `DEC-024`)** | **Implemented (`v0.3.2`):** Upgraded Sleep Score (7 contributors: Total Sleep, Efficiency, Deep, REM, Latency U-curve, Timing midpoint, Restfulness) and Readiness (3 pillars: Recovery Index 6-hour rule, `±2.5 bpm` RHR deadband, two-sided `±0.50 °C` temp symmetry, dual-window 14d/60d slow EMA baselines, `85/70/60` `ScoreTier`), `0x58` decoder, `v4_dec024_scoring_v2` migration, and contributor cards ([`Math_Logic.md`](Math_Logic.md)). |
 | **Edge AI Model Delivery & RAM Tiers (`v0.4`, `DEC-025`)** | **Implemented (`v0.4`, amends `DEC-004`/`DEC-012`/`DEC-021`):** Official `ggml-org/llama.cpp` `b13556` `llama.xcframework` (Metal GPU) + explicit, user-triggered HTTPS `.gguf` download only (`Application Support/openring/models/`, `isExcludedFromBackup = true`, streaming 1 MB-chunked `CryptoKit.SHA256`, zero biometric egress). Recommends Apache 2.0 **Standard (`~2.50 GB` `Qwen3-4B-Q4_K_M`, 8 GB+ iPhones)** or **Compact (`~1.11 GB` `Qwen3-1.7B-Q4_K_M`, 4–6 GB iPhones)** in `/no_think` mode via `ProcessInfo.physicalMemory`, with automatic `MockInferenceBackend` fallback when no model is installed. |
 | **Daily Steps Counter (`v0.7`, `DEC-029`)** | **Implemented (`v0.7` — Build 13, Ready for Hardware Testing):** Calibrated Gen 3 `fw 2.10.4` `0x50` active-pair (`b >= 50` steps+MET, `7,230` vs. `6,937` iPhone Fitness on Dec 23), tightened `0x47` motion fallback, and `0x6B` motion periods into SQLite `v7_activity_steps` (`activity_intervals`, day-level `0x50` > `0x47` precedence, `rawReprocessVersion = 8` purge-and-rebuild), Recovery AI prompt activity load, Readiness `DailyStepsCard` (24h chart + clipped multi-day trend), Daily Step Goal, and CSV/JSON export — with zero Readiness step penalty (`DEC-024`). |
-| **Pre-`v1.0` Workouts & Gen 3 Expansion (`v0.8` – `v0.9`, `DEC-027` / `DEC-028`)** | **Planned:** **`v0.8`** 5th Tab — Workout Tracking (`0x22` live HR zone streaming, ref. `open_oura`), and **`v0.9`** Remaining Gen 3 `.raw` Decoders (`0x4A`/`0x5C`/`0x6C`/`0x6D`, `CAP_CVA_PPG_SAMPLER`), Overnight SpO2 (`0x6F`/`0x70`) & Daytime Stress ahead of `v1.0`. |
+| **Pre-`v1.0` Workouts & Gen 3 Expansion (`v0.8` – `v0.9`, `DEC-027` / `DEC-028` / `DEC-032` / `DEC-033`)** | **Completed (`v0.8` & `v0.9`):** **`v0.8`** 5th Tab — Workout Tracking (`0x22`/`0x73`/`0x74` live Exercise HR, `v9_workout_sessions`, Age + 5 HR Zones), and **`v0.9`** Remaining Gen 3 `.raw` Decoders (`0x43`/`0x45`/`0x4A`/`0x5C`/`0x61`/`0x6C`/`0x6D`/`0x77`, `0x7E`/`0x7F` labeled), Overnight SpO2 (`0x6F`/`0x70`, opt-in `0x04` toggle) & stillness-gated Daytime Stress + multi-day chart. |
 | **`v2.0` Model Updater** | Enhance the in-app downloader in **`v2.0`** to discover and update to a newer similarly-sized model (`~2.5 GB` Standard or `~1.1 GB` Compact tier) when available (opt-in, pinned SHA-256, zero biometric egress). |
 | **Gen 4 & Gen 5 Hardware Support (`v3.0`, `DEC-027`)** | **Planned (`v3.0`, ref. [`Th0rgal/open_oura`](https://github.com/Th0rgal/open_oura) & [`adhikary97/RingScope`](https://github.com/adhikary97/RingScope)):** Clean-room `RingProtocolProfile` adapter for Gen 4 & Gen 5 preserving GPLv3 + App Store Exception (`DEC-014`), verified via unit tests, Gen 4/5 `OuraRingMock` profiles, and community hardware testing before removing the experimental badge. |
 | **SQLite Encryption at Rest** | Native Apple **`SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN`** + `FileProtectionType.completeUnlessOpen` (hardware AES-256, zero external deps per `DEC-015`, background-sync compatible). |

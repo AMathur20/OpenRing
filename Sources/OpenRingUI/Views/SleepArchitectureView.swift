@@ -102,11 +102,21 @@ public struct SleepArchitectureView: View {
 
                         // Nocturnal Vitals Summary Card
                         nocturnalVitalsCard
+
+                        // Overnight Blood Oxygen (SpO2) & Breathing Regularity Card (v0.9, DEC-005 Non-Diagnostic)
+                        OvernightSpO2Card(
+                            averageSpO2: viewModel.averageSpO2,
+                            lowestSpO2: viewModel.lowestSpO2,
+                            highestSpO2: viewModel.highestSpO2,
+                            sampleCount: viewModel.spo2SampleCount,
+                            regularityTier: viewModel.breathingRegularityTier,
+                            onNavigateToSettings: onNavigateToSettings
+                        )
                     }
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 16)
-                .padding(.bottom, 32)
+                .padding(.bottom, 36)
             }
             .background(Theme.background.ignoresSafeArea())
             .navigationTitle("Sleep")

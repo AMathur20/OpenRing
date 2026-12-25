@@ -466,8 +466,9 @@ struct EventDecoderTests {
         #expect(pShort == .raw(bytes: shortBody))
     }
 
-    @Test("Decode SpO2 Events (Tags 0x6F & 0x70) validate 70...100% range and fall back cleanly")
+    @Test("Decode SpO2 Events (Tags 0x6F & 0x70) support real Gen 3 multi-sample layout, legacy single-sample, and fallbacks")
     func testDecodeSpO2Events_0x6FAnd0x70() {
+        // 1. Legacy single-sample layout: [spo2Percent (70...100), flags, ...] with non-zero Data slice
         let prefixed = Data([0xCC, 0xDD, 98, 0x01, 0x04])
         let slice = prefixed[2...]
         #expect(slice.startIndex == 2)
@@ -478,19 +479,35 @@ struct EventDecoderTests {
         #expect(p6F == .spo2(expected6F))
         #expect(expected6F.isValid == true)
 
+        // 2. Real Gen 3 multi-sample 0x6F: [headerFlags=0x12, 98, 97, 98, 0xFF pad]
+        let multiPrefixed = Data([0xAA, 0xBB, 0x12, 98, 97, 98, 0xFF])
+        let multiSlice = multiPrefixed[2...]
+        #expect(multiSlice.startIndex == 2)
+        let (nMulti, pMulti) = RingEvent.decodeEventBody(tag: 0x6F, body: multiSlice)
+        #expect(nMulti == "spo2_event")
+        let expectedMulti = SpO2Event(
+            spo2Percent: 98,
+            spo2Values: [98, 97, 98],
+            headerFlags: 0x12,
+            rawBody: Data([0x12, 98, 97, 98, 0xFF])
+        )
+        #expect(pMulti == .spo2(expectedMulti))
+        #expect(expectedMulti.isValid == true)
+
+        // 3. Tag 0x70 ("spo2_smoothed")
         let (n70, p70) = RingEvent.decodeEventBody(tag: 0x70, body: Data([96, 0x02]))
-        #expect(n70 == "spo2_event_alt")
+        #expect(n70 == "spo2_smoothed")
         #expect(p70 == .spo2(SpO2Event(spo2Percent: 96, qualityOrFlags: 0x02, rawBody: Data([96, 0x02]))))
 
-        // Out-of-range SpO2 (< 70 or > 100) falls back to .raw
+        // 4. Out-of-range SpO2 (< 70 or > 100) falls back to .raw
         let lowBody = Data([65, 0x01])
         #expect(RingEvent.decodeEventBody(tag: 0x6F, body: lowBody).1 == .raw(bytes: lowBody))
         let highBody = Data([105, 0x01])
         #expect(RingEvent.decodeEventBody(tag: 0x70, body: highBody).1 == .raw(bytes: highBody))
 
-        // Short (< 2B) falls back to .raw
-        let shortBody = Data([98])
-        #expect(RingEvent.decodeEventBody(tag: 0x6F, body: shortBody).1 == .raw(bytes: shortBody))
+        // 5. Empty or non-SpO2 single byte falls back to .raw
+        #expect(RingEvent.decodeEventBody(tag: 0x6F, body: Data()).1 == .raw(bytes: Data()))
+        #expect(RingEvent.decodeEventBody(tag: 0x6F, body: Data([0x12])).1 == .raw(bytes: Data([0x12])))
     }
 
     @Test("Decode Activity Info (Tag 0x50) quiet MET sequence, active (steps, met) pairs, and header skip from real Gen 3 fw 2.10.4 captures")
@@ -739,6 +756,91 @@ struct EventDecoderTests {
 
         // Short (< 2B) 0x74 falls back to .raw
         #expect(RingEvent.decodeEventBody(tag: 0x74, body: Data([0x03])).1 == .raw(bytes: Data([0x03])))
+    }
+
+    @Test("v0.9 Decode Gen 3 fw 2.10.4 remaining tags: 0x4A, 0x5C, 0x6C, 0x6D (9B & 13B), 0x43/0x45/0x61, and 0x77")
+    func testDecodeV09TagsFromRealGen3Captures() {
+        // 1. Tag 0x4A (ppg_amplitude): 10B real capture `71 3e 10 00 0e 00 0e 00 0e 00` with non-zero slice
+        let raw4A = Data([0x71, 0x3E, 0x10, 0x00, 0x0E, 0x00, 0x0E, 0x00, 0x0E, 0x00])
+        let slice4A = (Data([0xAA, 0xBB]) + raw4A)[2...]
+        #expect(slice4A.startIndex == 2)
+        let (n4A, p4A) = RingEvent.decodeEventBody(tag: 0x4A, body: slice4A)
+        #expect(n4A == "ppg_amplitude")
+        #expect(p4A == .ppgAmplitude(PPGAmplitudeEvent(
+            headerValue: 0x3E71,
+            valuesUInt16: [16, 14, 14, 14],
+            rawBody: raw4A
+        )))
+        #expect(RingEvent.decodeEventBody(tag: 0x4A, body: Data([0x71])).1 == .raw(bytes: Data([0x71])))
+
+        // 2. Tag 0x5C (sleep_session_meta): 4B real capture `28 4b 02 b0`
+        let raw5C = Data([0x28, 0x4B, 0x02, 0xB0])
+        let slice5C = (Data([0x11, 0x22]) + raw5C)[2...]
+        let (n5C, p5C) = RingEvent.decodeEventBody(tag: 0x5C, body: slice5C)
+        #expect(n5C == "sleep_session_meta")
+        #expect(p5C == .sleepSessionMeta(SleepSessionMetaEvent(rawBytes: [0x28, 0x4B, 0x02, 0xB0], rawBody: raw5C)))
+        #expect(RingEvent.decodeEventBody(tag: 0x5C, body: Data()).1 == .raw(bytes: Data()))
+
+        // 3. Tag 0x6C (feature_session_event): 3B (`08 01 00`) & 7B (`03 02 02 00 00 00 00`) real captures
+        let raw6CShort = Data([0x08, 0x01, 0x00])
+        let (n6C1, p6C1) = RingEvent.decodeEventBody(tag: 0x6C, body: (Data([0xFF]) + raw6CShort)[1...])
+        #expect(n6C1 == "feature_session_event")
+        #expect(p6C1 == .featureSession(FeatureSessionEvent(featureId: 0x08, modeOrTransition: 0x01, stateOrFlags: 0x00, rawBody: raw6CShort)))
+
+        let raw6CLong = Data([0x03, 0x02, 0x02, 0x00, 0x00, 0x00, 0x00])
+        let (n6C2, p6C2) = RingEvent.decodeEventBody(tag: 0x6C, body: raw6CLong)
+        #expect(n6C2 == "feature_session_event")
+        #expect(p6C2 == .featureSession(FeatureSessionEvent(featureId: 0x03, modeOrTransition: 0x02, stateOrFlags: 0x02, rawBody: raw6CLong)))
+        #expect(RingEvent.decodeEventBody(tag: 0x6C, body: Data([0x08, 0x01])).1 == .raw(bytes: Data([0x08, 0x01])))
+
+        // 4. Tag 0x6D (signed_sensor_block): 9B Int16 LE (`00 8a ff b9 ff bc ff b1 ff`) & 13B Int24 LE (`00 c0 ff ff f9 ff ff da ff ff fa ff ff`)
+        let raw6D9 = Data([0x00, 0x8A, 0xFF, 0xB9, 0xFF, 0xBC, 0xFF, 0xB1, 0xFF])
+        let (n6D9, p6D9) = RingEvent.decodeEventBody(tag: 0x6D, body: (Data([0x01, 0x02]) + raw6D9)[2...])
+        #expect(n6D9 == "signed_sensor_block")
+        #expect(p6D9 == .signedSensorBlock(SignedSensorBlockEvent(
+            headerByte: 0x00,
+            int16Values: [-118, -71, -68, -79],
+            int24Values: [],
+            rawBody: raw6D9
+        )))
+
+        let raw6D13 = Data([0x00, 0xC0, 0xFF, 0xFF, 0xF9, 0xFF, 0xFF, 0xDA, 0xFF, 0xFF, 0xFA, 0xFF, 0xFF])
+        let (n6D13, p6D13) = RingEvent.decodeEventBody(tag: 0x6D, body: raw6D13)
+        #expect(n6D13 == "signed_sensor_block")
+        #expect(p6D13 == .signedSensorBlock(SignedSensorBlockEvent(
+            headerByte: 0x00,
+            int16Values: [],
+            int24Values: [-64, -7, -38, -6],
+            rawBody: raw6D13
+        )))
+        #expect(RingEvent.decodeEventBody(tag: 0x6D, body: Data([0x00, 0x01])).1 == .raw(bytes: Data([0x00, 0x01])))
+
+        // 5. Tags 0x43 / 0x45 / 0x61 (debug_log, debug_state, debug_data) with printable ASCII extraction
+        let raw43 = Data("hr enable".utf8)
+        let (n43, p43) = RingEvent.decodeEventBody(tag: 0x43, body: (Data([0xAA]) + raw43)[1...])
+        #expect(n43 == "debug_log")
+        #expect(p43 == .debug(RingDebugEvent(tag: 0x43, asciiMessage: "hr enable", rawBody: raw43)))
+
+        let raw45 = Data([0x01, 0x00]) + Data("PPG_cont;25".utf8)
+        let (n45, p45) = RingEvent.decodeEventBody(tag: 0x45, body: raw45)
+        #expect(n45 == "debug_state")
+        #expect(p45 == .debug(RingDebugEvent(tag: 0x45, asciiMessage: "PPG_cont;25", rawBody: raw45)))
+
+        let raw61 = Data("EHR_NOK_MC".utf8)
+        let (n61, p61) = RingEvent.decodeEventBody(tag: 0x61, body: raw61)
+        #expect(n61 == "debug_data")
+        #expect(p61 == .debug(RingDebugEvent(tag: 0x61, asciiMessage: "EHR_NOK_MC", rawBody: raw61)))
+
+        let binary61 = Data([0x00, 0x01, 0x02, 0xFF])
+        let (_, p61Bin) = RingEvent.decodeEventBody(tag: 0x61, body: binary61)
+        #expect(p61Bin == .debug(RingDebugEvent(tag: 0x61, asciiMessage: nil, rawBody: binary61)))
+
+        // 6. Tag 0x77 (spo2_dc_event): 24-bit LE optical baseline + short fallback
+        let raw77 = Data([0x34, 0x12, 0x05, 0x01, 0x02])
+        let (n77, p77) = RingEvent.decodeEventBody(tag: 0x77, body: (Data([0xEE]) + raw77)[1...])
+        #expect(n77 == "spo2_dc_event")
+        #expect(p77 == .spo2DC(SpO2DCEvent(baseValue24Bit: 0x051234, rawBody: raw77)))
+        #expect(RingEvent.decodeEventBody(tag: 0x77, body: Data([0x34, 0x12])).1 == .raw(bytes: Data([0x34, 0x12])))
     }
 }
 

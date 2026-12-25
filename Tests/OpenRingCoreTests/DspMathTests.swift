@@ -733,5 +733,178 @@ struct DspMathTests {
         #expect(spikeRes == nil)
         #expect((95.0...99.0).contains(try #require(harmonicTracker.lastTrackedBpm)))
     }
+
+    @Test("v0.9 computeSpO2Summary requires >= 5 valid samples, applies dip hysteresis, and classifies all 4 non-diagnostic regularity tiers")
+    func testComputeSpO2SummaryAndRegularityTiers() throws {
+        // 1. Fewer than 5 valid samples -> nil (ignoring out-of-range values)
+        let tooFew: [(timestampMs: Int64, spo2Percent: Double)] = [
+            (0, 98), (60_000, 97), (120_000, 98), (180_000, 99), (240_000, 62), (300_000, 105)
+        ]
+        #expect(SignalProcessor.computeSpO2Summary(samples: tooFew, sleepDurationHours: 7.0) == nil)
+
+        // 2. Clean night (0 dips over 7h -> .optimal)
+        let cleanSamples: [(timestampMs: Int64, spo2Percent: Double)] = (0..<20).map { i in
+            (Int64(i) * 60_000, (i % 3 == 0) ? 98.0 : 97.0)
+        }
+        let optimal = try #require(SignalProcessor.computeSpO2Summary(samples: cleanSamples, sleepDurationHours: 7.0))
+        #expect(optimal.regularityTier == .optimal)
+        #expect(optimal.transientDipRatePerHour == 0.0)
+        #expect(optimal.lowestSpO2 == 97.0)
+        #expect(optimal.highestSpO2 == 98.0)
+        #expect(optimal.sampleCount == 20)
+
+        // 3. Hysteresis test: sustained dip (98 -> 94 -> 93 -> 95 -> 97) counts as ONE distinct dip, not three!
+        //    2 distinct dips over 1h -> dipRate = 2.0 -> .good (1..<3)
+        let goodSamples: [(timestampMs: Int64, spo2Percent: Double)] = [
+            (0, 98), (60_000, 98), (120_000, 98),
+            (180_000, 94), (240_000, 93), (300_000, 95), // 1st dip sustained, still >1.5 below 98 -> still inDip
+            (360_000, 97), (420_000, 98), (480_000, 98), (540_000, 98), // recovered
+            (600_000, 94), (660_000, 98) // 2nd dip
+        ]
+        let good = try #require(SignalProcessor.computeSpO2Summary(samples: goodSamples, sleepDurationHours: 1.0))
+        #expect(good.transientDipRatePerHour == 2.0)
+        #expect(good.regularityTier == .good)
+        #expect(good.lowestSpO2 == 93.0)
+
+        // 4. Helper to synthesize N distinct dips over 1 hour (4 dips -> .fair, 6 dips -> .variationsNoted)
+        func makeDips(_ dipCount: Int) -> [(timestampMs: Int64, spo2Percent: Double)] {
+            var out: [(Int64, Double)] = []
+            var ts: Int64 = 0
+            for _ in 0..<4 {
+                out.append((ts, 98.0))
+                ts += 60_000
+            }
+            for _ in 0..<dipCount {
+                out.append((ts, 94.0)) // drop = 4% >= 3%
+                ts += 60_000
+                for _ in 0..<3 {
+                    out.append((ts, 98.0)) // full recovery
+                    ts += 60_000
+                }
+            }
+            return out
+        }
+
+        let fair = try #require(SignalProcessor.computeSpO2Summary(samples: makeDips(4), sleepDurationHours: 1.0))
+        #expect(fair.transientDipRatePerHour == 4.0)
+        #expect(fair.regularityTier == .fair)
+
+        let variations = try #require(SignalProcessor.computeSpO2Summary(samples: makeDips(6), sleepDurationHours: 1.0))
+        #expect(variations.transientDipRatePerHour == 6.0)
+        #expect(variations.regularityTier == .variationsNoted)
+
+        // 5. DEC-005 non-diagnostic wording check across all display names
+        let prohibited = ["apnea", "hypoxia", "hypoxemia", "desaturation", "disorder", "diagnos", "clinical"]
+        for tier in BreathingRegularityTier.allCases {
+            let lower = tier.displayName.lowercased()
+            for term in prohibited {
+                #expect(!lower.contains(term))
+            }
+        }
+    }
+
+    @Test("v0.9 computeDaytimeStress enforces stillness gating, 15-min bucketing, contiguous smoothing, and all 4 non-diagnostic stress states")
+    func testComputeDaytimeStressStillnessGatingSmoothingAndStates() throws {
+        let bucketMs: Int64 = 900_000 // 15 min
+        let baseMs: Int64 = 1_700_000_000_000 / bucketMs * bucketMs // aligned to 15-min boundary
+
+        // 1. Excluded windows (sleep & workout), active MET minutes, and high-motion (> 0.25) samples must be rejected
+        let sleepWindow = (startMs: baseMs, endMs: baseMs + bucketMs - 1)
+        let workoutWindow = (startMs: baseMs + bucketMs, endMs: baseMs + 2 * bucketMs - 1)
+        let activeMetMinute = baseMs + 2 * bucketMs // minute 0 of bucket 2
+
+        let gatedSamples: [(timestampMs: Int64, heartRateBpm: Double, rmssdMs: Double, motionIntensity: Double)] = [
+            (baseMs + 60_000, 52, 80, 0.02),                     // rejected: sleep window
+            (baseMs + bucketMs + 60_000, 145, 18, 0.10),         // rejected: workout window
+            (activeMetMinute + 15_000, 110, 25, 0.15),           // rejected: active MET >= 2.0 minute
+            (baseMs + 2 * bucketMs + 120_000, 95, 30, 0.40)      // rejected: motionIntensity > 0.25
+        ]
+        let emptySummary = SignalProcessor.computeDaytimeStress(
+            dateString: "2026-12-24",
+            samples: gatedSamples,
+            temperatureSamples: [],
+            excludedWindowsMs: [sleepWindow, workoutWindow],
+            activeMetTimestampsMs: [activeMetMinute],
+            restingHeartRateBaseline: 56.0,
+            hrvBaseline: 60.0,
+            temperatureBaseline: 34.0
+        )
+        #expect(emptySummary.validBucketCount == 0)
+        #expect(emptySummary.totalTrackedMinutes == 0)
+        #expect(emptySummary.dominantState == nil)
+        #expect(emptySummary.latestState == nil)
+
+        // 2. Non-contiguous isolated calm buckets across all 4 physiological stress states (no cross-gap smoothing!)
+        //    rhrBaseline = 56 -> daytimeHrBaseline = 64, hrvBaseline = 60, tempBaseline = 34.0
+        let b0 = baseMs + 4 * bucketMs   // Restored: low HR (52), high HRV (95), warm skin (+0.4C)
+        let b1 = baseMs + 6 * bucketMs   // Relaxed: calm HR (60), good HRV (70), neutral skin (0.0C)
+        let b2 = baseMs + 8 * bucketMs   // Engaged: moderately elevated HR (69), slightly lower HRV (52), mild cooling (-0.1C) -> ~63.5
+        let b3 = baseMs + 10 * bucketMs  // Stressed: high calm HR (88), low HRV (24), peripheral cooling (-0.7C)
+
+        let stateSamples: [(timestampMs: Int64, heartRateBpm: Double, rmssdMs: Double, motionIntensity: Double)] = [
+            (b0 + 60_000, 52, 95, 0.05),
+            (b1 + 60_000, 60, 70, 0.08),
+            (b2 + 60_000, 69, 52, 0.10),
+            (b3 + 60_000, 88, 24, 0.05)
+        ]
+        let stateTemps: [(timestampMs: Int64, celsius: Double)] = [
+            (b0 + 60_000, 34.4),
+            (b1 + 60_000, 34.0),
+            (b2 + 60_000, 33.9),
+            (b3 + 60_000, 33.3)
+        ]
+
+        let statesSummary = SignalProcessor.computeDaytimeStress(
+            dateString: "2026-12-24",
+            samples: stateSamples,
+            temperatureSamples: stateTemps,
+            excludedWindowsMs: [],
+            activeMetTimestampsMs: [],
+            restingHeartRateBaseline: 56.0,
+            hrvBaseline: 60.0,
+            temperatureBaseline: 34.0
+        )
+        #expect(statesSummary.validBucketCount == 4)
+        #expect(statesSummary.totalTrackedMinutes == 60)
+        #expect(statesSummary.restoredMinutes == 15)
+        #expect(statesSummary.relaxedMinutes == 15)
+        #expect(statesSummary.engagedMinutes == 15)
+        #expect(statesSummary.stressedMinutes == 15)
+        #expect(statesSummary.buckets.map(\.state) == [.restored, .relaxed, .engaged, .stressed])
+        #expect(statesSummary.latestState == .stressed)
+        #expect(statesSummary.buckets[3].temperatureDeltaC == -0.7)
+
+        // 3. Contiguous 3-bucket [0.2, 0.6, 0.2] smoothing check
+        let c0 = baseMs + 20 * bucketMs
+        let c1 = c0 + bucketMs
+        let c2 = c0 + 2 * bucketMs
+        let contiguous = SignalProcessor.computeDaytimeStress(
+            dateString: "2026-12-24",
+            samples: [
+                (c0 + 60_000, 52, 95, 0.05), // raw ~17.5 (restored)
+                (c1 + 60_000, 88, 24, 0.05), // raw ~96.5 (stressed)
+                (c2 + 60_000, 52, 95, 0.05)  // raw ~17.5 (restored)
+            ],
+            temperatureSamples: [],
+            excludedWindowsMs: [],
+            activeMetTimestampsMs: [],
+            restingHeartRateBaseline: 56.0,
+            hrvBaseline: 60.0,
+            temperatureBaseline: nil
+        )
+        #expect(contiguous.validBucketCount == 3)
+        // Middle spike is damped by [0.2, 0.6, 0.2] neighbors vs isolated raw score (~96.5 -> ~60-66)
+        #expect(contiguous.buckets[1].stressIndex < 72.0)
+        #expect(contiguous.buckets[1].stressIndex > contiguous.buckets[0].stressIndex)
+
+        // 4. DEC-005 non-diagnostic wording check across stress state labels
+        let prohibited = ["anxiety", "disorder", "diagnos", "clinical", "panic", "cortisol"]
+        for st in DaytimeStressState.allCases {
+            let lower = st.displayName.lowercased()
+            for term in prohibited {
+                #expect(!lower.contains(term))
+            }
+        }
+    }
 }
 

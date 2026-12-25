@@ -1739,4 +1739,118 @@ struct OpenRingAITests {
         #expect(captured.count == 1)
         #expect(captured[0].contains("Yesterday Workouts: Running 42m (avg 154 bpm, 24m Z4-5, 410 kcal)"))
     }
+
+    // MARK: - v0.9 SpO2 & Daytime Stress Prompt Integration + DEC-005 Clinical Denylist
+
+    @Test("PromptBuilder emits compact SpO2 and Yesterday Stress lines with unchanged systemPromptPrefix and zero DEC-005 forbidden clinical terms")
+    func testPromptBuilderSpO2AndDaytimeStressNonDiagnosticCompliance() async throws {
+        let eval = DailyEvaluationRecord(
+            evaluationDate: "2026-12-24",
+            readinessScore: 84,
+            sleepScore: 80,
+            rhrBaseline: 54.0,
+            hrvBaseline: 60.0,
+            overnightSpO2Average: 97.4,
+            breathingRegularityTier: .optimal,
+            generatedAt: 1_000
+        )
+        let episode = SleepEpisodeRecord(
+            sessionId: "sleep_1",
+            startTime: 1_000,
+            endTime: 26_200_000,
+            durationSeconds: 25_200,
+            efficiencyRatio: 0.90,
+            deepSleepSeconds: 5400,
+            remSleepSeconds: 5400,
+            lightSleepSeconds: 11_880,
+            awakeSeconds: 2520,
+            lowestHeartRate: 54,
+            averageHeartRate: 57.0,
+            averageRmssd: 60.0,
+            temperatureDeviation: 0.0,
+            averageSpO2: 97.4,
+            lowestSpO2: 94.0,
+            spo2SampleCount: 24,
+            breathingRegularityTier: .optimal
+        )
+
+        let sufficientStress = DaytimeStressSummary(
+            dateString: "2026-12-23",
+            restoredMinutes: 145,
+            relaxedMinutes: 210,
+            engagedMinutes: 165,
+            stressedMinutes: 45,
+            dominantState: .relaxed,
+            latestState: .restored,
+            averageStressIndex: 42.0,
+            validBucketCount: 12,
+            buckets: []
+        )
+        let sparseStress = DaytimeStressSummary(
+            dateString: "2026-12-23",
+            restoredMinutes: 30,
+            relaxedMinutes: 30,
+            engagedMinutes: 0,
+            stressedMinutes: 0,
+            dominantState: .restored,
+            latestState: .relaxed,
+            averageStressIndex: 25.0,
+            validBucketCount: 4, // < 8 buckets -> must be omitted
+            buckets: []
+        )
+
+        let fullPrompt = PromptBuilder.buildPrompt(
+            evaluation: eval,
+            episode: episode,
+            priorDayStress: sufficientStress,
+            format: .qwen3NoThink
+        )
+        // DEC-031 KV-cache prefix MUST remain byte-identical
+        #expect(fullPrompt.hasPrefix(PromptBuilder.systemPromptPrefix(format: .qwen3NoThink)))
+        #expect(fullPrompt.contains("SpO2: 97.4% avg (min 94%, Breathing Regularity: Optimal)"))
+        #expect(fullPrompt.contains("Yesterday Stress: Restored 145m, Relaxed 210m, Engaged 165m, Stressed 45m"))
+
+        let sparsePrompt = PromptBuilder.buildPrompt(
+            evaluation: eval,
+            episode: episode,
+            priorDayStress: sparseStress,
+            format: .qwen3NoThink
+        )
+        #expect(!sparsePrompt.contains("Yesterday Stress:"))
+
+        // Automated DEC-005 FDA SaMD forbidden clinical-term denylist check across prompt + enum labels
+        let forbiddenClinicalTerms = [
+            "apnea", "hypoxia", "hypoxemia", "desaturation",
+            "anxiety", "disorder", "disease", "syndrome", "pathology"
+        ]
+        var auditSurface = fullPrompt.lowercased()
+        for tier in [BreathingRegularityTier.optimal, .good, .fair, .variationsNoted] {
+            auditSurface.append(" " + tier.displayName.lowercased())
+        }
+        for state in DaytimeStressState.allCases {
+            auditSurface.append(" " + state.displayName.lowercased())
+        }
+        let statusTable = PromptBuilder.buildBiometricStatusTable(
+            evaluation: eval,
+            episode: episode,
+            priorDayStress: sufficientStress
+        )
+        #expect(!statusTable.lowercased().contains("diagnos"))
+
+        for term in forbiddenClinicalTerms {
+            #expect(!auditSurface.contains(term), "DEC-005 violation: found forbidden clinical term '\(term)'")
+        }
+
+        // Verify LLMInferenceService preserves overnightSpO2Average & breathingRegularityTier across synthesis persistence
+        let db = try DatabaseService(inMemory: true)
+        try await db.saveDailyEvaluation(eval)
+        let capturing = CapturingBackend()
+        let service = LLMInferenceService(backend: capturing, database: db, isForeground: true)
+        let stream = try await service.synthesizeDailyRecovery(for: eval.evaluationDate)
+        for await _ in stream {}
+
+        let persisted = try #require(try await db.fetchDailyEvaluation(for: eval.evaluationDate))
+        #expect(persisted.overnightSpO2Average == 97.4)
+        #expect(persisted.breathingRegularityTier == .optimal)
+    }
 }

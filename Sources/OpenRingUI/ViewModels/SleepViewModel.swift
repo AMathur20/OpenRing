@@ -32,6 +32,15 @@ public final class SleepViewModel: ObservableObject {
     @Published public private(set) var averageRmssd: Double = 0.0
     @Published public private(set) var temperatureDeviation: Double = 0.0
 
+    // Overnight Blood Oxygen (SpO2) & Breathing Regularity (v0.9, DEC-005 Non-Diagnostic)
+    @Published public private(set) var averageSpO2: Double? = nil
+    @Published public private(set) var lowestSpO2: Double? = nil
+    @Published public private(set) var highestSpO2: Double? = nil
+    @Published public private(set) var spo2SampleCount: Int = 0
+    @Published public private(set) var breathingRegularityTier: BreathingRegularityTier? = nil
+
+    public var hasOvernightSpO2: Bool { averageSpO2 != nil }
+
     /// Raw signed nocturnal temperature offset in degrees Celsius when a sleep session is loaded.
     public var temperatureOffsetCelsius: Double? { hasSleepSession ? temperatureDeviation : nil }
 
@@ -205,9 +214,39 @@ public final class SleepViewModel: ObservableObject {
                 let parsedWakeDate = Self.parseDateString(wakeDateStr) ?? wakeDate
                 let evaluation = try? await database.fetchDailyEvaluation(for: wakeDateStr)
                 let hypnogramResult = await buildHypnogramData(for: episode)
+                let spo2Samples = (try? await database.fetchSpO2Samples(from: episode.startTime, to: episode.endTime)) ?? []
 
                 // Discard stale async completions if a newer load started while awaiting SQLite.
                 guard loadGeneration == generation else { return }
+
+                // Resolve overnight SpO2 & Breathing Regularity (preferring persisted episode fields + sample max).
+                let resolvedAverageSpO2: Double?
+                let resolvedLowestSpO2: Double?
+                let resolvedHighestSpO2: Double?
+                let resolvedSpO2Count: Int
+                let resolvedRegularityTier: BreathingRegularityTier?
+                if let epAvg = episode.averageSpO2 {
+                    resolvedAverageSpO2 = epAvg
+                    resolvedLowestSpO2 = episode.lowestSpO2 ?? spo2Samples.map(\.spo2Percent).min()
+                    resolvedHighestSpO2 = spo2Samples.map(\.spo2Percent).max()
+                    resolvedSpO2Count = episode.spo2SampleCount ?? spo2Samples.count
+                    resolvedRegularityTier = episode.breathingRegularityTier
+                } else if let computedSpO2 = SignalProcessor.computeSpO2Summary(
+                    samples: spo2Samples.map { ($0.timestamp, $0.spo2Percent) },
+                    sleepDurationHours: Double(max(episode.durationSeconds, 3600)) / 3600.0
+                ) {
+                    resolvedAverageSpO2 = computedSpO2.averageSpO2
+                    resolvedLowestSpO2 = computedSpO2.lowestSpO2
+                    resolvedHighestSpO2 = computedSpO2.highestSpO2
+                    resolvedSpO2Count = computedSpO2.sampleCount
+                    resolvedRegularityTier = computedSpO2.regularityTier
+                } else {
+                    resolvedAverageSpO2 = nil
+                    resolvedLowestSpO2 = nil
+                    resolvedHighestSpO2 = nil
+                    resolvedSpO2Count = 0
+                    resolvedRegularityTier = nil
+                }
 
                 // Compute final score BEFORE committing so ScoreGaugeView never flashes a transient score/color.
                 let finalScore: Int
@@ -274,6 +313,11 @@ public final class SleepViewModel: ObservableObject {
                 self.averageHeartRate = episode.averageHeartRate
                 self.averageRmssd = episode.averageRmssd
                 self.temperatureDeviation = episode.temperatureDeviation
+                self.averageSpO2 = resolvedAverageSpO2
+                self.lowestSpO2 = resolvedLowestSpO2
+                self.highestSpO2 = resolvedHighestSpO2
+                self.spo2SampleCount = resolvedSpO2Count
+                self.breathingRegularityTier = resolvedRegularityTier
                 self.sleepScore = finalScore
                 self.sleepTitle = finalTitle
                 self.sleepContributors = finalContributors
@@ -289,6 +333,11 @@ public final class SleepViewModel: ObservableObject {
                 self.sleepScore = 0
                 self.sleepTitle = "Pair Ring to Begin"
                 self.sleepContributors = nil
+                self.averageSpO2 = nil
+                self.lowestSpO2 = nil
+                self.highestSpO2 = nil
+                self.spo2SampleCount = 0
+                self.breathingRegularityTier = nil
                 self.hypnogramEpochs = []
                 self.isUsingHardwareStages = false
             }
@@ -296,6 +345,11 @@ public final class SleepViewModel: ObservableObject {
             guard loadGeneration == generation else { return }
             self.selectedEpoch = nil
             self.hasSleepSession = false
+            self.averageSpO2 = nil
+            self.lowestSpO2 = nil
+            self.highestSpO2 = nil
+            self.spo2SampleCount = 0
+            self.breathingRegularityTier = nil
             self.lastErrorMessage = "Failed to load sleep data: \(error.localizedDescription)"
             diagnosticLogger.logAsync(.app, level: .error, "SleepViewModel.loadSleep failed: \(error.localizedDescription)")
         }
@@ -319,6 +373,11 @@ public final class SleepViewModel: ObservableObject {
         self.averageHeartRate = episode.averageHeartRate
         self.averageRmssd = episode.averageRmssd
         self.temperatureDeviation = episode.temperatureDeviation
+        self.averageSpO2 = episode.averageSpO2
+        self.lowestSpO2 = episode.lowestSpO2
+        self.highestSpO2 = nil
+        self.spo2SampleCount = episode.spo2SampleCount ?? 0
+        self.breathingRegularityTier = episode.breathingRegularityTier
 
         // Calculate deterministic sleep score
         let score = SignalProcessor.computeSleepScore(

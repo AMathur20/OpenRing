@@ -236,19 +236,114 @@ public struct RawIBIEvent: Sendable, Codable, Equatable {
 }
 
 /// Nocturnal blood oxygen saturation (SpO2) event (Tags 0x6F, 0x70).
+/// Supports both multi-sample Gen 3 payloads (`[headerFlags][per-second SpO2 bytes...]`)
+/// and single-sample legacy payloads (`[spo2Percent][qualityOrFlags]`).
 public struct SpO2Event: Sendable, Codable, Equatable {
     public let spo2Percent: UInt8
+    public let spo2Values: [UInt8]
+    public let headerFlags: UInt8
     public let qualityOrFlags: UInt8
     public let rawBody: Data
 
+    public init(spo2Percent: UInt8, spo2Values: [UInt8], headerFlags: UInt8, rawBody: Data) {
+        self.spo2Percent = spo2Percent
+        self.spo2Values = spo2Values
+        self.headerFlags = headerFlags
+        self.qualityOrFlags = headerFlags
+        self.rawBody = rawBody
+    }
+
     public init(spo2Percent: UInt8, qualityOrFlags: UInt8, rawBody: Data) {
         self.spo2Percent = spo2Percent
+        self.spo2Values = (70...100).contains(spo2Percent) ? [spo2Percent] : []
+        self.headerFlags = qualityOrFlags
         self.qualityOrFlags = qualityOrFlags
         self.rawBody = rawBody
     }
 
     public var isValid: Bool {
-        (70...100).contains(spo2Percent)
+        if !spo2Values.isEmpty {
+            return spo2Values.allSatisfy { (70...100).contains($0) }
+        }
+        return (70...100).contains(spo2Percent)
+    }
+}
+
+/// Structural SpO2 DC optical baseline event (Tag 0x77).
+public struct SpO2DCEvent: Sendable, Codable, Equatable {
+    public let baseValue24Bit: UInt32
+    public let rawBody: Data
+
+    public init(baseValue24Bit: UInt32, rawBody: Data) {
+        self.baseValue24Bit = baseValue24Bit
+        self.rawBody = rawBody
+    }
+}
+
+/// Hardware feature lifecycle/session transition event (Tag 0x6C, 3B and 7B Gen 3 payloads).
+public struct FeatureSessionEvent: Sendable, Codable, Equatable {
+    public let featureId: UInt8
+    public let modeOrTransition: UInt8
+    public let stateOrFlags: UInt8
+    public let rawBody: Data
+
+    public init(featureId: UInt8, modeOrTransition: UInt8, stateOrFlags: UInt8, rawBody: Data) {
+        self.featureId = featureId
+        self.modeOrTransition = modeOrTransition
+        self.stateOrFlags = stateOrFlags
+        self.rawBody = rawBody
+    }
+}
+
+/// Firmware diagnostic/trace log event carrying optional printable ASCII text (Tags 0x43, 0x45, 0x61).
+public struct RingDebugEvent: Sendable, Codable, Equatable {
+    public let tag: UInt8
+    public let asciiMessage: String?
+    public let rawBody: Data
+
+    public init(tag: UInt8, asciiMessage: String?, rawBody: Data) {
+        self.tag = tag
+        self.asciiMessage = asciiMessage
+        self.rawBody = rawBody
+    }
+}
+
+/// Structural nocturnal PPG amplitude block emitted at 30-second sleep cadence (Tag 0x4A).
+public struct PPGAmplitudeEvent: Sendable, Codable, Equatable {
+    public let headerValue: UInt16
+    public let valuesUInt16: [UInt16]
+    public let rawBody: Data
+
+    public init(headerValue: UInt16, valuesUInt16: [UInt16], rawBody: Data) {
+        self.headerValue = headerValue
+        self.valuesUInt16 = valuesUInt16
+        self.rawBody = rawBody
+    }
+}
+
+/// Structural sleep session metadata record preserved losslessly (Tag 0x5C).
+public struct SleepSessionMetaEvent: Sendable, Codable, Equatable {
+    public let rawBytes: [UInt8]
+    public let rawBody: Data
+
+    public init(rawBytes: [UInt8], rawBody: Data) {
+        self.rawBytes = rawBytes
+        self.rawBody = rawBody
+    }
+}
+
+/// Structural signed sensor block supporting both 9-byte (`[u8][4 x Int16 LE]`) and 13-byte (`[u8][4 x Int24 LE]`) Gen 3 payloads (Tag 0x6D).
+public struct SignedSensorBlockEvent: Sendable, Codable, Equatable {
+    public let headerByte: UInt8
+    public let int16Values: [Int16]
+    public let int24Values: [Int32]
+    public let rawBody: Data
+
+    public init(headerByte: UInt8, int16Values: [Int16], int24Values: [Int32], rawBody: Data) {
+        self.headerByte = headerByte
+        self.int16Values = int16Values
+        self.int24Values = int24Values
+        self.rawBody = rawBody
     }
 }
 
@@ -478,6 +573,24 @@ public enum EventPayload: Sendable, Codable, Equatable {
 
     /// Blood oxygen saturation (SpO2) reading (Tags 0x6F, 0x70).
     case spo2(SpO2Event)
+
+    /// Structural SpO2 DC optical baseline stream (Tag 0x77).
+    case spo2DC(SpO2DCEvent)
+
+    /// Hardware feature session/transition record (Tag 0x6C).
+    case featureSession(FeatureSessionEvent)
+
+    /// Firmware ASCII diagnostic/trace event (Tags 0x43, 0x45, 0x61).
+    case debug(RingDebugEvent)
+
+    /// Structural nocturnal PPG amplitude block (Tag 0x4A).
+    case ppgAmplitude(PPGAmplitudeEvent)
+
+    /// Structural sleep session metadata record (Tag 0x5C).
+    case sleepSessionMeta(SleepSessionMetaEvent)
+
+    /// Structural signed sensor telemetry block (Tag 0x6D).
+    case signedSensorBlock(SignedSensorBlockEvent)
     
     /// High-resolution inter-beat intervals in milliseconds (Tags 0x44, 0x60, 0x80).
     case interBeatIntervals(ibiMs: [UInt16], quality: [UInt8])

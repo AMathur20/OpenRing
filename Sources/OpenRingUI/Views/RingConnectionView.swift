@@ -163,7 +163,68 @@ public struct RingConnectionView: View {
                 }
             }
 
-            // Section 3: Sync, Pairing Guide & Disconnect
+            // Section 3: Gen 3 Ring Features (visible when connected & authenticated)
+            if viewModel.isConnectedAndAuthenticated {
+                Section {
+                    Toggle(isOn: spo2ToggleBinding) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "lungs.fill")
+                                .foregroundColor(Theme.nominal)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Overnight SpO2 Sensing")
+                                    .foregroundColor(.primary)
+                                Text(spo2StatusSubtitle)
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                            if viewModel.isUpdatingSpO2Mode {
+                                Spacer()
+                                ProgressView()
+                                    .scaleEffect(0.75)
+                            }
+                        }
+                    }
+                    .disabled(isFeatureToggleDisabled)
+
+                    if let featureError = viewModel.featureStatusError {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundColor(Theme.critical)
+                            Text(featureError)
+                                .font(.caption2)
+                                .foregroundColor(Theme.critical)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                } header: {
+                    HStack {
+                        Text("Gen 3 Ring Features")
+                        Spacer()
+                        if viewModel.isRefreshingFeatures {
+                            ProgressView()
+                                .scaleEffect(0.7)
+                        } else {
+                            Button {
+                                Task { await viewModel.refreshRingFeatureStatuses() }
+                            } label: {
+                                Label("Refresh", systemImage: "arrow.clockwise")
+                                    .font(.caption2)
+                                    .textCase(nil)
+                            }
+                            .disabled(
+                                viewModel.isUpdatingSpO2Mode
+                                || viewModel.isRunningWorkoutProbe
+                                || viewModel.isSyncing
+                            )
+                        }
+                    }
+                } footer: {
+                    Text("Enabling red/infrared Blood Oxygen sensing during sleep increases overnight ring battery usage.")
+                }
+            }
+
+            // Section 4: Sync, Pairing Guide & Disconnect
             Section("Ring Controls") {
                 Button {
                     Task { await viewModel.requestHistorySync() }
@@ -197,6 +258,11 @@ public struct RingConnectionView: View {
             }
         }
         .navigationTitle("Ring Connection")
+        .task(id: viewModel.isConnectedAndAuthenticated) {
+            if viewModel.isConnectedAndAuthenticated && viewModel.ringFeatureStatuses.isEmpty {
+                await viewModel.refreshRingFeatureStatuses()
+            }
+        }
         .sheet(isPresented: $viewModel.showingOnboardingSheet) {
             PairingOnboardingSheet(viewModel: viewModel) {
                 viewModel.showingOnboardingSheet = false
@@ -205,6 +271,29 @@ public struct RingConnectionView: View {
     }
 
     // MARK: - Helpers
+
+    private var isFeatureToggleDisabled: Bool {
+        viewModel.isUpdatingSpO2Mode
+        || viewModel.isRefreshingFeatures
+        || viewModel.isRunningWorkoutProbe
+        || viewModel.isSyncing
+    }
+
+    private var spo2ToggleBinding: Binding<Bool> {
+        Binding(
+            get: { viewModel.isSpO2SensingEnabled },
+            set: { enabled in
+                Task { await viewModel.setSpO2SensingEnabled(enabled) }
+            }
+        )
+    }
+
+    private var spo2StatusSubtitle: String {
+        if let status = viewModel.ringFeatureStatuses.first(where: { $0.feature == .spo2 }) {
+            return "Hardware Mode: \(status.modeDisplayName) (0x04)"
+        }
+        return viewModel.isRefreshingFeatures ? "Querying ring feature status..." : "Hardware Mode: Unknown (0x04)"
+    }
 
     private var bleStatusColor: Color {
         switch viewModel.bleState {

@@ -56,14 +56,21 @@ public final class OuraRingMock: NSObject, CBPeripheralManagerDelegate, @uncheck
     private var _negotiatedMTU: Int = 20
     private var _isWaitingForSubscribers: Bool = false
     
+    private static func defaultFeatureModes() -> [UInt8: UInt8] {
+        [
+            OuraFeatureId.daytimeHR.rawValue: OuraFeatureMode.automatic.rawValue,
+            OuraFeatureId.exerciseHR.rawValue: OuraFeatureMode.off.rawValue,
+            OuraFeatureId.spo2.rawValue: OuraFeatureMode.off.rawValue,
+            OuraFeatureId.realSteps.rawValue: OuraFeatureMode.automatic.rawValue,
+            OuraFeatureId.cvaPPGSampler.rawValue: OuraFeatureMode.off.rawValue
+        ]
+    }
+
     // Paginated 0x10 history stream state
     private var _cachedHistoryEntries: [MockHistoryEntry] = []
     private var _nextHistoryIndex: Int = 0
     private var _lastPageEndTimestamp: UInt32? = nil
-    private var _featureModes: [UInt8: UInt8] = [
-        OuraFeatureId.daytimeHR.rawValue: OuraFeatureMode.automatic.rawValue,
-        OuraFeatureId.exerciseHR.rawValue: OuraFeatureMode.off.rawValue
-    ]
+    private var _featureModes: [UInt8: UInt8] = OuraRingMock.defaultFeatureModes()
     private var _realtimeMeasurementsEnabled: Bool = false
     private var _workoutTraceSequence: UInt8 = 1
     private var _workoutPollStep: Int = 0
@@ -178,10 +185,7 @@ public final class OuraRingMock: NSObject, CBPeripheralManagerDelegate, @uncheck
             self._cachedHistoryEntries.removeAll()
             self._nextHistoryIndex = 0
             self._lastPageEndTimestamp = nil
-            self._featureModes = [
-                OuraFeatureId.daytimeHR.rawValue: OuraFeatureMode.automatic.rawValue,
-                OuraFeatureId.exerciseHR.rawValue: OuraFeatureMode.off.rawValue
-            ]
+            self._featureModes = Self.defaultFeatureModes()
             self._realtimeMeasurementsEnabled = false
             self._workoutTraceSequence = 1
             self._workoutPollStep = 0
@@ -199,10 +203,7 @@ public final class OuraRingMock: NSObject, CBPeripheralManagerDelegate, @uncheck
         _cachedHistoryEntries.removeAll()
         _nextHistoryIndex = 0
         _lastPageEndTimestamp = nil
-        _featureModes = [
-            OuraFeatureId.daytimeHR.rawValue: OuraFeatureMode.automatic.rawValue,
-            OuraFeatureId.exerciseHR.rawValue: OuraFeatureMode.off.rawValue
-        ]
+        _featureModes = Self.defaultFeatureModes()
         _realtimeMeasurementsEnabled = false
         _workoutTraceSequence = 1
         _workoutPollStep = 0
@@ -409,8 +410,9 @@ public final class OuraRingMock: NSObject, CBPeripheralManagerDelegate, @uncheck
             lock.unlock()
             
             lock.lock()
+            let includeSpO2 = (_featureModes[OuraFeatureId.spo2.rawValue] ?? OuraFeatureMode.off.rawValue) != OuraFeatureMode.off.rawValue
             if _cachedHistoryEntries.isEmpty {
-                let rawStream = generator.generateFullNightStream()
+                let rawStream = generator.generateFullNightStream(includeSpO2: includeSpO2)
                 let parsedPackets = Packet.parseMany(from: rawStream)
                 _cachedHistoryEntries = parsedPackets.map { pkt in
                     let ts: UInt32
@@ -477,16 +479,22 @@ public final class OuraRingMock: NSObject, CBPeripheralManagerDelegate, @uncheck
             lock.lock()
             if extTag == 0x22, b.count >= 3 {
                 mode = b[2]
+                let previousMode = _featureModes[featureId]
                 _featureModes[featureId] = mode
                 if featureId == OuraFeatureId.exerciseHR.rawValue && mode == OuraFeatureMode.requested.rawValue {
                     _workoutPollStep = 0
                     _workoutTraceSequence = 1
                 }
+                if featureId == OuraFeatureId.spo2.rawValue && previousMode != mode {
+                    _cachedHistoryEntries.removeAll()
+                    _nextHistoryIndex = 0
+                    _lastPageEndTimestamp = nil
+                }
                 lock.unlock()
                 log(String(format: "Feature 0x2F/0x22 (fid=0x%02X mode=0x%02X): replying 0x2F/0x23 status=0x00", featureId, mode))
                 return Packet(tag: 0x2F, payload: Data([0x23, featureId, 0x00])).encode()
             } else {
-                mode = _featureModes[featureId] ?? (featureId == OuraFeatureId.exerciseHR.rawValue ? OuraFeatureMode.off.rawValue : OuraFeatureMode.automatic.rawValue)
+                mode = _featureModes[featureId] ?? OuraFeatureMode.off.rawValue
             }
             lock.unlock()
             let activeState: UInt8 = (mode == OuraFeatureMode.requested.rawValue) ? 0x02 : (mode == OuraFeatureMode.automatic.rawValue ? 0x01 : 0x00)
@@ -509,7 +517,13 @@ public final class OuraRingMock: NSObject, CBPeripheralManagerDelegate, @uncheck
             let featureId = b[0]
             let mode = b[1]
             lock.lock()
+            let previousMode = _featureModes[featureId]
             _featureModes[featureId] = mode
+            if featureId == OuraFeatureId.spo2.rawValue && previousMode != mode {
+                _cachedHistoryEntries.removeAll()
+                _nextHistoryIndex = 0
+                _lastPageEndTimestamp = nil
+            }
             lock.unlock()
             log(String(format: "SetFeatureMode (0x22 -> 0x23): fid=0x%02X mode=0x%02X", featureId, mode))
             return Packet(tag: 0x23, payload: Data([0x00, featureId, mode])).encode()
@@ -632,10 +646,7 @@ public final class OuraRingMock: NSObject, CBPeripheralManagerDelegate, @uncheck
             _cachedHistoryEntries.removeAll()
             _nextHistoryIndex = 0
             _lastPageEndTimestamp = nil
-            _featureModes = [
-                OuraFeatureId.daytimeHR.rawValue: OuraFeatureMode.automatic.rawValue,
-                OuraFeatureId.exerciseHR.rawValue: OuraFeatureMode.off.rawValue
-            ]
+            _featureModes = Self.defaultFeatureModes()
             _realtimeMeasurementsEnabled = false
             _workoutTraceSequence = 1
             _workoutPollStep = 0

@@ -90,12 +90,12 @@ struct OpenRingUITests {
         #expect(TemperatureUnit.current == .celsius)
     }
 
-    @Test("OpenRingVersion exposes canonical v0.8 app version, release tag, and GitHub release URL")
+    @Test("OpenRingVersion exposes canonical v0.9 app version, release tag, and GitHub release URL")
     func testOpenRingVersionMetadata() {
-        #expect(OpenRingVersion.appVersion == "0.8.0")
-        #expect(OpenRingVersion.releaseTag == "v0.8")
+        #expect(OpenRingVersion.appVersion == "0.9.0")
+        #expect(OpenRingVersion.releaseTag == "v0.9")
         #expect(OpenRingVersion.githubRepoURL.absoluteString == "https://github.com/AMathur20/OpenRing")
-        #expect(OpenRingVersion.githubReleaseURL.absoluteString == "https://github.com/AMathur20/OpenRing/releases/tag/v0.8")
+        #expect(OpenRingVersion.githubReleaseURL.absoluteString == "https://github.com/AMathur20/OpenRing/releases/tag/v0.9")
     }
 
     @Test("SettingsViewModel observes live LLMInferenceService runtime snapshots without app restart")
@@ -899,7 +899,7 @@ struct OpenRingUITests {
 
         let debugLogSummary = try #require(vm.rawTagSummaries.first(where: { $0.tag == 0x43 }))
         #expect(debugLogSummary.count == 1)
-        #expect(debugLogSummary.isRecognized == false)
+        #expect(debugLogSummary.isRecognized == true)
 
         let unknownSummary = try #require(vm.rawTagSummaries.first(where: { $0.tag == 0x99 }))
         #expect(unknownSummary.isRecognized == false)
@@ -1128,7 +1128,7 @@ struct OpenRingUITests {
             ),
             RawIngestionRecord(
                 receivedTimestamp: nowMs + 1000,
-                packetType: 0x43,
+                packetType: 0x5B,
                 sequenceId: 12,
                 framePayload: Data([0xDE, 0xAD, 0xBE, 0xEF]),
                 ringTimestampDecisec: nil
@@ -1139,11 +1139,11 @@ struct OpenRingUITests {
 
         let report = vm.formattedRawTagInspectorReport()
         #expect(report.contains("OpenRing Raw Event Tag Inspector Report"))
-        #expect(report.contains("Release Tag: v0.8"))
+        #expect(report.contains("Release Tag: \(OpenRingVersion.releaseTag)"))
         #expect(report.contains("Ring Firmware: 3.0.1 | Battery: 84%"))
         #expect(report.contains("=== Observed Packet Tags (2) ==="))
         #expect(report.contains("0x80 green_ibi_quality [Recognized] | 2x"))
-        #expect(report.contains("0x43 debug_log (raw) [Unrecognized (.raw)] | 1x"))
+        #expect(report.contains("0x5B ble_connection (raw) [Unrecognized (.raw)] | 1x"))
         #expect(report.contains("=== Recent Raw Packets (3) ==="))
         #expect(report.contains("seq #11"))
         #expect(report.contains("ringTs=123461"))
@@ -2208,5 +2208,238 @@ struct OpenRingUITests {
         #expect(decodedBundles[0].session.sessionId == "workout_export_1")
         #expect(decodedBundles[0].samples.count == 2)
         #expect(decodedBundles[0].samples[1].hrZone == 5)
+    }
+
+    // MARK: - v0.9 Overnight SpO2, Daytime Stress & Gen 3 Ring Features Tests
+
+    @Test("SleepViewModel exposes overnight SpO2 summary when present and honest empty state when absent")
+    @MainActor
+    func testSleepViewModelOvernightSpO2SummaryAndEmptyState() async throws {
+        let logger = DiagnosticLogger(capacity: 50)
+        let db = try DatabaseService(inMemory: true, logger: logger)
+        let vm = SleepViewModel(database: db)
+
+        let wakeDay1 = try wakeTimestampMs(forDate: "2026-07-01", hour: 7, minute: 0)
+        let startDay1 = wakeDay1 - 28_800_000
+        try await db.saveSleepEpisode(SleepEpisodeRecord(
+            sessionId: "sleep_\(startDay1)",
+            startTime: startDay1,
+            endTime: wakeDay1,
+            durationSeconds: 28_800,
+            efficiencyRatio: 0.90,
+            deepSleepSeconds: 5_400,
+            remSleepSeconds: 5_400,
+            lightSleepSeconds: 15_120,
+            awakeSeconds: 2_880,
+            lowestHeartRate: 51,
+            averageHeartRate: 55.0,
+            averageRmssd: 62.0,
+            temperatureDeviation: 0.0,
+            sleepStages: [.light, .deep, .rem, .light]
+        ))
+
+        let wakeDay2 = try wakeTimestampMs(forDate: "2026-07-02", hour: 7, minute: 0)
+        let startDay2 = wakeDay2 - 28_800_000
+        try await db.saveSleepEpisode(SleepEpisodeRecord(
+            sessionId: "sleep_\(startDay2)",
+            startTime: startDay2,
+            endTime: wakeDay2,
+            durationSeconds: 28_800,
+            efficiencyRatio: 0.92,
+            deepSleepSeconds: 6_000,
+            remSleepSeconds: 6_000,
+            lightSleepSeconds: 14_400,
+            awakeSeconds: 2_400,
+            lowestHeartRate: 49,
+            averageHeartRate: 53.0,
+            averageRmssd: 68.0,
+            temperatureDeviation: -0.05,
+            sleepStages: [.light, .deep, .rem, .light],
+            averageSpO2: 97.5,
+            lowestSpO2: 95.0,
+            spo2SampleCount: 6,
+            breathingRegularityTier: .optimal
+        ))
+        try await db.saveSpO2Samples([
+            SpO2SampleRecord(timestamp: startDay2 + 3_600_000, spo2Percent: 98.0, qualityOrFlags: 1, tag: 0x6F),
+            SpO2SampleRecord(timestamp: startDay2 + 7_200_000, spo2Percent: 99.0, qualityOrFlags: 1, tag: 0x6F),
+            SpO2SampleRecord(timestamp: startDay2 + 10_800_000, spo2Percent: 97.0, qualityOrFlags: 1, tag: 0x6F),
+            SpO2SampleRecord(timestamp: startDay2 + 14_400_000, spo2Percent: 95.0, qualityOrFlags: 1, tag: 0x6F),
+            SpO2SampleRecord(timestamp: startDay2 + 18_000_000, spo2Percent: 98.0, qualityOrFlags: 1, tag: 0x6F),
+            SpO2SampleRecord(timestamp: startDay2 + 21_600_000, spo2Percent: 98.0, qualityOrFlags: 1, tag: 0x6F)
+        ])
+
+        // Night without SpO2 -> honest empty state
+        await vm.selectDate("2026-07-01")
+        #expect(vm.hasOvernightSpO2 == false)
+        #expect(vm.averageSpO2 == nil)
+        #expect(vm.lowestSpO2 == nil)
+        #expect(vm.highestSpO2 == nil)
+        #expect(vm.spo2SampleCount == 0)
+        #expect(vm.breathingRegularityTier == nil)
+
+        // Night with SpO2 -> full summary & range populated
+        await vm.selectDate("2026-07-02")
+        #expect(vm.hasOvernightSpO2 == true)
+        #expect(vm.averageSpO2 == 97.5)
+        #expect(vm.lowestSpO2 == 95.0)
+        #expect(vm.highestSpO2 == 99.0)
+        #expect(vm.spo2SampleCount == 6)
+        #expect(vm.breathingRegularityTier == .optimal)
+    }
+
+    @Test("DashboardViewModel loads Daytime Stress intraday buckets, multi-day trends, and syncs across DateNavigationHeader")
+    @MainActor
+    func testDashboardViewModelDaytimeStressAndDateNavigation() async throws {
+        let logger = DiagnosticLogger(capacity: 50)
+        let db = try DatabaseService(inMemory: true, logger: logger)
+        let vm = DashboardViewModel(database: db)
+
+        let dates = ["2026-07-03", "2026-07-04"]
+        for dateStr in dates {
+            let wakeMs = try wakeTimestampMs(forDate: dateStr, hour: 7, minute: 0)
+            try await db.saveDailyEvaluation(DailyEvaluationRecord(
+                evaluationDate: dateStr,
+                readinessScore: 84,
+                sleepScore: 85,
+                rhrBaseline: 52.0,
+                hrvBaseline: 65.0,
+                temperatureBaseline: 36.2,
+                generatedAt: wakeMs
+            ))
+
+            let morningMs = try wakeTimestampMs(forDate: dateStr, hour: 10, minute: 0)
+            let afternoonMs = try wakeTimestampMs(forDate: dateStr, hour: 14, minute: 0)
+            try await db.saveBiometricSamples([
+                BiometricSampleRecord(timestamp: morningMs, heartRateBpm: 56.0, rmssdMs: 74.0, motionIntensity: 0.05, ppgSignalQuality: 0.96),
+                BiometricSampleRecord(timestamp: morningMs + 300_000, heartRateBpm: 58.0, rmssdMs: 72.0, motionIntensity: 0.06, ppgSignalQuality: 0.95),
+                BiometricSampleRecord(timestamp: afternoonMs, heartRateBpm: 82.0, rmssdMs: 28.0, motionIntensity: 0.08, ppgSignalQuality: 0.94),
+                BiometricSampleRecord(timestamp: afternoonMs + 300_000, heartRateBpm: 84.0, rmssdMs: 26.0, motionIntensity: 0.07, ppgSignalQuality: 0.94)
+            ])
+            try await db.saveTemperatureRecords([
+                TemperatureTelemetryRecord(timestamp: morningMs, rawCelsius: 36.4, baselineOffsetCelsius: 0.2),
+                TemperatureTelemetryRecord(timestamp: afternoonMs, rawCelsius: 35.8, baselineOffsetCelsius: -0.4)
+            ])
+        }
+
+        await vm.refresh(for: "2026-07-04")
+        #expect(vm.hasDaytimeStress == true)
+        let day2Stress = try #require(vm.daytimeStressSummary)
+        #expect(day2Stress.dateString == "2026-07-04")
+        #expect(day2Stress.validBucketCount == 2)
+        #expect(day2Stress.totalTrackedMinutes == 30)
+        #expect(vm.trendStressSummaries.count == 2)
+        #expect(vm.trendStressSummaries.map(\.dateString) == dates)
+
+        // Navigate backward to 2026-07-03 and confirm Daytime Stress follows date selection
+        await vm.selectPreviousDay()
+        #expect(vm.selectedDateString == "2026-07-03")
+        #expect(vm.daytimeStressSummary?.dateString == "2026-07-03")
+        #expect(vm.daytimeStressSummary?.validBucketCount == 2)
+    }
+
+    @Test("SettingsViewModel guards Gen 3 SpO2 toggle when disconnected, tracks totalSpO2Samples, and exports SpO2/Stress files")
+    @MainActor
+    func testSettingsGen3FeaturesSpO2GuardStatsAndExports() async throws {
+        let logger = DiagnosticLogger(capacity: 50)
+        let db = try DatabaseService(inMemory: true, logger: logger)
+        let bleEngine = BLEEngine(authKey: Data(repeating: 0xCD, count: 16), logger: logger)
+        let vm = SettingsViewModel(
+            database: db,
+            bleEngine: bleEngine,
+            keyStore: InMemoryAuthKeyStore(),
+            diagnosticLogger: logger
+        )
+
+        // Disconnected feature status & SpO2 toggle guards
+        await vm.refreshRingFeatureStatuses()
+        #expect(vm.ringFeatureStatuses.isEmpty)
+        #expect(vm.isRefreshingFeatures == false)
+        #expect(vm.isSpO2SensingEnabled == false)
+
+        await vm.setSpO2SensingEnabled(true)
+        #expect(vm.isUpdatingSpO2Mode == false)
+        #expect(vm.isSpO2SensingEnabled == false)
+        let guardError = try #require(vm.featureStatusError)
+        #expect(guardError.contains("Connect and authenticate"))
+
+        // Seed SpO2 + Daytime Stress data
+        let morningMs = try wakeTimestampMs(forDate: "2026-07-05", hour: 10, minute: 0)
+        try await db.saveSpO2Samples([
+            SpO2SampleRecord(timestamp: morningMs - 14_400_000, spo2Percent: 97.5, qualityOrFlags: 2, tag: 0x6F),
+            SpO2SampleRecord(timestamp: morningMs - 10_800_000, spo2Percent: 98.0, qualityOrFlags: 1, tag: 0x6F)
+        ])
+        try await db.saveDailyEvaluation(DailyEvaluationRecord(
+            evaluationDate: "2026-07-05",
+            readinessScore: 86,
+            sleepScore: 88,
+            rhrBaseline: 52.0,
+            hrvBaseline: 64.0,
+            temperatureBaseline: 36.2,
+            generatedAt: morningMs - 10_800_000
+        ))
+        try await db.saveBiometricSamples([
+            BiometricSampleRecord(timestamp: morningMs, heartRateBpm: 58.0, rmssdMs: 70.0, motionIntensity: 0.05, ppgSignalQuality: 0.96),
+            BiometricSampleRecord(timestamp: morningMs + 300_000, heartRateBpm: 60.0, rmssdMs: 68.0, motionIntensity: 0.06, ppgSignalQuality: 0.95)
+        ])
+
+        await vm.refreshDatabaseStats()
+        #expect(vm.totalSpO2Samples == 2)
+
+        // SpO2 CSV export
+        let spo2CSV = await vm.exportSpO2ToCSV()
+        #expect(spo2CSV.contains("timestampMs,date,spo2Percent,qualityOrFlags,tag"))
+        #expect(spo2CSV.contains(",97.5,2,0x6F"))
+        #expect(vm.exportFormat == "CSV")
+        #expect(vm.exportTitle == "Overnight SpO2 (CSV)")
+        let spo2URL = try #require(vm.exportFileURL)
+        #expect(spo2URL.lastPathComponent == "openring-spo2.csv")
+        #expect(try String(contentsOf: spo2URL, encoding: .utf8) == spo2CSV)
+
+        // Daytime Stress CSV export
+        let stressCSV = await vm.exportDaytimeStressToCSV()
+        #expect(stressCSV.contains("date,bucketStartMs,state,stressIndex,avgHrBpm,avgRmssdMs,tempDeltaC,sampleCount"))
+        #expect(stressCSV.contains("2026-07-05,"))
+        #expect(vm.exportFormat == "CSV")
+        #expect(vm.exportTitle == "Daytime Stress (CSV)")
+        let stressCSVURL = try #require(vm.exportFileURL)
+        #expect(stressCSVURL.lastPathComponent == "openring-daytime-stress.csv")
+        #expect(try String(contentsOf: stressCSVURL, encoding: .utf8) == stressCSV)
+
+        // Daytime Stress JSON export
+        let stressJSON = await vm.exportDaytimeStressToJSON()
+        #expect(vm.exportFormat == "JSON")
+        #expect(vm.exportTitle == "Daytime Stress (JSON)")
+        let stressJSONURL = try #require(vm.exportFileURL)
+        #expect(stressJSONURL.lastPathComponent == "openring-daytime-stress.json")
+        #expect(try String(contentsOf: stressJSONURL, encoding: .utf8) == stressJSON)
+
+        let decodedSummaries = try JSONDecoder().decode([DaytimeStressSummary].self, from: Data(stressJSON.utf8))
+        #expect(decodedSummaries.count == 1)
+        #expect(decodedSummaries[0].dateString == "2026-07-05")
+        #expect(decodedSummaries[0].validBucketCount == 1)
+    }
+
+    @Test("DEC-005 non-diagnostic UI copy check for BreathingRegularityTier and DaytimeStressState display names")
+    func testDec005NonDiagnosticDisplayNamesForSpO2AndDaytimeStress() {
+        let forbiddenClinicalTerms = [
+            "apnea", "hypopnea", "hypoxia", "hypoxemia", "desaturation",
+            "anxiety", "depression", "burnout", "disorder", "diagnos",
+            "clinical", "abnormal", "tachycardia", "arrhythmia", "hypertension"
+        ]
+
+        let allLabels = BreathingRegularityTier.allCases.map(\.displayName)
+            + DaytimeStressState.allCases.map(\.displayName)
+            + OuraFeatureId.allCases.map(\.displayName)
+
+        #expect(BreathingRegularityTier.allCases.map(\.displayName) == ["Optimal", "Good", "Fair", "Variations Noted"])
+        #expect(DaytimeStressState.allCases.map(\.displayName) == ["Restored", "Relaxed", "Engaged", "Stressed"])
+
+        for label in allLabels {
+            let lowered = label.lowercased()
+            for term in forbiddenClinicalTerms {
+                #expect(!lowered.contains(term), "Forbidden clinical term '\(term)' found in '\(label)'")
+            }
+        }
     }
 }

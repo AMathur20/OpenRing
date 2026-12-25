@@ -433,9 +433,71 @@ struct MockGeneratorTests {
         #expect(samples[2].bpm == 132)
         #expect(await engine.workoutStreamState == .idle)
     }
+
+    @Test("v0.9 OuraRingMock tracks all 5 OuraFeatureIds and emits synthetic 0x6F SpO2 events when spo2 is enabled")
+    func testOuraRingMockFeatureStatusesAndSpO2Emission() async throws {
+        let mock = OuraRingMock()
+        let engine = BLEEngine(authKey: OuraRingMock.defaultAuthKey)
+        await engine.setFeatureQueryTimingForMockTest(timeoutNanos: 500_000_000, spacingNanos: 5_000_000)
+
+        await engine.setTestWriteHandlerForMockTest { data in
+            if let resp = mock.processCommand(data) {
+                Task { await engine.handleIncomingNotification(data: resp) }
+            }
+        }
+
+        // Authenticate via 0x2F challenge-response
+        await engine.simulateAuthWithMock(mock: mock)
+        #expect(mock.isAuthenticated == true)
+        #expect(await engine.state == .connected(authenticated: true))
+
+        // 1. Default status for all 5 OuraFeatureIds
+        let statuses = try await engine.queryAllFeatureStatuses()
+        #expect(statuses.count == 5)
+        let byFeature = Dictionary(uniqueKeysWithValues: statuses.map { ($0.feature, $0) })
+        #expect(byFeature[.daytimeHR]?.mode == .automatic)
+        #expect(byFeature[.exerciseHR]?.mode == .off)
+        #expect(byFeature[.spo2]?.mode == .off)
+        #expect(byFeature[.realSteps]?.mode == .automatic)
+        #expect(byFeature[.cvaPPGSampler]?.mode == .off)
+
+        // 2. Enable Overnight SpO2 via setFeatureMode -> read-back confirms .automatic
+        let enabledSpo2 = try await engine.setFeatureMode(.spo2, mode: .automatic)
+        #expect(enabledSpo2.mode == .automatic)
+        #expect(enabledSpo2.isEnabled == true)
+
+        // 3. Subsequent 0x10 history sync emits valid multi-sample 0x6F SpO2 events alongside the 190 baseline events
+        let fullBytes = try #require(mock.processCommand(OuraProtocolRequests.getEvents(startTimestamp: 0, maxEvents: 255)))
+        let reassembler = PacketReassemblyEngine()
+        let events = await reassembler.ingestAndExtractEvents(fullBytes)
+        let spo2Events = events.compactMap { evt -> SpO2Event? in
+            if case .spo2(let spo2) = evt.payload { return spo2 }
+            return nil
+        }
+        #expect(spo2Events.count == 14)
+        #expect(spo2Events.allSatisfy { $0.isValid && $0.spo2Values.count == 5 })
+        #expect(events.count == 204) // 190 baseline + 14 SpO2 0x6F events
+
+        // Feed decoded mock SpO2 samples into SignalProcessor.computeSpO2Summary
+        let flatSamples: [(timestampMs: Int64, spo2Percent: Double)] = events.enumerated().flatMap { idx, evt -> [(Int64, Double)] in
+            guard case .spo2(let spo2) = evt.payload else { return [] }
+            let baseMs = Int64(evt.timestampDeciseconds) * 100
+            return spo2.spo2Values.enumerated().map { offset, val in
+                (baseMs + Int64(offset + idx) * 1_000, Double(val))
+            }
+        }
+        let summary = try #require(SignalProcessor.computeSpO2Summary(samples: flatSamples, sleepDurationHours: 7.0))
+        #expect(summary.sampleCount == 70)
+        #expect(summary.averageSpO2 >= 95.0 && summary.averageSpO2 <= 99.0)
+    }
 }
 
 private extension BLEEngine {
+    func setFeatureQueryTimingForMockTest(timeoutNanos: UInt64, spacingNanos: UInt64) {
+        self.featureQueryTimeoutNanos = timeoutNanos
+        self.featureQuerySpacingNanos = spacingNanos
+    }
+
     func setTestWriteHandlerForMockTest(_ handler: (@Sendable (Data) -> Void)?) {
         self.testWriteHandler = handler
     }

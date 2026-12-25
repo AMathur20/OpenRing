@@ -155,6 +155,9 @@ public enum BLEEngineError: Error, Sendable, Equatable, LocalizedError {
     case workoutProbeAlreadyInProgress
     case workoutStreamAlreadyActive
     case workoutStreamActivationFailed(String)
+    case featureQueryTimedOut(OuraFeatureId)
+    case featureModeRejected(OuraFeatureId, status: UInt8)
+    case featureOperationAlreadyInProgress
 
     public var errorDescription: String? {
         switch self {
@@ -176,6 +179,12 @@ public enum BLEEngineError: Error, Sendable, Equatable, LocalizedError {
             return "A live Workout HR stream is already active."
         case .workoutStreamActivationFailed(let reason):
             return "Failed to activate Gen 3 Exercise HR mode: \(reason)"
+        case .featureQueryTimedOut(let feature):
+            return "Timed out waiting for ring feature response (\(feature.displayName))."
+        case .featureModeRejected(let feature, let status):
+            return String(format: "Ring rejected feature mode update for %@ (status=0x%02X).", feature.displayName, status)
+        case .featureOperationAlreadyInProgress:
+            return "Another ring feature status or mode request is already in progress."
         }
     }
 }
@@ -308,6 +317,14 @@ public actor BLEEngine {
     private var ehrTracker = EhrSpectralTracker()
     private var pendingWorkoutEhrEvents: [(timestampDeciseconds: UInt32, trace: EhrTraceEvent)] = []
 
+    // Ring Hardware Feature Query & Mode Control State (v0.9 — 0x2F/0x20..0x23)
+    private var pendingFeatureStatusFeature: OuraFeatureId? = nil
+    private var pendingFeatureStatusContinuation: CheckedContinuation<RingFeatureStatus, any Error>? = nil
+    private var featureStatusTimeoutTask: Task<Void, Never>? = nil
+    private var pendingFeatureSetFeature: OuraFeatureId? = nil
+    private var pendingFeatureSetContinuation: CheckedContinuation<UInt8, any Error>? = nil
+    private var featureSetTimeoutTask: Task<Void, Never>? = nil
+
     private let incomingActionContinuation: AsyncStream<IncomingBLEAction>.Continuation
     private var incomingActionPumpTask: Task<Void, Never>?
 
@@ -321,6 +338,8 @@ public actor BLEEngine {
     internal var workoutActivationAckTimeoutNanos: UInt64 = 1_500_000_000
     internal var workoutMaxDurationSeconds: TimeInterval = 4 * 3600
     internal var workoutReconnectBackoffSeconds: [Double] = [2.0, 4.0, 8.0, 15.0]
+    internal var featureQueryTimeoutNanos: UInt64 = 2_000_000_000
+    internal var featureQuerySpacingNanos: UInt64 = 250_000_000
 
     // Telemetry & Sync Progress State
     private var latestTelemetry = RingTelemetry()
@@ -447,6 +466,14 @@ public actor BLEEngine {
         workoutActivationTimeoutTask?.cancel()
         pendingWorkoutActivationContinuation?.resume(returning: false)
         pendingWorkoutActivationContinuation = nil
+        featureStatusTimeoutTask?.cancel()
+        pendingFeatureStatusContinuation?.resume(throwing: BLEEngineError.notConnected)
+        pendingFeatureStatusContinuation = nil
+        pendingFeatureStatusFeature = nil
+        featureSetTimeoutTask?.cancel()
+        pendingFeatureSetContinuation?.resume(throwing: BLEEngineError.notConnected)
+        pendingFeatureSetContinuation = nil
+        pendingFeatureSetFeature = nil
         pendingProvisioningContinuation?.resume(throwing: BLEEngineError.notConnected)
         pendingProvisioningContinuation = nil
         pendingProvisioningKey = nil
@@ -634,6 +661,7 @@ public actor BLEEngine {
         workoutResumeTask?.cancel()
         workoutResumeTask = nil
         finishPendingWorkoutActivation(success: false)
+        finishPendingFeatureOperations(error: BLEEngineError.notConnected)
         pendingWorkoutEhrEvents.removeAll()
         ehrTracker.reset()
         if workoutStreamState != .idle {
@@ -1177,6 +1205,146 @@ public actor BLEEngine {
         await logger.log(.ble, level: .info, "Sent defensive Exercise HR LED-off (2f 03 22 03 00)")
     }
 
+    // MARK: - Ring Hardware Feature Query & Mode Control (v0.9 — 0x2F/0x20..0x23)
+
+    /// Queries the current capability and active mode of a single ring hardware feature via `0x2F / 0x20`
+    /// and awaits the matching `0x2F / 0x21` response.
+    public func queryFeatureStatus(_ feature: OuraFeatureId) async throws -> RingFeatureStatus {
+        guard canWriteToRing else {
+            await logger.log(.ble, level: .error, "Rejected queryFeatureStatus(\(feature.displayName)): ring not connected")
+            throw BLEEngineError.notConnected
+        }
+        guard state == .connected(authenticated: true) else {
+            await logger.log(.ble, level: .error, "Rejected queryFeatureStatus(\(feature.displayName)): ring not authenticated")
+            throw BLEEngineError.notAuthenticated
+        }
+        guard !workoutProbeActive else {
+            throw BLEEngineError.workoutProbeAlreadyInProgress
+        }
+        guard !wantsWorkoutStream else {
+            throw BLEEngineError.workoutStreamAlreadyActive
+        }
+        guard pendingFeatureStatusContinuation == nil else {
+            throw BLEEngineError.featureOperationAlreadyInProgress
+        }
+
+        let request = OuraProtocolRequests.getFeatureStatus(feature)
+        let timeoutNanos = featureQueryTimeoutNanos
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<RingFeatureStatus, any Error>) in
+                self.pendingFeatureStatusFeature = feature
+                self.pendingFeatureStatusContinuation = continuation
+                self.featureStatusTimeoutTask?.cancel()
+                self.featureStatusTimeoutTask = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: timeoutNanos)
+                    guard !Task.isCancelled else { return }
+                    await self?.handleFeatureStatusTimeout(for: feature)
+                }
+                self.sendRawData(request)
+                self.log(.debug, String(format: "Sent GetFeatureStatus (0x2F/0x20) for %@ (0x%02X)", feature.displayName, feature.rawValue))
+            }
+        } onCancel: {
+            Task { [weak self] in
+                await self?.finishPendingFeatureStatus(result: .failure(CancellationError()))
+            }
+        }
+    }
+
+    /// Sequentially queries the provided ring hardware features with safe BLE TX pacing (`250 ms`),
+    /// gracefully skipping individual features that time out (unsupported on older firmware).
+    public func queryAllFeatureStatuses(
+        _ features: [OuraFeatureId] = OuraFeatureId.allCases
+    ) async throws -> [RingFeatureStatus] {
+        guard canWriteToRing else {
+            throw BLEEngineError.notConnected
+        }
+        guard state == .connected(authenticated: true) else {
+            throw BLEEngineError.notAuthenticated
+        }
+        guard !workoutProbeActive else {
+            throw BLEEngineError.workoutProbeAlreadyInProgress
+        }
+        guard !wantsWorkoutStream else {
+            throw BLEEngineError.workoutStreamAlreadyActive
+        }
+
+        var results: [RingFeatureStatus] = []
+        results.reserveCapacity(features.count)
+
+        for (idx, feature) in features.enumerated() {
+            try Task.checkCancellation()
+            if idx > 0 && featureQuerySpacingNanos > 0 {
+                try await Task.sleep(nanoseconds: featureQuerySpacingNanos)
+            }
+            do {
+                let status = try await queryFeatureStatus(feature)
+                results.append(status)
+            } catch BLEEngineError.featureQueryTimedOut {
+                await logger.log(.ble, level: .warning, "Feature status query timed out for \(feature.displayName); skipping")
+            }
+        }
+        return results
+    }
+
+    /// Updates a ring hardware feature mode via `0x2F / 0x22`, awaits the `0x2F / 0x23` ACK,
+    /// and verifies the resulting status with a follow-up `0x2F / 0x20` read-back.
+    public func setFeatureMode(
+        _ feature: OuraFeatureId,
+        mode: OuraFeatureMode
+    ) async throws -> RingFeatureStatus {
+        guard canWriteToRing else {
+            await logger.log(.ble, level: .error, "Rejected setFeatureMode(\(feature.displayName)): ring not connected")
+            throw BLEEngineError.notConnected
+        }
+        guard state == .connected(authenticated: true) else {
+            await logger.log(.ble, level: .error, "Rejected setFeatureMode(\(feature.displayName)): ring not authenticated")
+            throw BLEEngineError.notAuthenticated
+        }
+        guard !workoutProbeActive else {
+            throw BLEEngineError.workoutProbeAlreadyInProgress
+        }
+        guard !wantsWorkoutStream else {
+            throw BLEEngineError.workoutStreamAlreadyActive
+        }
+        guard pendingFeatureSetContinuation == nil, pendingFeatureStatusContinuation == nil else {
+            throw BLEEngineError.featureOperationAlreadyInProgress
+        }
+
+        let request = OuraProtocolRequests.setFeatureModeExtended(feature, mode: mode)
+        let timeoutNanos = featureQueryTimeoutNanos
+
+        let ackStatus = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<UInt8, any Error>) in
+                self.pendingFeatureSetFeature = feature
+                self.pendingFeatureSetContinuation = continuation
+                self.featureSetTimeoutTask?.cancel()
+                self.featureSetTimeoutTask = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: timeoutNanos)
+                    guard !Task.isCancelled else { return }
+                    await self?.handleFeatureSetTimeout(for: feature)
+                }
+                self.sendRawData(request)
+                self.log(.info, String(format: "Sent SetFeatureModeExt (0x2F/0x22) for %@ (0x%02X -> mode 0x%02X)", feature.displayName, feature.rawValue, mode.rawValue))
+            }
+        } onCancel: {
+            Task { [weak self] in
+                await self?.finishPendingFeatureSet(result: .failure(CancellationError()))
+            }
+        }
+
+        guard ackStatus == 0x00 else {
+            await logger.log(.ble, level: .error, String(format: "Ring rejected SetFeatureModeExt for %@ (status=0x%02X)", feature.displayName, ackStatus))
+            throw BLEEngineError.featureModeRejected(feature, status: ackStatus)
+        }
+
+        try Task.checkCancellation()
+        if featureQuerySpacingNanos > 0 {
+            try await Task.sleep(nanoseconds: featureQuerySpacingNanos)
+        }
+        return try await queryFeatureStatus(feature)
+    }
+
     /// Sends raw byte payload to the ring write characteristic (or test write hook when configured).
     public func sendRawData(_ data: Data) {
         if let handler = testWriteHandler {
@@ -1246,6 +1414,7 @@ public actor BLEEngine {
         autoSyncTask?.cancel()
         autoSyncTask = nil
         finishPendingProvisioning(result: .failure(BLEEngineError.notConnected))
+        finishPendingFeatureOperations(error: BLEEngineError.notConnected)
         resetConnectionHandshakeState()
         latestTelemetry = RingTelemetry()
         updateChargingState(false)
@@ -1265,6 +1434,7 @@ public actor BLEEngine {
         autoSyncTask?.cancel()
         autoSyncTask = nil
         finishPendingProvisioning(result: .failure(BLEEngineError.notConnected))
+        finishPendingFeatureOperations(error: BLEEngineError.notConnected)
         cancelPagination(reason: "connect_failed")
         updateChargingState(false)
         clearPeripheralState()
@@ -1284,6 +1454,7 @@ public actor BLEEngine {
         autoSyncTask = nil
         finishPendingProvisioning(result: .failure(BLEEngineError.notConnected))
         finishPendingWorkoutActivation(success: false)
+        finishPendingFeatureOperations(error: BLEEngineError.notConnected)
         cancelPagination(reason: "peripheral_disconnected")
         updateChargingState(false)
         clearPeripheralState()
@@ -1516,6 +1687,55 @@ public actor BLEEngine {
             } else {
                 await logger.log(.ble, level: .error, "Authentication failed: \(result) (0x\(String(format: "%02X", statusByte)))")
                 updateState(.error("Authentication failed with code: \(result)"))
+            }
+            return
+        }
+
+        // 2b. Extended Feature Status (0x2F ext 0x21) & SetFeatureModeExtended ACK (0x2F ext 0x23)
+        if packet.tag == 0x2F, let extTag = packet.extendedTag, extTag == 0x21 {
+            let b = Array(packet.payload)
+            if b.count >= 3 {
+                let fid = b[1]
+                let rawMode = b[2]
+                let statusByte: UInt8 = b.count >= 4 ? b[3] : 0
+                let stateByte: UInt8 = b.count >= 5 ? b[4] : 0
+                let subByte: UInt8 = b.count >= 6 ? b[5] : 0
+                await logger.log(
+                    .ble,
+                    level: .info,
+                    String(format: "Feature status (0x2F/0x21): fid=0x%02X mode=0x%02X status=0x%02X state=0x%02X sub=0x%02X", fid, rawMode, statusByte, stateByte, subByte)
+                )
+                if let pendingFeature = pendingFeatureStatusFeature, pendingFeature.rawValue == fid {
+                    let featureStatus = RingFeatureStatus(
+                        feature: pendingFeature,
+                        rawMode: rawMode,
+                        status: statusByte,
+                        state: stateByte,
+                        subscription: subByte
+                    )
+                    finishPendingFeatureStatus(result: .success(featureStatus))
+                }
+            } else {
+                await logger.log(.ble, level: .warning, "Received truncated feature status (0x2F/0x21) (\(b.count)B)")
+            }
+            return
+        }
+
+        if packet.tag == 0x2F, let extTag = packet.extendedTag, extTag == 0x23 {
+            let b = Array(packet.payload)
+            if b.count >= 3 {
+                let fid = b[1]
+                let ackStatus = b[2]
+                await logger.log(
+                    .ble,
+                    level: .info,
+                    String(format: "SetFeatureModeExt ACK (0x2F/0x23): fid=0x%02X status=0x%02X", fid, ackStatus)
+                )
+                if let pendingFeature = pendingFeatureSetFeature, pendingFeature.rawValue == fid {
+                    finishPendingFeatureSet(result: .success(ackStatus))
+                }
+            } else {
+                await logger.log(.ble, level: .warning, "Received truncated SetFeatureModeExt ACK (0x2F/0x23) (\(b.count)B)")
             }
             return
         }
@@ -2078,6 +2298,53 @@ public actor BLEEngine {
         }
     }
 
+    private func handleFeatureStatusTimeout(for feature: OuraFeatureId) {
+        guard pendingFeatureStatusContinuation != nil, pendingFeatureStatusFeature == feature else { return }
+        log(.warning, String(format: "Feature status query (0x2F/0x20) timed out for %@ (0x%02X)", feature.displayName, feature.rawValue))
+        finishPendingFeatureStatus(result: .failure(BLEEngineError.featureQueryTimedOut(feature)))
+    }
+
+    private func finishPendingFeatureStatus(result: Result<RingFeatureStatus, any Error>) {
+        featureStatusTimeoutTask?.cancel()
+        featureStatusTimeoutTask = nil
+        let continuation = pendingFeatureStatusContinuation
+        pendingFeatureStatusContinuation = nil
+        pendingFeatureStatusFeature = nil
+        guard let continuation else { return }
+        switch result {
+        case .success(let value):
+            continuation.resume(returning: value)
+        case .failure(let error):
+            continuation.resume(throwing: error)
+        }
+    }
+
+    private func handleFeatureSetTimeout(for feature: OuraFeatureId) {
+        guard pendingFeatureSetContinuation != nil, pendingFeatureSetFeature == feature else { return }
+        log(.warning, String(format: "SetFeatureModeExt (0x2F/0x22) timed out for %@ (0x%02X)", feature.displayName, feature.rawValue))
+        finishPendingFeatureSet(result: .failure(BLEEngineError.featureQueryTimedOut(feature)))
+    }
+
+    private func finishPendingFeatureSet(result: Result<UInt8, any Error>) {
+        featureSetTimeoutTask?.cancel()
+        featureSetTimeoutTask = nil
+        let continuation = pendingFeatureSetContinuation
+        pendingFeatureSetContinuation = nil
+        pendingFeatureSetFeature = nil
+        guard let continuation else { return }
+        switch result {
+        case .success(let value):
+            continuation.resume(returning: value)
+        case .failure(let error):
+            continuation.resume(throwing: error)
+        }
+    }
+
+    private func finishPendingFeatureOperations(error: any Error) {
+        finishPendingFeatureStatus(result: .failure(error))
+        finishPendingFeatureSet(result: .failure(error))
+    }
+
     private func emitSyncStatus(
         isSyncing: Bool,
         pagesCompleted: Int,
@@ -2382,6 +2649,8 @@ public actor BLEEngine {
                 return latest != base
             }
             return latest.mode == requestedMode.rawValue
+        case .spo2, .realSteps, .cvaPPGSampler:
+            return false
         }
     }
 

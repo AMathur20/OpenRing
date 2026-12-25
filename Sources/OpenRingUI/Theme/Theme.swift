@@ -9,10 +9,10 @@ import AppKit
 
 /// Canonical OpenRing app version, release tag, and GitHub links.
 public enum OpenRingVersion: Sendable {
-    public static let appVersion = "0.8.0"
-    public static let releaseTag = "v0.8"
+    public static let appVersion = "0.9.0"
+    public static let releaseTag = "v0.9"
     public static let githubRepoURL = URL(string: "https://github.com/AMathur20/OpenRing")!
-    public static let githubReleaseURL = URL(string: "https://github.com/AMathur20/OpenRing/releases/tag/v0.8")!
+    public static let githubReleaseURL = URL(string: "https://github.com/AMathur20/OpenRing/releases/tag/v0.9")!
 }
 
 /// User-selectable daily step goal preference persisted in `UserDefaults` (DEC-022, v0.7).
@@ -250,6 +250,26 @@ public enum Theme {
 
     public static func hrZoneColor(forZoneNumber zoneNumber: Int) -> Color {
         HeartRateZone(rawValue: zoneNumber).map { hrZoneColor(for: $0) } ?? awake
+    }
+
+    // MARK: - Daytime Stress & Overnight SpO2 Palette (v0.9, DEC-005 Non-Diagnostic)
+
+    public static func daytimeStressColor(for state: DaytimeStressState) -> Color {
+        switch state {
+        case .restored: return optimal
+        case .relaxed: return nominal
+        case .engaged: return strain
+        case .stressed: return critical
+        }
+    }
+
+    public static func breathingRegularityColor(for tier: BreathingRegularityTier) -> Color {
+        switch tier {
+        case .optimal: return optimal
+        case .good: return nominal
+        case .fair: return strain
+        case .variationsNoted: return critical
+        }
     }
 }
 

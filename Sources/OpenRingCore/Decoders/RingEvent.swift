@@ -78,6 +78,16 @@ public struct RingEvent: Sendable, Equatable {
             // Time sync: u32 LE Unix timestamp
             let unix = body.count >= 4 ? body.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).littleEndian } : 0
             return ("time_sync", .timeSync(unixSeconds: unix))
+
+        case 0x43, 0x45, 0x61:
+            // Firmware diagnostic/trace events carrying printable ASCII runs (>= 3 chars)
+            let name = (tag == 0x43 ? "debug_log" : (tag == 0x45 ? "debug_state" : "debug_data"))
+            guard !body.isEmpty else {
+                return (name, .raw(bytes: body))
+            }
+            let b = Array(body)
+            let ascii = extractPrintableASCII(from: b, minLength: 3)
+            return (name, .debug(RingDebugEvent(tag: tag, asciiMessage: ascii, rawBody: Data(b))))
             
         case 0x44:
             // Legacy/raw IBI event: UInt16 LE pairs filtered to physiological 300...2000 ms
@@ -107,6 +117,26 @@ public struct RingEvent: Sendable, Equatable {
             return ("sleep_summary_1", .sleepSummary1(SleepSummary1(
                 asleepEpochs30s: asleep,
                 awakeEpochs30s: awake
+            )))
+
+        case 0x4A:
+            // Structural nocturnal PPG amplitude block (>= 2B; real Gen 3 fw 2.10.4 is 10B: [u16 LE header][4 x u16 LE])
+            guard body.count >= 2 else {
+                return ("ppg_amplitude", .raw(bytes: body))
+            }
+            let b = Array(body)
+            let header = UInt16(b[0]) | (UInt16(b[1]) << 8)
+            let remainingPairs = (b.count - 2) / 2
+            var values: [UInt16] = []
+            values.reserveCapacity(remainingPairs)
+            for i in 0..<remainingPairs {
+                let offset = 2 + (i * 2)
+                values.append(UInt16(b[offset]) | (UInt16(b[offset + 1]) << 8))
+            }
+            return ("ppg_amplitude", .ppgAmplitude(PPGAmplitudeEvent(
+                headerValue: header,
+                valuesUInt16: values,
+                rawBody: Data(b)
             )))
 
         case 0x4C:
@@ -221,21 +251,127 @@ public struct RingEvent: Sendable, Equatable {
                 trailingPaddingSlots: trailingFFBytes * 4
             )))
 
+        case 0x5C:
+            // Structural sleep session metadata record (>= 1B; real Gen 3 fw 2.10.4 is 4B)
+            guard !body.isEmpty else {
+                return ("sleep_session_meta", .raw(bytes: body))
+            }
+            let b = Array(body)
+            return ("sleep_session_meta", .sleepSessionMeta(SleepSessionMetaEvent(
+                rawBytes: b,
+                rawBody: Data(b)
+            )))
+
+        case 0x6C:
+            // Feature session / transition event (>= 3B; real Gen 3 fw 2.10.4 emits 3B and 7B records)
+            guard body.count >= 3 else {
+                return ("feature_session_event", .raw(bytes: body))
+            }
+            let b = Array(body)
+            return ("feature_session_event", .featureSession(FeatureSessionEvent(
+                featureId: b[0],
+                modeOrTransition: b[1],
+                stateOrFlags: b[2],
+                rawBody: Data(b)
+            )))
+
+        case 0x6D:
+            // Structural signed sensor block: 13B = [u8 header][4 x Int24 LE], 9B (or other odd >= 3B) = [u8 header][N x Int16 LE]
+            guard body.count >= 3 else {
+                return ("signed_sensor_block", .raw(bytes: body))
+            }
+            let b = Array(body)
+            let header = b[0]
+            var int16Values: [Int16] = []
+            var int24Values: [Int32] = []
+            if b.count == 13 || ((b.count - 1) >= 3 && (b.count - 1) % 3 == 0 && (b.count - 1) % 2 != 0) {
+                let count = (b.count - 1) / 3
+                int24Values.reserveCapacity(count)
+                for i in 0..<count {
+                    let offset = 1 + (i * 3)
+                    let raw24 = UInt32(b[offset]) | (UInt32(b[offset + 1]) << 8) | (UInt32(b[offset + 2]) << 16)
+                    let signed24 = (raw24 & 0x0080_0000) != 0
+                        ? Int32(bitPattern: raw24 | 0xFF00_0000)
+                        : Int32(raw24)
+                    int24Values.append(signed24)
+                }
+            } else {
+                let count = (b.count - 1) / 2
+                int16Values.reserveCapacity(count)
+                for i in 0..<count {
+                    let offset = 1 + (i * 2)
+                    let raw16 = UInt16(b[offset]) | (UInt16(b[offset + 1]) << 8)
+                    int16Values.append(Int16(bitPattern: raw16))
+                }
+            }
+            return ("signed_sensor_block", .signedSensorBlock(SignedSensorBlockEvent(
+                headerByte: header,
+                int16Values: int16Values,
+                int24Values: int24Values,
+                rawBody: Data(b)
+            )))
+
         case 0x6F, 0x70:
-            // SpO2 event (>= 2 bytes): [u8 spo2Percent (70...100)][u8 qualityOrFlags][optional extra bytes]
-            let name = (tag == 0x6F ? "spo2_event" : "spo2_event_alt")
-            guard body.count >= 2 else {
+            // SpO2 event: supports real Gen 3 multi-sample layout ([headerFlags][1s SpO2 bytes..., 0xFF pad])
+            // AND single-sample legacy layout ([spo2Percent (70...100)][qualityOrFlags]).
+            let name = (tag == 0x6F ? "spo2_event" : "spo2_smoothed")
+            guard !body.isEmpty else {
                 return (name, .raw(bytes: body))
             }
             let b = Array(body)
-            let spo2 = b[0]
-            let flags = b[1]
-            guard (70...100).contains(spo2) else {
+            if b.count >= 2 {
+                // Trim trailing 0xFF padding bytes from multi-sample tail
+                var tailEnd = b.count
+                while tailEnd > 1 && b[tailEnd - 1] == 0xFF {
+                    tailEnd -= 1
+                }
+                let validTail = b[1..<tailEnd].filter { (70...100).contains($0) }
+                if !validTail.isEmpty {
+                    let sorted = validTail.sorted()
+                    let medianVal: UInt8
+                    let mid = sorted.count / 2
+                    if sorted.count % 2 == 1 {
+                        medianVal = sorted[mid]
+                    } else {
+                        medianVal = UInt8((Int(sorted[mid - 1]) + Int(sorted[mid]) + 1) / 2)
+                    }
+                    return (name, .spo2(SpO2Event(
+                        spo2Percent: medianVal,
+                        spo2Values: Array(validTail),
+                        headerFlags: b[0],
+                        rawBody: Data(b)
+                    )))
+                }
+                if (70...100).contains(b[0]) {
+                    return (name, .spo2(SpO2Event(
+                        spo2Percent: b[0],
+                        spo2Values: [b[0]],
+                        headerFlags: b[1],
+                        rawBody: Data(b)
+                    )))
+                }
                 return (name, .raw(bytes: body))
+            } else {
+                guard (70...100).contains(b[0]) else {
+                    return (name, .raw(bytes: body))
+                }
+                return (name, .spo2(SpO2Event(
+                    spo2Percent: b[0],
+                    spo2Values: [b[0]],
+                    headerFlags: 0,
+                    rawBody: Data(b)
+                )))
             }
-            return (name, .spo2(SpO2Event(
-                spo2Percent: spo2,
-                qualityOrFlags: flags,
+
+        case 0x77:
+            // Structural SpO2 DC optical baseline stream (>= 3B: 24-bit LE base value + compressed deltas)
+            guard body.count >= 3 else {
+                return ("spo2_dc_event", .raw(bytes: body))
+            }
+            let b = Array(body)
+            let base24 = UInt32(b[0]) | (UInt32(b[1]) << 8) | (UInt32(b[2]) << 16)
+            return ("spo2_dc_event", .spo2DC(SpO2DCEvent(
+                baseValue24Bit: base24,
                 rawBody: Data(b)
             )))
 
@@ -485,6 +621,25 @@ public struct RingEvent: Sendable, Equatable {
         default:
             return ("unknown_0x\(String(format: "%02X", tag))", .raw(bytes: body))
         }
+    }
+
+    private static func extractPrintableASCII(from bytes: [UInt8], minLength: Int) -> String? {
+        var runs: [String] = []
+        var current: [UInt8] = []
+        for byte in bytes {
+            if byte >= 0x20 && byte <= 0x7E {
+                current.append(byte)
+            } else {
+                if current.count >= minLength, let text = String(bytes: current, encoding: .ascii) {
+                    runs.append(text)
+                }
+                current.removeAll(keepingCapacity: true)
+            }
+        }
+        if current.count >= minLength, let text = String(bytes: current, encoding: .ascii) {
+            runs.append(text)
+        }
+        return runs.isEmpty ? nil : runs.joined(separator: " | ")
     }
 }
 

@@ -82,17 +82,75 @@ public struct Packet: Sendable, Equatable {
 
 /// Oura Ring Gen 3+ hardware feature identifiers used by `GetFeatureStatus` (`0x2F/0x20`)
 /// and `SetFeatureMode` (`0x2F/0x22` / `0x22`).
-public enum OuraFeatureId: UInt8, Sendable, Equatable {
+public enum OuraFeatureId: UInt8, CaseIterable, Codable, Sendable, Equatable, Identifiable {
     case daytimeHR = 0x02
     case exerciseHR = 0x03
+    case spo2 = 0x04
+    case realSteps = 0x0B
+    case cvaPPGSampler = 0x0D
+
+    public var id: UInt8 { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .daytimeHR: return "Daytime HR"
+        case .exerciseHR: return "Exercise HR"
+        case .spo2: return "Overnight SpO2"
+        case .realSteps: return "Real Steps"
+        case .cvaPPGSampler: return "CVA PPG Sampler"
+        }
+    }
 }
 
 /// Oura Ring Gen 3+ operational feature mode values.
-public enum OuraFeatureMode: UInt8, Sendable, Equatable {
+public enum OuraFeatureMode: UInt8, Codable, Sendable, Equatable {
     case off = 0x00
     case automatic = 0x01
     case requested = 0x02
     case requestedSubscription = 0x03
+}
+
+/// Decoded hardware feature capability & active-mode snapshot returned by `0x2F / 0x21` (`v0.9`).
+public struct RingFeatureStatus: Sendable, Codable, Equatable, Identifiable {
+    public let feature: OuraFeatureId
+    public let rawMode: UInt8
+    public let status: UInt8
+    public let state: UInt8
+    public let subscription: UInt8
+
+    public var id: UInt8 { feature.rawValue }
+
+    public var mode: OuraFeatureMode? {
+        OuraFeatureMode(rawValue: rawMode)
+    }
+
+    public var isEnabled: Bool {
+        rawMode != OuraFeatureMode.off.rawValue
+    }
+
+    public var modeDisplayName: String {
+        switch mode {
+        case .off: return "Off"
+        case .automatic: return "Automatic"
+        case .requested: return "Requested"
+        case .requestedSubscription: return "Subscribed"
+        case nil: return String(format: "Mode 0x%02X", rawMode)
+        }
+    }
+
+    public init(
+        feature: OuraFeatureId,
+        rawMode: UInt8,
+        status: UInt8,
+        state: UInt8,
+        subscription: UInt8
+    ) {
+        self.feature = feature
+        self.rawMode = rawMode
+        self.status = status
+        self.state = state
+        self.subscription = subscription
+    }
 }
 
 // MARK: - Protocol Request Builders

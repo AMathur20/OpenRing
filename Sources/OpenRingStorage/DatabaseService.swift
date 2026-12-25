@@ -649,6 +649,69 @@ public actor DatabaseService {
                 throw DatabaseError.migrationFailed("v9_workout_sessions: \(error.localizedDescription)")
             }
         }
+
+        // Migration v10: Overnight SpO2 (`0x6F`/`0x70`) & Daytime Stress Foundation (v0.9)
+        if !(try hasMigration("v10_spo2_and_stress", db: db, logger: logger)) {
+            try execute(sql: "BEGIN TRANSACTION;", db: db, logger: logger)
+            do {
+                try execute(sql: """
+                    CREATE TABLE IF NOT EXISTS \(SpO2SampleRecord.databaseTableName) (
+                        timestamp INTEGER PRIMARY KEY,
+                        spo2Percent REAL NOT NULL,
+                        qualityOrFlags INTEGER NOT NULL DEFAULT 0,
+                        tag INTEGER NOT NULL
+                    );
+                """, db: db, logger: logger)
+                try execute(
+                    sql: "CREATE INDEX IF NOT EXISTS idx_spo2_ts ON \(SpO2SampleRecord.databaseTableName) (timestamp);",
+                    db: db,
+                    logger: logger
+                )
+
+                let sleepSpO2Columns: [(name: String, type: String)] = [
+                    ("averageSpO2", "REAL"),
+                    ("lowestSpO2", "REAL"),
+                    ("spo2SampleCount", "INTEGER"),
+                    ("breathingRegularityTier", "TEXT")
+                ]
+                for col in sleepSpO2Columns {
+                    if !(try tableHasColumn(SleepEpisodeRecord.databaseTableName, column: col.name, db: db, logger: logger)) {
+                        try execute(
+                            sql: "ALTER TABLE \(SleepEpisodeRecord.databaseTableName) ADD COLUMN \(col.name) \(col.type);",
+                            db: db,
+                            logger: logger
+                        )
+                    }
+                }
+
+                let evalSpO2Columns: [(name: String, type: String)] = [
+                    ("overnight_spo2_avg", "REAL"),
+                    ("breathing_regularity_tier", "TEXT")
+                ]
+                for col in evalSpO2Columns {
+                    if !(try tableHasColumn(DailyEvaluationRecord.databaseTableName, column: col.name, db: db, logger: logger)) {
+                        try execute(
+                            sql: "ALTER TABLE \(DailyEvaluationRecord.databaseTableName) ADD COLUMN \(col.name) \(col.type);",
+                            db: db,
+                            logger: logger
+                        )
+                    }
+                }
+
+                let now = Int64(Date().timeIntervalSince1970 * 1000)
+                try execute(
+                    sql: "INSERT INTO schema_migrations (version, applied_at) VALUES ('v10_spo2_and_stress', \(now));",
+                    db: db,
+                    logger: logger
+                )
+                try execute(sql: "COMMIT;", db: db, logger: logger)
+                logger.logAsync(.database, level: .info, "Applied migration v10_spo2_and_stress")
+            } catch {
+                try? execute(sql: "ROLLBACK;", db: db, logger: logger)
+                logger.logAsync(.database, level: .error, "Migration v10_spo2_and_stress rolled back: \(error.localizedDescription)")
+                throw DatabaseError.migrationFailed("v10_spo2_and_stress: \(error.localizedDescription)")
+            }
+        }
     }
 
     // MARK: - Transaction Management
@@ -843,8 +906,8 @@ public actor DatabaseService {
             guard let db = self.db else { throw DatabaseError.connectionFailed("Database closed") }
             let sql = """
                 INSERT OR REPLACE INTO \(SleepEpisodeRecord.databaseTableName)
-                (sessionId, startTime, endTime, durationSeconds, efficiencyRatio, deepSleepSeconds, remSleepSeconds, lightSleepSeconds, awakeSeconds, lowestHeartRate, averageHeartRate, averageRmssd, temperatureDeviation, sleepStagesEncoded, average_respiratory_rate, firmwareSleepScore, firmwareContributorsJson, rawWakeTransitionsPerHour, rawLatencyMinutes, rawHighMotionBurstRatio)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                (sessionId, startTime, endTime, durationSeconds, efficiencyRatio, deepSleepSeconds, remSleepSeconds, lightSleepSeconds, awakeSeconds, lowestHeartRate, averageHeartRate, averageRmssd, temperatureDeviation, sleepStagesEncoded, average_respiratory_rate, firmwareSleepScore, firmwareContributorsJson, rawWakeTransitionsPerHour, rawLatencyMinutes, rawHighMotionBurstRatio, averageSpO2, lowestSpO2, spo2SampleCount, breathingRegularityTier)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -913,6 +976,30 @@ public actor DatabaseService {
                     sqlite3_bind_null(stmt, 20)
                 }
 
+                if let avgSpO2 = episode.averageSpO2 {
+                    sqlite3_bind_double(stmt, 21, avgSpO2)
+                } else {
+                    sqlite3_bind_null(stmt, 21)
+                }
+
+                if let lowSpO2 = episode.lowestSpO2 {
+                    sqlite3_bind_double(stmt, 22, lowSpO2)
+                } else {
+                    sqlite3_bind_null(stmt, 22)
+                }
+
+                if let spo2Count = episode.spo2SampleCount {
+                    sqlite3_bind_int(stmt, 23, Int32(spo2Count))
+                } else {
+                    sqlite3_bind_null(stmt, 23)
+                }
+
+                if let tier = episode.breathingRegularityTier {
+                    sqlite3_bind_text(stmt, 24, (tier.rawValue as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                } else {
+                    sqlite3_bind_null(stmt, 24)
+                }
+
                 guard sqlite3_step(stmt) == SQLITE_DONE else {
                     let msg = String(cString: sqlite3_errmsg(db))
                     logger.logAsync(.database, level: .error, "saveSleepEpisodes step failed: \(msg)")
@@ -966,14 +1053,15 @@ public actor DatabaseService {
         }
     }
 
-    /// Atomically persists an entire sync batch (raw packets, biometrics, temperatures, sleep episodes, and activity intervals)
+    /// Atomically persists an entire sync batch (raw packets, biometrics, temperatures, sleep episodes, activity intervals, and SpO2 samples)
     /// inside a single SQLite WAL transaction with zero actor suspension between statements.
     public func saveSyncBatch(
         rawPackets: [RawIngestionRecord],
         biometrics: [BiometricSampleRecord],
         temperatures: [TemperatureTelemetryRecord],
         sleepEpisodes: [SleepEpisodeRecord],
-        activityIntervals: [ActivityIntervalRecord] = []
+        activityIntervals: [ActivityIntervalRecord] = [],
+        spo2Samples: [SpO2SampleRecord] = []
     ) throws {
         try performTransaction {
             if !rawPackets.isEmpty {
@@ -991,7 +1079,94 @@ public actor DatabaseService {
             if !activityIntervals.isEmpty {
                 try saveActivityIntervals(activityIntervals)
             }
+            if !spo2Samples.isEmpty {
+                try saveSpO2Samples(spo2Samples)
+            }
         }
+    }
+
+    /// Persists overnight blood oxygen (`0x6F`/`0x70`) samples atomically into `spo2_samples`.
+    public func saveSpO2Samples(_ samples: [SpO2SampleRecord]) throws {
+        guard !samples.isEmpty else { return }
+        try performTransaction {
+            guard let db = self.db else { throw DatabaseError.connectionFailed("Database closed") }
+            let sql = """
+                INSERT OR REPLACE INTO \(SpO2SampleRecord.databaseTableName)
+                (timestamp, spo2Percent, qualityOrFlags, tag)
+                VALUES (?, ?, ?, ?);
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                let msg = String(cString: sqlite3_errmsg(db))
+                logger.logAsync(.database, level: .error, "saveSpO2Samples prepare failed: \(msg)")
+                throw DatabaseError.prepareFailed(msg)
+            }
+            defer { sqlite3_finalize(stmt) }
+
+            for sample in samples {
+                sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
+                sqlite3_bind_int64(stmt, 1, sample.timestamp)
+                sqlite3_bind_double(stmt, 2, sample.spo2Percent)
+                sqlite3_bind_int(stmt, 3, Int32(sample.qualityOrFlags))
+                sqlite3_bind_int(stmt, 4, Int32(sample.tag))
+
+                guard sqlite3_step(stmt) == SQLITE_DONE else {
+                    let msg = String(cString: sqlite3_errmsg(db))
+                    logger.logAsync(.database, level: .error, "saveSpO2Samples step failed: \(msg)")
+                    throw DatabaseError.stepFailed(msg)
+                }
+            }
+        }
+    }
+
+    /// Queries persisted SpO2 samples inside `[startMs, endMs]`, ordered chronologically ASC.
+    public func fetchSpO2Samples(from startMs: Int64, to endMs: Int64) throws -> [SpO2SampleRecord] {
+        guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
+        let sql = """
+            SELECT timestamp, spo2Percent, qualityOrFlags, tag
+            FROM \(SpO2SampleRecord.databaseTableName)
+            WHERE timestamp >= ? AND timestamp <= ?
+            ORDER BY timestamp ASC;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchSpO2Samples prepare failed: \(msg)")
+            throw DatabaseError.prepareFailed(msg)
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_int64(stmt, 1, startMs)
+        sqlite3_bind_int64(stmt, 2, endMs)
+
+        var results: [SpO2SampleRecord] = []
+        var rc = sqlite3_step(stmt)
+        while rc == SQLITE_ROW {
+            results.append(SpO2SampleRecord(
+                timestamp: sqlite3_column_int64(stmt, 0),
+                spo2Percent: sqlite3_column_double(stmt, 1),
+                qualityOrFlags: Int(sqlite3_column_int(stmt, 2)),
+                tag: Int(sqlite3_column_int(stmt, 3))
+            ))
+            rc = sqlite3_step(stmt)
+        }
+        guard rc == SQLITE_DONE else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchSpO2Samples step failed (rc=\(rc)): \(msg)")
+            throw DatabaseError.queryFailed(msg)
+        }
+        return results
+    }
+
+    /// Queries all persisted SpO2 samples ordered chronologically ASC (for CSV export).
+    public func fetchAllSpO2Samples() throws -> [SpO2SampleRecord] {
+        try fetchSpO2Samples(from: 0, to: Int64.max)
+    }
+
+    /// Deletes all persisted SpO2 samples prior to raw reprocessing so `spo2_samples` is rebuilt cleanly from `raw_ingestion_log`.
+    public func deleteAllSpO2Samples() throws {
+        try execute(sql: "DELETE FROM \(SpO2SampleRecord.databaseTableName);")
     }
 
     /// Persists a daily readiness and sleep score evaluation (including DEC-024 dual-window baselines and contributors).
@@ -1004,8 +1179,9 @@ public actor DatabaseService {
              rhr_baseline_60d, hrv_baseline_60d, sleep_duration_baseline_14d, sleep_duration_baseline_60d,
              recovery_index_hours, sleep_contributors_json, readiness_contributors_json,
              nocturnal_respiratory_rate, respiratory_rate_baseline,
-             ai_synthesis_generated_at, ai_synthesis_source)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+             ai_synthesis_generated_at, ai_synthesis_source,
+             overnight_spo2_avg, breathing_regularity_tier)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -1105,6 +1281,18 @@ public actor DatabaseService {
             sqlite3_bind_text(stmt, 20, (aiSource as NSString).utf8String, -1, SQLITE_TRANSIENT)
         } else {
             sqlite3_bind_null(stmt, 20)
+        }
+
+        if let avgSpO2 = evaluation.overnightSpO2Average {
+            sqlite3_bind_double(stmt, 21, avgSpO2)
+        } else {
+            sqlite3_bind_null(stmt, 21)
+        }
+
+        if let tier = evaluation.breathingRegularityTier {
+            sqlite3_bind_text(stmt, 22, (tier.rawValue as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        } else {
+            sqlite3_bind_null(stmt, 22)
         }
 
         guard sqlite3_step(stmt) == SQLITE_DONE else {
@@ -1207,7 +1395,8 @@ public actor DatabaseService {
         lowestHeartRate, averageHeartRate, averageRmssd, temperatureDeviation,
         sleepStagesEncoded, average_respiratory_rate,
         firmwareSleepScore, firmwareContributorsJson,
-        rawWakeTransitionsPerHour, rawLatencyMinutes, rawHighMotionBurstRatio
+        rawWakeTransitionsPerHour, rawLatencyMinutes, rawHighMotionBurstRatio,
+        averageSpO2, lowestSpO2, spo2SampleCount, breathingRegularityTier
     """
 
     /// Queries sleep episode records within a start time range.
@@ -1290,7 +1479,8 @@ public actor DatabaseService {
         sleep_duration_baseline_60d, recovery_index_hours,
         sleep_contributors_json, readiness_contributors_json,
         nocturnal_respiratory_rate, respiratory_rate_baseline,
-        ai_synthesis_generated_at, ai_synthesis_source
+        ai_synthesis_generated_at, ai_synthesis_source,
+        overnight_spo2_avg, breathing_regularity_tier
     """
 
     /// Queries the latest computed daily evaluation records.
@@ -2440,6 +2630,7 @@ public actor DatabaseService {
         public let rawPacketCount: Int
         public let activityCount: Int
         public let workoutCount: Int
+        public let spo2Count: Int
         public let sizeKB: Int
 
         public init(
@@ -2450,6 +2641,7 @@ public actor DatabaseService {
             rawPacketCount: Int = 0,
             activityCount: Int = 0,
             workoutCount: Int = 0,
+            spo2Count: Int = 0,
             sizeKB: Int
         ) {
             self.biometricCount = biometricCount
@@ -2459,6 +2651,7 @@ public actor DatabaseService {
             self.rawPacketCount = rawPacketCount
             self.activityCount = activityCount
             self.workoutCount = workoutCount
+            self.spo2Count = spo2Count
             self.sizeKB = sizeKB
         }
     }
@@ -2471,6 +2664,7 @@ public actor DatabaseService {
         let rawPackets = try countRows(table: RawIngestionRecord.databaseTableName)
         let activities = try countRows(table: ActivityIntervalRecord.databaseTableName)
         let workouts = try countRows(table: WorkoutSessionRecord.databaseTableName)
+        let spo2 = try countRows(table: SpO2SampleRecord.databaseTableName)
 
         var sizeKB = 0
         if databasePath != ":memory:" {
@@ -2492,6 +2686,7 @@ public actor DatabaseService {
             rawPacketCount: rawPackets,
             activityCount: activities,
             workoutCount: workouts,
+            spo2Count: spo2,
             sizeKB: sizeKB
         )
     }
@@ -2792,6 +2987,194 @@ public actor DatabaseService {
         )
     }
 
+    // MARK: - Single-Pass On-the-Fly Daytime Stress Queries (v0.9)
+
+    /// Queries workout sessions overlapping `[startMs, endMs]` (active, paused, or completed) for daytime stress stillness gating.
+    private func fetchWorkoutSessionsOverlapping(from startMs: Int64, to endMs: Int64) throws -> [WorkoutSessionRecord] {
+        guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
+        let sql = """
+            SELECT \(Self.workoutSessionSelectColumns)
+            FROM \(WorkoutSessionRecord.databaseTableName)
+            WHERE startTime <= ? AND COALESCE(endTime, lastCheckpointedAt) >= ?
+            ORDER BY startTime ASC;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchWorkoutSessionsOverlapping prepare failed: \(msg)")
+            throw DatabaseError.prepareFailed(msg)
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_int64(stmt, 1, endMs)
+        sqlite3_bind_int64(stmt, 2, startMs)
+
+        var results: [WorkoutSessionRecord] = []
+        var rc = sqlite3_step(stmt)
+        while rc == SQLITE_ROW {
+            results.append(Self.decodeWorkoutSession(from: stmt))
+            rc = sqlite3_step(stmt)
+        }
+        guard rc == SQLITE_DONE else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            logger.logAsync(.database, level: .error, "fetchWorkoutSessionsOverlapping step failed (rc=\(rc)): \(msg)")
+            throw DatabaseError.queryFailed(msg)
+        }
+        return results
+    }
+
+    /// Computes stillness-gated 15-minute Daytime Stress buckets and daily totals on the fly for `dateString` (`'YYYY-MM-DD'`),
+    /// excluding sleep windows, workout sessions, active `MET >= 2.0` activity minutes, and high-motion (`> 0.25`) samples.
+    public func fetchDaytimeStressSummary(
+        forDate dateString: String,
+        timeZone: TimeZone = .current
+    ) throws -> DaytimeStressSummary {
+        guard let (dayStartMs, nextDayStartMs) = Self.dayBoundsMs(for: dateString, timeZone: timeZone) else {
+            logger.logAsync(.database, level: .warning, "fetchDaytimeStressSummary(forDate:) received invalid date '\(dateString)'")
+            return SignalProcessor.computeDaytimeStress(
+                dateString: dateString,
+                samples: [],
+                temperatureSamples: [],
+                excludedWindowsMs: [],
+                activeMetTimestampsMs: [],
+                restingHeartRateBaseline: 60.0,
+                hrvBaseline: 45.0,
+                temperatureBaseline: nil
+            )
+        }
+
+        let dayEndMs = nextDayStartMs - 1
+        let biometrics = try fetchBiometrics(from: dayStartMs, to: dayEndMs)
+        let temperatures = try fetchTemperature(from: dayStartMs, to: dayEndMs)
+        let activityIntervals = try fetchActivityIntervals(from: dayStartMs, to: dayEndMs)
+        let overlappingSleeps = try fetchSleepEpisodesOverlapping(from: dayStartMs, to: dayEndMs)
+        let overlappingWorkouts = try fetchWorkoutSessionsOverlapping(from: dayStartMs, to: dayEndMs)
+
+        let baselineEval: DailyEvaluationRecord?
+        if let exact = try fetchDailyEvaluation(for: dateString) {
+            baselineEval = exact
+        } else if let prior = try fetchLatestDailyEvaluation(before: dateString) {
+            baselineEval = prior
+        } else {
+            baselineEval = try fetchLatestDailyEvaluation(before: nil)
+        }
+        let rhrBaseline = (baselineEval?.rhrBaseline ?? 0.0) > 0 ? baselineEval!.rhrBaseline : 60.0
+        let hrvBaseline = (baselineEval?.hrvBaseline ?? 0.0) > 0 ? baselineEval!.hrvBaseline : 45.0
+        let tempBaseline = baselineEval?.temperatureBaseline
+
+        var excludedWindows: [(startMs: Int64, endMs: Int64)] = overlappingSleeps.map { ($0.startTime, $0.endTime) }
+        for workout in overlappingWorkouts {
+            let workoutEnd = workout.endTime ?? max(
+                workout.startTime + Int64(workout.activeDurationSeconds + workout.pausedDurationSeconds) * 1000,
+                workout.lastCheckpointedAt
+            )
+            excludedWindows.append((workout.startTime, max(workout.startTime, workoutEnd)))
+        }
+
+        var activeMetMinutes: Set<Int64> = []
+        for interval in activityIntervals where interval.metValue >= 2.0 {
+            let minuteFloor = (interval.timestampMs / 60_000) * 60_000
+            activeMetMinutes.insert(minuteFloor)
+        }
+
+        return SignalProcessor.computeDaytimeStress(
+            dateString: dateString,
+            samples: biometrics.map {
+                (timestampMs: $0.timestamp, heartRateBpm: $0.heartRateBpm, rmssdMs: $0.rmssdMs, motionIntensity: $0.motionIntensity)
+            },
+            temperatureSamples: temperatures.map { (timestampMs: $0.timestamp, celsius: $0.rawCelsius) },
+            excludedWindowsMs: excludedWindows,
+            activeMetTimestampsMs: activeMetMinutes,
+            restingHeartRateBaseline: rhrBaseline,
+            hrvBaseline: hrvBaseline,
+            temperatureBaseline: tempBaseline
+        )
+    }
+
+    /// Computes multi-day Daytime Stress summaries across `[startDate, endDate]` (`'YYYY-MM-DD'`, ascending)
+    /// in a single range-query pass per table, returning days with at least one valid calm daytime bucket.
+    public func fetchDaytimeStressSummaries(
+        from startDate: String,
+        to endDate: String,
+        timeZone: TimeZone = .current
+    ) throws -> [DaytimeStressSummary] {
+        guard let (rangeStartMs, _) = Self.dayBoundsMs(for: startDate, timeZone: timeZone),
+              let (_, nextEndDayMs) = Self.dayBoundsMs(for: endDate, timeZone: timeZone),
+              rangeStartMs < nextEndDayMs else {
+            return []
+        }
+
+        let rangeEndMs = nextEndDayMs - 1
+        let allBiometrics = try fetchBiometrics(from: rangeStartMs, to: rangeEndMs)
+        guard !allBiometrics.isEmpty else { return [] }
+
+        let allTemps = try fetchTemperature(from: rangeStartMs, to: rangeEndMs)
+        let allActivities = try fetchActivityIntervals(from: rangeStartMs, to: rangeEndMs)
+        let allSleeps = try fetchSleepEpisodesOverlapping(from: rangeStartMs, to: rangeEndMs)
+        let allWorkouts = try fetchWorkoutSessionsOverlapping(from: rangeStartMs, to: rangeEndMs)
+        let allEvaluations = try fetchAllDailyEvaluations().sorted { $0.evaluationDate < $1.evaluationDate }
+
+        var excludedWindows: [(startMs: Int64, endMs: Int64)] = allSleeps.map { ($0.startTime, $0.endTime) }
+        for workout in allWorkouts {
+            let workoutEnd = workout.endTime ?? max(
+                workout.startTime + Int64(workout.activeDurationSeconds + workout.pausedDurationSeconds) * 1000,
+                workout.lastCheckpointedAt
+            )
+            excludedWindows.append((workout.startTime, max(workout.startTime, workoutEnd)))
+        }
+
+        var activeMetMinutes: Set<Int64> = []
+        for interval in allActivities where interval.metValue >= 2.0 {
+            activeMetMinutes.insert((interval.timestampMs / 60_000) * 60_000)
+        }
+
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+
+        var bioByDate: [String: [BiometricSampleRecord]] = [:]
+        for sample in allBiometrics {
+            let key = formatter.string(from: Date(timeIntervalSince1970: Double(sample.timestamp) / 1000.0))
+            bioByDate[key, default: []].append(sample)
+        }
+        var tempByDate: [String: [TemperatureTelemetryRecord]] = [:]
+        for temp in allTemps {
+            let key = formatter.string(from: Date(timeIntervalSince1970: Double(temp.timestamp) / 1000.0))
+            tempByDate[key, default: []].append(temp)
+        }
+
+        var summaries: [DaytimeStressSummary] = []
+        for dateKey in bioByDate.keys.sorted() {
+            guard dateKey >= startDate && dateKey <= endDate else { continue }
+            guard let dayBios = bioByDate[dateKey], !dayBios.isEmpty else { continue }
+            let dayTemps = tempByDate[dateKey] ?? []
+
+            let baselineEval = allEvaluations.last(where: { $0.evaluationDate <= dateKey }) ?? allEvaluations.last
+            let rhrBaseline = (baselineEval?.rhrBaseline ?? 0.0) > 0 ? baselineEval!.rhrBaseline : 60.0
+            let hrvBaseline = (baselineEval?.hrvBaseline ?? 0.0) > 0 ? baselineEval!.hrvBaseline : 45.0
+            let tempBaseline = baselineEval?.temperatureBaseline
+
+            let summary = SignalProcessor.computeDaytimeStress(
+                dateString: dateKey,
+                samples: dayBios.map {
+                    (timestampMs: $0.timestamp, heartRateBpm: $0.heartRateBpm, rmssdMs: $0.rmssdMs, motionIntensity: $0.motionIntensity)
+                },
+                temperatureSamples: dayTemps.map { (timestampMs: $0.timestamp, celsius: $0.rawCelsius) },
+                excludedWindowsMs: excludedWindows,
+                activeMetTimestampsMs: activeMetMinutes,
+                restingHeartRateBaseline: rhrBaseline,
+                hrvBaseline: hrvBaseline,
+                temperatureBaseline: tempBaseline
+            )
+            if summary.validBucketCount > 0 {
+                summaries.append(summary)
+            }
+        }
+        return summaries
+    }
+
     private func countRows(table: String) throws -> Int {
         guard let db = db else { throw DatabaseError.connectionFailed("Database closed") }
         let sql = "SELECT COUNT(*) FROM \(table);"
@@ -2835,6 +3218,11 @@ public actor DatabaseService {
         let rawWakeRate: Double? = (sqlite3_column_type(stmt, 17) == SQLITE_NULL) ? nil : sqlite3_column_double(stmt, 17)
         let rawLatency: Double? = (sqlite3_column_type(stmt, 18) == SQLITE_NULL) ? nil : sqlite3_column_double(stmt, 18)
         let rawMotionRatio: Double? = (sqlite3_column_type(stmt, 19) == SQLITE_NULL) ? nil : sqlite3_column_double(stmt, 19)
+        let avgSpO2: Double? = (sqlite3_column_type(stmt, 20) == SQLITE_NULL) ? nil : sqlite3_column_double(stmt, 20)
+        let lowSpO2: Double? = (sqlite3_column_type(stmt, 21) == SQLITE_NULL) ? nil : sqlite3_column_double(stmt, 21)
+        let spo2Count: Int? = (sqlite3_column_type(stmt, 22) == SQLITE_NULL) ? nil : Int(sqlite3_column_int(stmt, 22))
+        let tierRaw: String? = sqlite3_column_text(stmt, 23).map { String(cString: $0) }
+        let regularityTier = tierRaw.flatMap(BreathingRegularityTier.init(rawValue:))
 
         return SleepEpisodeRecord(
             sessionId: sessionId,
@@ -2856,7 +3244,11 @@ public actor DatabaseService {
             firmwareContributors: decodeJSONString(SleepContributors.self, from: firmwareContribJSON),
             rawWakeTransitionsPerHour: rawWakeRate,
             rawLatencyMinutes: rawLatency,
-            rawHighMotionBurstRatio: rawMotionRatio
+            rawHighMotionBurstRatio: rawMotionRatio,
+            averageSpO2: avgSpO2,
+            lowestSpO2: lowSpO2,
+            spo2SampleCount: spo2Count,
+            breathingRegularityTier: regularityTier
         )
     }
 
@@ -2881,6 +3273,9 @@ public actor DatabaseService {
         let respBaseline: Double? = (sqlite3_column_type(stmt, 17) == SQLITE_NULL) ? nil : sqlite3_column_double(stmt, 17)
         let aiGenAt: Int64? = (sqlite3_column_type(stmt, 18) == SQLITE_NULL) ? nil : sqlite3_column_int64(stmt, 18)
         let aiSource: String? = sqlite3_column_text(stmt, 19).map { String(cString: $0) }
+        let overnightSpO2: Double? = (sqlite3_column_type(stmt, 20) == SQLITE_NULL) ? nil : sqlite3_column_double(stmt, 20)
+        let evalTierRaw: String? = sqlite3_column_text(stmt, 21).map { String(cString: $0) }
+        let evalRegularityTier = evalTierRaw.flatMap(BreathingRegularityTier.init(rawValue:))
 
         return DailyEvaluationRecord(
             evaluationDate: evalDate,
@@ -2902,6 +3297,8 @@ public actor DatabaseService {
             aiModelTag: modelTag,
             aiSynthesisGeneratedAt: aiGenAt,
             aiSynthesisSource: aiSource,
+            overnightSpO2Average: overnightSpO2,
+            breathingRegularityTier: evalRegularityTier,
             generatedAt: generatedAt
         )
     }

@@ -48,6 +48,15 @@ public actor DailyEvaluationEngine {
         let hrvSamples = biometrics.filter { $0.source != "ibi_0x80" }
         let nocturnalBiometrics = !hrvSamples.isEmpty ? hrvSamples : biometrics
         let temps = try await database.fetchTemperature(from: episode.startTime, to: episode.endTime)
+        let spo2Samples = try await database.fetchSpO2Samples(from: episode.startTime, to: episode.endTime)
+        let spo2Summary = SignalProcessor.computeSpO2Summary(
+            samples: spo2Samples.map { (timestampMs: $0.timestamp, spo2Percent: $0.spo2Percent) },
+            sleepDurationHours: Double(max(1, episode.durationSeconds)) / 3600.0
+        )
+        let resolvedAvgSpO2 = spo2Summary?.averageSpO2 ?? episode.averageSpO2
+        let resolvedLowSpO2 = spo2Summary?.lowestSpO2 ?? episode.lowestSpO2
+        let resolvedSpO2Count = spo2Summary?.sampleCount ?? episode.spo2SampleCount
+        let resolvedRegularityTier = spo2Summary?.regularityTier ?? episode.breathingRegularityTier
 
         // 3. Aggregate stillness-gated nocturnal physiological markers (excludes high-motion awake spikes when calm samples exist)
         var lowestHr = episode.lowestHeartRate
@@ -110,7 +119,11 @@ public actor DailyEvaluationEngine {
             firmwareContributors: episode.firmwareContributors,
             rawWakeTransitionsPerHour: episode.rawWakeTransitionsPerHour,
             rawLatencyMinutes: episode.rawLatencyMinutes,
-            rawHighMotionBurstRatio: episode.rawHighMotionBurstRatio
+            rawHighMotionBurstRatio: episode.rawHighMotionBurstRatio,
+            averageSpO2: resolvedAvgSpO2,
+            lowestSpO2: resolvedLowSpO2,
+            spo2SampleCount: resolvedSpO2Count,
+            breathingRegularityTier: resolvedRegularityTier
         )
         try await database.saveSleepEpisode(updatedEpisode)
 
@@ -318,6 +331,8 @@ public actor DailyEvaluationEngine {
             aiModelTag: existingToday?.aiModelTag,
             aiSynthesisGeneratedAt: existingToday?.aiSynthesisGeneratedAt,
             aiSynthesisSource: existingToday?.aiSynthesisSource,
+            overnightSpO2Average: updatedEpisode.averageSpO2,
+            breathingRegularityTier: updatedEpisode.breathingRegularityTier,
             generatedAt: nowMs
         )
         try await database.saveDailyEvaluation(evaluation)

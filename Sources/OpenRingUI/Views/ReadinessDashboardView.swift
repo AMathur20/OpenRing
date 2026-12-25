@@ -57,9 +57,14 @@ public struct ReadinessDashboardView: View {
                         )
                     }
 
+                    let isSelectedDateToday = (viewModel.selectedDateString == DateNavigationHeader.formatDate(Date()))
+
                     if !viewModel.hasEvaluation {
                         if let activity = viewModel.dailyActivitySummary {
                             DailyStepsCard(summary: activity, distanceUnit: distanceUnit)
+                        }
+                        if let stress = viewModel.daytimeStressSummary, stress.validBucketCount > 0 || isSelectedDateToday {
+                            DaytimeStressCard(summary: stress, isToday: isSelectedDateToday)
                         }
                         if viewModel.hasDaytimeTelemetry, let summary = viewModel.daytimeSummary {
                             daytimeVitalsCard(summary)
@@ -146,6 +151,11 @@ public struct ReadinessDashboardView: View {
                             DailyStepsCard(summary: activity, distanceUnit: distanceUnit)
                         }
 
+                        // Stillness-Gated Daytime Stress Card (v0.9, DEC-005 Non-Diagnostic)
+                        if let stress = viewModel.daytimeStressSummary, stress.validBucketCount > 0 || isSelectedDateToday {
+                            DaytimeStressCard(summary: stress, isToday: isSelectedDateToday)
+                        }
+
                         // Live Daytime Vitals (0x80 IBI & 0x46 Temp)
                         if viewModel.hasDaytimeTelemetry, let summary = viewModel.daytimeSummary {
                             daytimeVitalsCard(summary)
@@ -158,6 +168,7 @@ public struct ReadinessDashboardView: View {
                                 selectedRange: $viewModel.selectedTrendRange,
                                 temperatureUnit: temperatureUnit,
                                 activitySummaries: viewModel.trendActivitySummaries,
+                                stressSummaries: viewModel.trendStressSummaries,
                                 onRangeChanged: { newRange in
                                     Task { await viewModel.setTrendRange(newRange) }
                                 }

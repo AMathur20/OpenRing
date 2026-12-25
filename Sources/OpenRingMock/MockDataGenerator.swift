@@ -141,17 +141,34 @@ public final class MockDataGenerator: Sendable {
         return stages
     }
     
+    /// Generates a synthetic overnight SpO2 event packet (Tag `0x6F`) using the real Gen 3 multi-sample layout
+    /// `[4B LE ts][headerFlags][per-second SpO2 values 70...100, optional 0xFF pad]`.
+    public func generateSpO2EventPacket(
+        timestampDeciseconds: UInt32,
+        headerFlags: UInt8 = 0x12,
+        spo2Values: [UInt8] = [98, 97, 98, 98, 97, 98, 0xFF]
+    ) -> Packet {
+        var payload = Data(capacity: 5 + spo2Values.count)
+        var leTimestamp = timestampDeciseconds.littleEndian
+        withUnsafeBytes(of: &leTimestamp) { payload.append(contentsOf: $0) }
+        payload.append(headerFlags)
+        payload.append(contentsOf: spo2Values)
+        return Packet(tag: 0x6F, payload: payload)
+    }
+
     /// Generates a complete synthetic 7-hour night session stream of concatenated packets:
     /// - 1 `0x42` time-sync anchor packet linking `baseTimestamp` deciseconds to `anchorUnixSeconds`
     ///   (defaulting to today's 00:00–07:00 local morning wake window).
     /// - 84 `0x5D` HRV packets (one per 5-minute epoch).
     /// - 84 `0x46` temperature packets (one per 5-minute epoch).
     /// - 21 `0x4B` sleep-phase packets, each packing 4 real 5-minute stages per byte (84 epochs total).
+    /// - Optionally (when `includeSpO2 == true`), 14 `0x6F` overnight SpO2 packets (every 30 minutes).
     public func generateFullNightStream(
         baseTimestamp: UInt32 = MockDataGenerator.defaultBaseDeciseconds,
         anchorUnixSeconds: UInt32? = nil,
         referenceDate: Date = Date(),
-        calendar: Calendar = .current
+        calendar: Calendar = .current,
+        includeSpO2: Bool = false
     ) -> Data {
         var streamData = Data()
         let startUnixSeconds = anchorUnixSeconds ?? Self.defaultNightStartUnixSeconds(
@@ -188,6 +205,14 @@ public final class MockDataGenerator: Sendable {
                 let slice = Array(sleepStages[i..<min(i + 4, sleepStages.count)])
                 let sleepPacket = generateSleepPhasePacket(timestampDeciseconds: deciseconds, stages: slice)
                 streamData.append(sleepPacket.encode())
+            }
+
+            // Overnight SpO2: when enabled, emit one multi-sample 0x6F packet every 6 epochs (30 min -> 14 packets)
+            if includeSpO2 && i % 6 == 0 {
+                let basePct: UInt8 = (i == 36) ? 95 : (i % 12 == 0 ? 98 : 97)
+                let values: [UInt8] = [basePct, min(100, basePct + 1), basePct, max(94, basePct - 1), basePct, 0xFF]
+                let spo2Packet = generateSpO2EventPacket(timestampDeciseconds: deciseconds &+ 5, headerFlags: 0x12, spo2Values: values)
+                streamData.append(spo2Packet.encode())
             }
         }
         

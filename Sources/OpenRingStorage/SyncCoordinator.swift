@@ -428,7 +428,13 @@ public actor SyncCoordinator {
             acc.add(motion)
             try await database.saveActivityIntervals([acc.toRecord(minuteMs: minuteMs)])
 
-        case .motionPeriod, .sleepSummary1, .sleepSummary3, .rawIBI, .spo2:
+        case .spo2(let spo2Event):
+            let samples = Self.makeSpO2Samples(from: spo2Event, tag: event.tag, baseTimestampMs: baseTimestampMs)
+            if !samples.isEmpty {
+                try await database.saveSpO2Samples(samples)
+            }
+
+        case .motionPeriod, .sleepSummary1, .sleepSummary3, .rawIBI:
             // Structurally decoded summary/diagnostic events archived losslessly in raw_ingestion_log
             break
 
@@ -510,6 +516,7 @@ public actor SyncCoordinator {
         rawPackets.reserveCapacity(events.count)
         var biometrics: [BiometricSampleRecord] = []
         var temperatures: [TemperatureTelemetryRecord] = []
+        var spo2Samples: [SpO2SampleRecord] = []
         var activityByMinute: [Int64: ActivityIntervalRecord] = [:]
         var motionMinutesInBatch: [Int64: MotionMinuteAccumulator] = [:]
         var hrvSampleBinsInBatch: Set<Int64> = []
@@ -638,7 +645,11 @@ public actor SyncCoordinator {
                 acc.add(motion)
                 motionMinutesInBatch[minuteMs] = acc
 
-            case .motionPeriod, .sleepSummary1, .sleepSummary3, .rawIBI, .spo2:
+            case .spo2(let spo2Event):
+                recognizedCount += 1
+                spo2Samples.append(contentsOf: Self.makeSpO2Samples(from: spo2Event, tag: event.tag, baseTimestampMs: baseTimestampMs))
+
+            case .motionPeriod, .sleepSummary1, .sleepSummary3, .rawIBI:
                 recognizedCount += 1
 
             case .sleepPhases(let stages):
@@ -733,7 +744,8 @@ public actor SyncCoordinator {
             biometrics: biometrics,
             temperatures: temperatures,
             sleepEpisodes: hardwareEpisodesToPersist,
-            activityIntervals: activityIntervalsToPersist
+            activityIntervals: activityIntervalsToPersist,
+            spo2Samples: spo2Samples
         )
 
         // Delete any overlapping heuristic episodes superseded by hardware 0x4B/0x4E stages
@@ -853,7 +865,7 @@ public actor SyncCoordinator {
     /// because live `0x22` Exercise HR sessions are not stored in the ring's `0x10` circular flash history.
     @discardableResult
     public func reprocessStoredRawPackets(recomputeEvaluations: Bool = true) async throws -> RawReprocessSummary {
-        let reprocessTags: [UInt8] = [0x42, 0x46, 0x47, 0x49, 0x4B, 0x4C, 0x4E, 0x4F, 0x50, 0x58, 0x5A, 0x5D, 0x60, 0x69, 0x6A, 0x6B, 0x72, 0x75, 0x76, 0x80]
+        let reprocessTags: [UInt8] = [0x42, 0x46, 0x47, 0x49, 0x4B, 0x4C, 0x4E, 0x4F, 0x50, 0x58, 0x5A, 0x5D, 0x60, 0x69, 0x6A, 0x6B, 0x6F, 0x70, 0x72, 0x75, 0x76, 0x80]
         let pageSize = 2000
 
         // 1. Collect all stored 0x42 time-sync anchors in insertion order
@@ -915,6 +927,7 @@ public actor SyncCoordinator {
         // so pre-v8 untagged 0x80 rows are cleanly rebuilt with `source = "ibi_0x80"` (0x5D rows are
         // always re-tagged via INSERT OR REPLACE, and non-raw pre-seeded rows remain intact when no 0x80 exists).
         let hasRawIbiPackets = !(try await database.fetchRawPacketsForReprocessing(tags: [0x80], afterId: 0, limit: 1)).isEmpty
+        let hasRawSpO2Packets = !(try await database.fetchRawPacketsForReprocessing(tags: [0x6F, 0x70], afterId: 0, limit: 1)).isEmpty
 
         var didClearStaleRecords = false
         var rawPacketsScanned = 0
@@ -941,6 +954,7 @@ public actor SyncCoordinator {
 
             var pageBiometrics: [BiometricSampleRecord] = []
             var pageTemperatures: [TemperatureTelemetryRecord] = []
+            var pageSpO2Samples: [SpO2SampleRecord] = []
             var pageActivityByMinute: [Int64: ActivityIntervalRecord] = [:]
             var pageMotionMinutes: [Int64: MotionMinuteAccumulator] = [:]
 
@@ -953,6 +967,9 @@ public actor SyncCoordinator {
                     try await database.deleteAllActivityIntervals()
                     if hasRawIbiPackets {
                         try await database.deleteAllBiometricSamples()
+                    }
+                    if hasRawSpO2Packets {
+                        try await database.deleteAllSpO2Samples()
                     }
                     try await database.healOutlierBiometricRmssd(maxValidRmssdMs: 300.0)
                     didClearStaleRecords = true
@@ -1071,6 +1088,9 @@ public actor SyncCoordinator {
                     acc.add(motion)
                     pageMotionMinutes[minuteMs] = acc
 
+                case .spo2(let spo2Event):
+                    pageSpO2Samples.append(contentsOf: Self.makeSpO2Samples(from: spo2Event, tag: event.tag, baseTimestampMs: baseTimestampMs))
+
                 case .motionPeriod:
                     break
 
@@ -1097,13 +1117,14 @@ public actor SyncCoordinator {
             }
             pageActivityIntervals.sort { $0.timestampMs < $1.timestampMs }
 
-            if !pageBiometrics.isEmpty || !pageTemperatures.isEmpty || !pageActivityIntervals.isEmpty {
+            if !pageBiometrics.isEmpty || !pageTemperatures.isEmpty || !pageActivityIntervals.isEmpty || !pageSpO2Samples.isEmpty {
                 try await database.saveSyncBatch(
                     rawPackets: [],
                     biometrics: pageBiometrics,
                     temperatures: pageTemperatures,
                     sleepEpisodes: [],
-                    activityIntervals: pageActivityIntervals
+                    activityIntervals: pageActivityIntervals,
+                    spo2Samples: pageSpO2Samples
                 )
                 biometricSamplesUpdated += pageBiometrics.count
                 temperatureSamplesUpdated += pageTemperatures.count
@@ -1613,6 +1634,33 @@ public actor SyncCoordinator {
                 source: "motion_0x47"
             )
         }
+    }
+
+    private static func makeSpO2Samples(
+        from event: SpO2Event,
+        tag: UInt8,
+        baseTimestampMs: Int64
+    ) -> [SpO2SampleRecord] {
+        let validValues = event.spo2Values.filter { (70...100).contains($0) }
+        if !validValues.isEmpty {
+            return validValues.enumerated().map { idx, val in
+                SpO2SampleRecord(
+                    timestamp: baseTimestampMs + Int64(idx) * 1_000,
+                    spo2Percent: Double(val),
+                    qualityOrFlags: Int(event.headerFlags),
+                    tag: Int(tag)
+                )
+            }
+        }
+        guard event.isValid else { return [] }
+        return [
+            SpO2SampleRecord(
+                timestamp: baseTimestampMs,
+                spo2Percent: Double(event.spo2Percent),
+                qualityOrFlags: Int(event.headerFlags),
+                tag: Int(tag)
+            )
+        ]
     }
 
     private static func makeActivityIntervals(

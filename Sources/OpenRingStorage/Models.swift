@@ -117,23 +117,28 @@ public struct RawTagSummary: Sendable, Identifiable, Equatable {
         case 0x60: return ("ibi_and_amplitude", true)
         case 0x6A: return ("sleep_period_info", true)
         case 0x6F: return ("spo2_event", true)
-        case 0x70: return ("spo2_event_alt", true)
+        case 0x70: return ("spo2_smoothed", true)
         case 0x73: return ("ehr_trace_event", true)
         case 0x74: return ("ehr_acm_intensity_event", true)
         case 0x76: return ("bedtime_period", true)
+        case 0x77: return ("spo2_dc_event", true)
         case 0x80: return ("green_ibi_quality", true)
 
-        // Known Oura Gen 3 tags currently captured as `.raw` (triage targets for future phases)
-        case 0x43: return ("debug_log (raw)", false)
-        case 0x45: return ("debug_state (raw)", false)
-        case 0x4A: return ("ppg_amplitude (raw)", false)
+        // Newly decoded Gen 3 structural & diagnostic tags (v0.9)
+        case 0x43: return ("debug_log", true)
+        case 0x45: return ("debug_state", true)
+        case 0x4A: return ("ppg_amplitude", true)
+        case 0x5C: return ("sleep_session_meta", true)
+        case 0x61: return ("debug_data", true)
+        case 0x6C: return ("feature_session_event", true)
+        case 0x6D: return ("signed_sensor_block", true)
+
+        // Known Oura Gen 3 tags currently captured as `.raw`
         case 0x5B: return ("ble_connection (raw)", false)
-        case 0x5C: return ("sleep_session_meta (raw)", false)
-        case 0x61: return ("debug_data (raw)", false)
         case 0x67: return ("raw_ppg_summary (raw)", false)
         case 0x68: return ("raw_ppg_data (raw)", false)
-        case 0x6C: return ("meas_quality (raw)", false)
-        case 0x6D: return ("spo2_ibi_and_amplitude (raw)", false)
+        case 0x7E: return ("real_steps_features_1 (raw)", false)
+        case 0x7F: return ("real_steps_features_2 (raw)", false)
         default:
             return ("unknown_0x\(String(format: "%02X", tag))", false)
         }
@@ -203,6 +208,29 @@ public struct TemperatureTelemetryRecord: Codable, Sendable, Equatable, Identifi
     }
 }
 
+/// Overnight blood oxygen saturation sample persisted in `spo2_samples` (`v10_spo2_and_stress`).
+public struct SpO2SampleRecord: Codable, Sendable, Equatable, Identifiable {
+    public static let databaseTableName = "spo2_samples"
+
+    public var id: Int64 { timestamp }
+    public let timestamp: Int64 // Unix Epoch ms
+    public let spo2Percent: Double
+    public let qualityOrFlags: Int
+    public let tag: Int
+
+    public init(
+        timestamp: Int64,
+        spo2Percent: Double,
+        qualityOrFlags: Int = 0,
+        tag: Int = 0x6F
+    ) {
+        self.timestamp = timestamp
+        self.spo2Percent = spo2Percent
+        self.qualityOrFlags = qualityOrFlags
+        self.tag = tag
+    }
+}
+
 /// Classified sleep episode record stored in `sleep_episodes`.
 public struct SleepEpisodeRecord: Codable, Sendable, Equatable, Identifiable {
     public static let databaseTableName = "sleep_episodes"
@@ -235,6 +263,14 @@ public struct SleepEpisodeRecord: Codable, Sendable, Equatable, Identifiable {
     public let rawLatencyMinutes: Double?
     /// Raw 30-second `0x72`/`0x6A` nocturnal high-motion burst ratio (`> 0.30`) in `[startTime, endTime]` (`v8_sleep_firmware_calibration`).
     public let rawHighMotionBurstRatio: Double?
+    /// Overnight mean blood oxygen saturation (`%`) aggregated from `0x6F`/`0x70` samples (`v10_spo2_and_stress`).
+    public let averageSpO2: Double?
+    /// Overnight minimum blood oxygen saturation (`%`) aggregated from `0x6F`/`0x70` samples (`v10_spo2_and_stress`).
+    public let lowestSpO2: Double?
+    /// Number of valid overnight SpO2 samples aggregated for this sleep episode (`v10_spo2_and_stress`).
+    public let spo2SampleCount: Int?
+    /// Non-diagnostic overnight breathing regularity wellness tier (`v10_spo2_and_stress`, `DEC-005`).
+    public let breathingRegularityTier: BreathingRegularityTier?
 
     public init(
         sessionId: String,
@@ -256,7 +292,11 @@ public struct SleepEpisodeRecord: Codable, Sendable, Equatable, Identifiable {
         firmwareContributors: SleepContributors? = nil,
         rawWakeTransitionsPerHour: Double? = nil,
         rawLatencyMinutes: Double? = nil,
-        rawHighMotionBurstRatio: Double? = nil
+        rawHighMotionBurstRatio: Double? = nil,
+        averageSpO2: Double? = nil,
+        lowestSpO2: Double? = nil,
+        spo2SampleCount: Int? = nil,
+        breathingRegularityTier: BreathingRegularityTier? = nil
     ) {
         self.sessionId = sessionId
         self.startTime = startTime
@@ -278,6 +318,10 @@ public struct SleepEpisodeRecord: Codable, Sendable, Equatable, Identifiable {
         self.rawWakeTransitionsPerHour = rawWakeTransitionsPerHour
         self.rawLatencyMinutes = rawLatencyMinutes
         self.rawHighMotionBurstRatio = rawHighMotionBurstRatio
+        self.averageSpO2 = averageSpO2
+        self.lowestSpO2 = lowestSpO2
+        self.spo2SampleCount = spo2SampleCount
+        self.breathingRegularityTier = breathingRegularityTier
     }
 }
 
@@ -317,6 +361,10 @@ public struct DailyEvaluationRecord: Codable, Sendable, Equatable, Identifiable 
     public let aiSynthesisGeneratedAt: Int64?
     /// Overnight sleep data source active when `aiSynthesisMarkdown` was generated (`"raw_sensors"` or `"ring_burst"`, `v6_ai_synthesis_metadata`).
     public let aiSynthesisSource: String?
+    /// Overnight average blood oxygen saturation (`%`) mirrored for trend queries (`v10_spo2_and_stress`).
+    public let overnightSpO2Average: Double?
+    /// Non-diagnostic overnight breathing regularity wellness tier mirrored for trend queries (`v10_spo2_and_stress`).
+    public let breathingRegularityTier: BreathingRegularityTier?
     public let generatedAt: Int64
 
     public init(
@@ -339,6 +387,8 @@ public struct DailyEvaluationRecord: Codable, Sendable, Equatable, Identifiable 
         aiModelTag: String? = nil,
         aiSynthesisGeneratedAt: Int64? = nil,
         aiSynthesisSource: String? = nil,
+        overnightSpO2Average: Double? = nil,
+        breathingRegularityTier: BreathingRegularityTier? = nil,
         generatedAt: Int64
     ) {
         self.evaluationDate = evaluationDate
@@ -360,6 +410,8 @@ public struct DailyEvaluationRecord: Codable, Sendable, Equatable, Identifiable 
         self.aiModelTag = aiModelTag
         self.aiSynthesisGeneratedAt = aiSynthesisGeneratedAt
         self.aiSynthesisSource = aiSynthesisSource
+        self.overnightSpO2Average = overnightSpO2Average
+        self.breathingRegularityTier = breathingRegularityTier
         self.generatedAt = generatedAt
     }
 }

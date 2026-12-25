@@ -101,6 +101,147 @@ public struct HRZoneDistribution: Sendable, Codable, Equatable {
     }
 }
 
+/// Non-diagnostic overnight breathing regularity tier derived from nocturnal SpO2 stability (`v0.9`, `DEC-005`).
+public enum BreathingRegularityTier: String, CaseIterable, Codable, Sendable, Equatable {
+    case optimal
+    case good
+    case fair
+    case variationsNoted
+
+    public var displayName: String {
+        switch self {
+        case .optimal: return "Optimal"
+        case .good: return "Good"
+        case .fair: return "Fair"
+        case .variationsNoted: return "Variations Noted"
+        }
+    }
+}
+
+/// Overnight blood oxygen saturation (SpO2) wellness summary (`v0.9`, `DEC-005` non-diagnostic).
+public struct OvernightSpO2Summary: Sendable, Codable, Equatable {
+    public let averageSpO2: Double
+    public let lowestSpO2: Double
+    public let highestSpO2: Double
+    public let sampleCount: Int
+    public let transientDipRatePerHour: Double
+    public let regularityTier: BreathingRegularityTier
+
+    public init(
+        averageSpO2: Double,
+        lowestSpO2: Double,
+        highestSpO2: Double,
+        sampleCount: Int,
+        transientDipRatePerHour: Double,
+        regularityTier: BreathingRegularityTier
+    ) {
+        self.averageSpO2 = averageSpO2
+        self.lowestSpO2 = lowestSpO2
+        self.highestSpO2 = highestSpO2
+        self.sampleCount = sampleCount
+        self.transientDipRatePerHour = transientDipRatePerHour
+        self.regularityTier = regularityTier
+    }
+}
+
+/// Non-diagnostic daytime autonomic arousal/recovery state (`v0.9`, `DEC-005`).
+public enum DaytimeStressState: String, CaseIterable, Codable, Sendable, Equatable {
+    case restored
+    case relaxed
+    case engaged
+    case stressed
+
+    public var displayName: String {
+        switch self {
+        case .restored: return "Restored"
+        case .relaxed: return "Relaxed"
+        case .engaged: return "Engaged"
+        case .stressed: return "Stressed"
+        }
+    }
+
+    public var levelValue: Int {
+        switch self {
+        case .restored: return 1
+        case .relaxed: return 2
+        case .engaged: return 3
+        case .stressed: return 4
+        }
+    }
+}
+
+/// Single 15-minute stillness-gated daytime autonomic stress bucket (`v0.9`).
+public struct DaytimeStressBucket: Sendable, Codable, Equatable, Identifiable {
+    public var id: Int64 { bucketStartMs }
+    public let bucketStartMs: Int64
+    public let state: DaytimeStressState
+    public let stressIndex: Double
+    public let averageHeartRate: Double
+    public let averageRmssd: Double
+    public let temperatureDeltaC: Double?
+    public let sampleCount: Int
+
+    public init(
+        bucketStartMs: Int64,
+        state: DaytimeStressState,
+        stressIndex: Double,
+        averageHeartRate: Double,
+        averageRmssd: Double,
+        temperatureDeltaC: Double?,
+        sampleCount: Int
+    ) {
+        self.bucketStartMs = bucketStartMs
+        self.state = state
+        self.stressIndex = min(100.0, max(0.0, stressIndex))
+        self.averageHeartRate = averageHeartRate
+        self.averageRmssd = averageRmssd
+        self.temperatureDeltaC = temperatureDeltaC
+        self.sampleCount = sampleCount
+    }
+}
+
+/// Daily aggregated stillness-gated daytime autonomic stress summary (`v0.9`, `DEC-005` non-diagnostic).
+public struct DaytimeStressSummary: Sendable, Codable, Equatable {
+    public let dateString: String
+    public let restoredMinutes: Int
+    public let relaxedMinutes: Int
+    public let engagedMinutes: Int
+    public let stressedMinutes: Int
+    public let dominantState: DaytimeStressState?
+    public let latestState: DaytimeStressState?
+    public let averageStressIndex: Double?
+    public let validBucketCount: Int
+    public let buckets: [DaytimeStressBucket]
+
+    public var totalTrackedMinutes: Int {
+        restoredMinutes + relaxedMinutes + engagedMinutes + stressedMinutes
+    }
+
+    public init(
+        dateString: String,
+        restoredMinutes: Int = 0,
+        relaxedMinutes: Int = 0,
+        engagedMinutes: Int = 0,
+        stressedMinutes: Int = 0,
+        dominantState: DaytimeStressState? = nil,
+        latestState: DaytimeStressState? = nil,
+        averageStressIndex: Double? = nil,
+        validBucketCount: Int = 0,
+        buckets: [DaytimeStressBucket] = []
+    ) {
+        self.dateString = dateString
+        self.restoredMinutes = max(0, restoredMinutes)
+        self.relaxedMinutes = max(0, relaxedMinutes)
+        self.engagedMinutes = max(0, engagedMinutes)
+        self.stressedMinutes = max(0, stressedMinutes)
+        self.dominantState = dominantState
+        self.latestState = latestState
+        self.averageStressIndex = averageStressIndex
+        self.validBucketCount = max(0, validBucketCount)
+        self.buckets = buckets
+    }
+}
+
 /// Motion-compensated spectral tracker for Gen 3 `0x73` (`ehr_trace_event`) PPG & ACM FFT peaks (`v0.8`).
 public struct EhrSpectralTracker: Sendable {
     private struct AcmPeakEntry: Sendable {
@@ -1083,6 +1224,234 @@ public enum SignalProcessor {
             met: resolvedMet,
             durationSeconds: durationSeconds,
             bodyWeightKg: bodyWeightKg
+        )
+    }
+
+    // MARK: - v0.9 Overnight SpO2 & Daytime Autonomic Stress DSP (DEC-005 Non-Diagnostic)
+
+    /// Summarizes overnight blood oxygen saturation (SpO2) readings and transient dip regularity.
+    /// Requires at least 5 physiological samples (`70...100%`) to avoid noisy single-reading estimates.
+    public static func computeSpO2Summary(
+        samples: [(timestampMs: Int64, spo2Percent: Double)],
+        sleepDurationHours: Double
+    ) -> OvernightSpO2Summary? {
+        let valid = samples
+            .filter { (70.0...100.0).contains($0.spo2Percent) }
+            .sorted { $0.timestampMs < $1.timestampMs }
+        guard valid.count >= 5 else { return nil }
+
+        let values = valid.map(\.spo2Percent)
+        let avg = round((values.reduce(0.0, +) / Double(values.count)) * 10.0) / 10.0
+        let lowest = round((values.min() ?? avg) * 10.0) / 10.0
+        let highest = round((values.max() ?? avg) * 10.0) / 10.0
+        let globalMedian = percentile(values.sorted(), p: 0.50)
+
+        // Count distinct transient >= 3% dips below trailing 10-minute baseline with hysteresis recovery
+        let baselineWindowMs: Int64 = 600_000
+        var dipCount = 0
+        var inDip = false
+        for i in 0..<valid.count {
+            let current = valid[i]
+            var windowVals: [Double] = []
+            var j = i - 1
+            while j >= 0 && (current.timestampMs - valid[j].timestampMs) <= baselineWindowMs {
+                windowVals.append(valid[j].spo2Percent)
+                j -= 1
+            }
+            let baseline = windowVals.count >= 3 ? percentile(windowVals.sorted(), p: 0.50) : globalMedian
+            let drop = baseline - current.spo2Percent
+            if !inDip && drop >= 3.0 {
+                dipCount += 1
+                inDip = true
+            } else if inDip && drop <= 1.5 {
+                inDip = false
+            }
+        }
+
+        let hours = max(1.0, sleepDurationHours)
+        let dipRate = round((Double(dipCount) / hours) * 100.0) / 100.0
+        let tier: BreathingRegularityTier
+        if dipRate < 1.0 {
+            tier = .optimal
+        } else if dipRate < 3.0 {
+            tier = .good
+        } else if dipRate < 5.0 {
+            tier = .fair
+        } else {
+            tier = .variationsNoted
+        }
+
+        return OvernightSpO2Summary(
+            averageSpO2: avg,
+            lowestSpO2: lowest,
+            highestSpO2: highest,
+            sampleCount: valid.count,
+            transientDipRatePerHour: dipRate,
+            regularityTier: tier
+        )
+    }
+
+    /// Computes stillness-gated 15-minute daytime autonomic stress buckets relative to personal rolling baselines.
+    /// Excludes sleep windows, active workouts, active movement minutes (`MET >= 2.0`), and high-motion samples (`> 0.25`).
+    public static func computeDaytimeStress(
+        dateString: String,
+        samples: [(timestampMs: Int64, heartRateBpm: Double, rmssdMs: Double, motionIntensity: Double)],
+        temperatureSamples: [(timestampMs: Int64, celsius: Double)],
+        excludedWindowsMs: [(startMs: Int64, endMs: Int64)],
+        activeMetTimestampsMs: Set<Int64>,
+        restingHeartRateBaseline: Double,
+        hrvBaseline: Double,
+        temperatureBaseline: Double?
+    ) -> DaytimeStressSummary {
+        let bucketDurationMs: Int64 = 900_000 // 15 minutes
+        let minuteMs: Int64 = 60_000
+
+        func floorDiv(_ value: Int64, by divisor: Int64) -> Int64 {
+            let q = value / divisor
+            let r = value % divisor
+            return (r < 0) ? (q - 1) : q
+        }
+
+        // 1. Filter to calm, stillness-gated daytime samples outside sleep, workouts, and active MET minutes
+        var groupedSamples: [Int64: [(hr: Double, rmssd: Double)]] = [:]
+        for sample in samples {
+            guard sample.heartRateBpm >= 35.0, sample.heartRateBpm <= 200.0, sample.rmssdMs > 0.0 else { continue }
+            guard sample.motionIntensity <= 0.25 else { continue }
+            let inExcluded = excludedWindowsMs.contains { sample.timestampMs >= $0.startMs && sample.timestampMs <= $0.endMs }
+            if inExcluded { continue }
+            let alignedMinute = floorDiv(sample.timestampMs, by: minuteMs) * minuteMs
+            if activeMetTimestampsMs.contains(alignedMinute) { continue }
+
+            let bucketStart = floorDiv(sample.timestampMs, by: bucketDurationMs) * bucketDurationMs
+            groupedSamples[bucketStart, default: []].append((sample.heartRateBpm, sample.rmssdMs))
+        }
+
+        guard !groupedSamples.isEmpty else {
+            return DaytimeStressSummary(dateString: dateString)
+        }
+
+        // 2. Group valid daytime skin temperature readings into matching 15-minute buckets
+        var groupedTemps: [Int64: [Double]] = [:]
+        for temp in temperatureSamples {
+            guard temp.celsius >= 25.0, temp.celsius <= 45.0 else { continue }
+            let bucketStart = floorDiv(temp.timestampMs, by: bucketDurationMs) * bucketDurationMs
+            groupedTemps[bucketStart, default: []].append(temp.celsius)
+        }
+
+        // 3. Score raw composite stress index (0...100) per calm bucket
+        let daytimeHrBaseline = max(45.0, restingHeartRateBaseline + 8.0)
+        let safeHrvBaseline = max(15.0, hrvBaseline)
+
+        struct RawBucket {
+            let bucketStartMs: Int64
+            let rawIndex: Double
+            let avgHr: Double
+            let avgRmssd: Double
+            let tempDeltaC: Double?
+            let sampleCount: Int
+        }
+
+        let sortedStarts = groupedSamples.keys.sorted()
+        var rawBuckets: [RawBucket] = []
+        rawBuckets.reserveCapacity(sortedStarts.count)
+
+        for bucketStart in sortedStarts {
+            guard let items = groupedSamples[bucketStart], !items.isEmpty else { continue }
+            let hrs = items.map(\.hr).sorted()
+            let rmssds = items.map(\.rmssd).sorted()
+            let medHr = percentile(hrs, p: 0.50)
+            let medRmssd = percentile(rmssds, p: 0.50)
+
+            let tempDelta: Double?
+            if let baseTemp = temperatureBaseline, let temps = groupedTemps[bucketStart], !temps.isEmpty {
+                let medTemp = percentile(temps.sorted(), p: 0.50)
+                tempDelta = round((medTemp - baseTemp) * 100.0) / 100.0
+            } else {
+                tempDelta = nil
+            }
+
+            let hrComp = min(1.5, max(-1.0, (medHr - daytimeHrBaseline) / max(8.0, 0.20 * daytimeHrBaseline)))
+            let hrvComp = min(1.5, max(-1.0, (safeHrvBaseline - medRmssd) / max(10.0, 0.40 * safeHrvBaseline)))
+            let tempComp = tempDelta.map { min(1.0, max(-0.5, -$0 / 0.80)) } ?? 0.0
+
+            let rawScore = min(100.0, max(0.0, 50.0 + 40.0 * ((0.45 * hrComp) + (0.45 * hrvComp) + (0.10 * tempComp))))
+            rawBuckets.append(RawBucket(
+                bucketStartMs: bucketStart,
+                rawIndex: rawScore,
+                avgHr: round(medHr * 10.0) / 10.0,
+                avgRmssd: round(medRmssd * 10.0) / 10.0,
+                tempDeltaC: tempDelta,
+                sampleCount: items.count
+            ))
+        }
+
+        // 4. Apply 3-bucket [0.2, 0.6, 0.2] smoothing strictly across contiguous 15-minute calm buckets
+        var buckets: [DaytimeStressBucket] = []
+        buckets.reserveCapacity(rawBuckets.count)
+        var restoredMin = 0, relaxedMin = 0, engagedMin = 0, stressedMin = 0
+        var indexSum = 0.0
+
+        for i in 0..<rawBuckets.count {
+            let curr = rawBuckets[i]
+            var weighted = 0.6 * curr.rawIndex
+            var totalWeight = 0.6
+            if i > 0, (curr.bucketStartMs - rawBuckets[i - 1].bucketStartMs) == bucketDurationMs {
+                weighted += 0.2 * rawBuckets[i - 1].rawIndex
+                totalWeight += 0.2
+            }
+            if i + 1 < rawBuckets.count, (rawBuckets[i + 1].bucketStartMs - curr.bucketStartMs) == bucketDurationMs {
+                weighted += 0.2 * rawBuckets[i + 1].rawIndex
+                totalWeight += 0.2
+            }
+            let smoothed = round(min(100.0, max(0.0, weighted / totalWeight)) * 10.0) / 10.0
+
+            let state: DaytimeStressState
+            if smoothed < 30.0 {
+                state = .restored
+                restoredMin += 15
+            } else if smoothed < 50.0 {
+                state = .relaxed
+                relaxedMin += 15
+            } else if smoothed < 72.0 {
+                state = .engaged
+                engagedMin += 15
+            } else {
+                state = .stressed
+                stressedMin += 15
+            }
+
+            indexSum += smoothed
+            buckets.append(DaytimeStressBucket(
+                bucketStartMs: curr.bucketStartMs,
+                state: state,
+                stressIndex: smoothed,
+                averageHeartRate: curr.avgHr,
+                averageRmssd: curr.avgRmssd,
+                temperatureDeltaC: curr.tempDeltaC,
+                sampleCount: curr.sampleCount
+            ))
+        }
+
+        let counts: [(DaytimeStressState, Int)] = [
+            (.restored, restoredMin),
+            (.relaxed, relaxedMin),
+            (.engaged, engagedMin),
+            (.stressed, stressedMin)
+        ]
+        let dominant = counts.max(by: { $0.1 < $1.1 }).flatMap { $0.1 > 0 ? $0.0 : nil }
+        let avgIndex = round((indexSum / Double(buckets.count)) * 10.0) / 10.0
+
+        return DaytimeStressSummary(
+            dateString: dateString,
+            restoredMinutes: restoredMin,
+            relaxedMinutes: relaxedMin,
+            engagedMinutes: engagedMin,
+            stressedMinutes: stressedMin,
+            dominantState: dominant,
+            latestState: buckets.last?.state,
+            averageStressIndex: avgIndex,
+            validBucketCount: buckets.count,
+            buckets: buckets
         )
     }
 }

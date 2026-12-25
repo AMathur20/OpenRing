@@ -316,8 +316,8 @@ struct DatabaseServiceTests {
         #expect(spo2Summary?.latestHexPreview.contains("… (40B)") == true)
 
         let debugSummary = summaries.first { $0.tag == 0x43 }
-        #expect(debugSummary?.isRecognized == false)
-        #expect(debugSummary?.tagName == "debug_log (raw)")
+        #expect(debugSummary?.isRecognized == true)
+        #expect(debugSummary?.tagName == "debug_log")
 
         let recent = try await dbService.fetchRecentRawEvents(limit: 3)
         #expect(recent.count == 3)
@@ -837,20 +837,22 @@ struct DatabaseServiceTests {
         #expect(stats.biometricCount == 0)
     }
 
-    @Test("RawTagSummary.tagMetadata labels real Gen 3 debug and BLE raw tags")
+    @Test("RawTagSummary.tagMetadata labels real Gen 3 debug (recognized in v0.9) and remaining BLE raw tags")
     func testGen3RawTagMetadataLabels() {
-        let expected: [(UInt8, String)] = [
-            (0x43, "debug_log (raw)"),
-            (0x45, "debug_state (raw)"),
-            (0x5B, "ble_connection (raw)"),
-            (0x61, "debug_data (raw)")
+        let recognizedDebug: [(UInt8, String)] = [
+            (0x43, "debug_log"),
+            (0x45, "debug_state"),
+            (0x61, "debug_data")
         ]
-
-        for (tag, expectedName) in expected {
+        for (tag, expectedName) in recognizedDebug {
             let meta = RawTagSummary.tagMetadata(for: tag)
             #expect(meta.name == expectedName)
-            #expect(meta.isRecognized == false)
+            #expect(meta.isRecognized == true)
         }
+
+        let bleMeta = RawTagSummary.tagMetadata(for: 0x5B)
+        #expect(bleMeta.name == "ble_connection (raw)")
+        #expect(bleMeta.isRecognized == false)
     }
 
     @Test("SyncCoordinator micro-batched streaming flushes full 190-event stream in 64-event chunks and flushes tail on stream close")
@@ -1823,13 +1825,16 @@ struct DatabaseServiceTests {
         #expect(RawTagSummary.tagMetadata(for: 0x6A) == ("sleep_period_info", true))
         #expect(RawTagSummary.tagMetadata(for: 0x60) == ("ibi_and_amplitude", true))
         #expect(RawTagSummary.tagMetadata(for: 0x76) == ("bedtime_period", true))
-        #expect(RawTagSummary.tagMetadata(for: 0x4A) == ("ppg_amplitude (raw)", false))
+        #expect(RawTagSummary.tagMetadata(for: 0x4A) == ("ppg_amplitude", true))
         #expect(RawTagSummary.tagMetadata(for: 0x50) == ("activity_info", true))
-        #expect(RawTagSummary.tagMetadata(for: 0x5C) == ("sleep_session_meta (raw)", false))
+        #expect(RawTagSummary.tagMetadata(for: 0x5C) == ("sleep_session_meta", true))
         #expect(RawTagSummary.tagMetadata(for: 0x67) == ("raw_ppg_summary (raw)", false))
         #expect(RawTagSummary.tagMetadata(for: 0x68) == ("raw_ppg_data (raw)", false))
-        #expect(RawTagSummary.tagMetadata(for: 0x6C) == ("meas_quality (raw)", false))
-        #expect(RawTagSummary.tagMetadata(for: 0x6D) == ("spo2_ibi_and_amplitude (raw)", false))
+        #expect(RawTagSummary.tagMetadata(for: 0x6C) == ("feature_session_event", true))
+        #expect(RawTagSummary.tagMetadata(for: 0x6D) == ("signed_sensor_block", true))
+        #expect(RawTagSummary.tagMetadata(for: 0x77) == ("spo2_dc_event", true))
+        #expect(RawTagSummary.tagMetadata(for: 0x7E) == ("real_steps_features_1 (raw)", false))
+        #expect(RawTagSummary.tagMetadata(for: 0x7F) == ("real_steps_features_2 (raw)", false))
     }
 
     // MARK: - v0.3.2: Gen 3 0x5A + 0x76 Bedtime Assembly, 0x80 Jump Filter & Stale Reprocess Healing
@@ -2520,7 +2525,7 @@ struct DatabaseServiceTests {
             (0x4C, "sleep_summary_2"),
             (0x4F, "sleep_summary_3"),
             (0x6F, "spo2_event"),
-            (0x70, "spo2_event_alt")
+            (0x70, "spo2_smoothed")
         ]
         for (tag, name) in expected {
             let meta = RawTagSummary.tagMetadata(for: tag)
@@ -3658,5 +3663,204 @@ struct DatabaseServiceTests {
         #expect((try await reopened.fetchWorkoutHRSamples(sessionId: sessionId)).isEmpty)
         #expect((try await reopened.fetchAllWorkoutSessions()).count == 1)
         #expect((try await reopened.fetchDatabaseStats()).workoutCount == 1)
+    }
+
+    // MARK: - v0.9 / v10_spo2_and_stress: Overnight SpO2, Single-Pass Daytime Stress & Reprocess Isolation
+
+    @Test("v10_spo2_and_stress persists SpO2 samples, aggregates >=5 overnight readings with zero Readiness penalty, and rebuilds via reprocess while preserving workouts")
+    func testV10SpO2PersistenceEvaluationAndReprocessIsolation() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+        let dbPath = tempDir.appendingPathComponent("openring-v10-spo2-\(UUID().uuidString).sqlite").path
+        defer {
+            try? FileManager.default.removeItem(atPath: dbPath)
+            try? FileManager.default.removeItem(atPath: "\(dbPath)-wal")
+            try? FileManager.default.removeItem(atPath: "\(dbPath)-shm")
+        }
+
+        let utc = TimeZone(secondsFromGMT: 0)!
+        let db = try DatabaseService(customPath: dbPath)
+
+        let nightStart = Self.utcTimestampMs(year: 2026, month: 12, day: 24, hour: 0, minute: 0)
+        let nightEnd = nightStart + 7 * 3600 * 1000 // 07:00 UTC
+
+        // Seed calm nocturnal biometrics
+        try await db.saveBiometricSamples([
+            BiometricSampleRecord(timestamp: nightStart + 3_600_000, heartRateBpm: 54.0, rmssdMs: 62.0, motionIntensity: 0.02, ppgSignalQuality: 1.0, source: "hrv_0x5D")
+        ])
+
+        let baseEpisode = SleepEpisodeRecord(
+            sessionId: "sleep_\(nightStart)",
+            startTime: nightStart,
+            endTime: nightEnd,
+            durationSeconds: 7 * 3600,
+            efficiencyRatio: 0.90,
+            deepSleepSeconds: 5400,
+            remSleepSeconds: 5400,
+            lightSleepSeconds: 11_880,
+            awakeSeconds: 2520,
+            lowestHeartRate: 0,
+            averageHeartRate: 0,
+            averageRmssd: 0,
+            temperatureDeviation: 0
+        )
+
+        // 1. Fewer than 5 SpO2 samples -> MUST return nil overnight SpO2 summary (guard against noisy partial readings)
+        try await db.saveSpO2Samples([
+            SpO2SampleRecord(timestamp: nightStart + 600_000, spo2Percent: 98.0, qualityOrFlags: 1, tag: 0x6F),
+            SpO2SampleRecord(timestamp: nightStart + 1_200_000, spo2Percent: 97.0, qualityOrFlags: 1, tag: 0x6F),
+            SpO2SampleRecord(timestamp: nightStart + 1_800_000, spo2Percent: 99.0, qualityOrFlags: 1, tag: 0x6F)
+        ])
+        #expect((try await db.fetchDatabaseStats()).spo2Count == 3)
+
+        let engine = DailyEvaluationEngine(database: db)
+        let (evalFewOpt, epFew) = try await engine.evaluateSleepSession(baseEpisode, timeZone: utc)
+        let evalFew = try #require(evalFewOpt)
+        #expect(epFew.averageSpO2 == nil)
+        #expect(epFew.breathingRegularityTier == nil)
+        #expect(evalFew.overnightSpO2Average == nil)
+        let baselineReadinessWithoutSpO2 = evalFew.readinessScore
+
+        // 2. Add 4 more SpO2 samples (7 total >= 5) -> aggregates avg/min/count/tier with ZERO Readiness score penalty!
+        try await db.saveSpO2Samples([
+            SpO2SampleRecord(timestamp: nightStart + 2_400_000, spo2Percent: 98.0, qualityOrFlags: 1, tag: 0x6F),
+            SpO2SampleRecord(timestamp: nightStart + 3_000_000, spo2Percent: 96.0, qualityOrFlags: 1, tag: 0x6F),
+            SpO2SampleRecord(timestamp: nightStart + 3_600_000, spo2Percent: 98.0, qualityOrFlags: 1, tag: 0x6F),
+            SpO2SampleRecord(timestamp: nightStart + 4_200_000, spo2Percent: 98.0, qualityOrFlags: 1, tag: 0x70)
+        ])
+        let (evalWithSpO2Opt, epWithSpO2) = try await engine.evaluateSleepSession(baseEpisode, timeZone: utc)
+        let evalWithSpO2 = try #require(evalWithSpO2Opt)
+        #expect(epWithSpO2.spo2SampleCount == 7)
+        #expect(epWithSpO2.lowestSpO2 == 96.0)
+        #expect(abs((epWithSpO2.averageSpO2 ?? 0.0) - (684.0 / 7.0)) < 0.15)
+        #expect(epWithSpO2.breathingRegularityTier == .optimal)
+        #expect(evalWithSpO2.overnightSpO2Average == epWithSpO2.averageSpO2)
+        #expect(evalWithSpO2.breathingRegularityTier == .optimal)
+        // DEC-024 invariant: overnight SpO2 NEVER alters Readiness Score
+        #expect(evalWithSpO2.readinessScore == baselineReadinessWithoutSpO2)
+
+        // 3. Reopen on-disk database -> verify v10 columns round-trip cleanly across restart
+        let reopened = try DatabaseService(customPath: dbPath)
+        let loadedEp = try #require(try await reopened.fetchSleepEpisode(sessionId: baseEpisode.sessionId))
+        #expect(loadedEp.spo2SampleCount == 7)
+        #expect(loadedEp.lowestSpO2 == 96.0)
+        #expect(loadedEp.breathingRegularityTier == .optimal)
+        let loadedEval = try #require(try await reopened.fetchDailyEvaluation(for: "2026-12-24"))
+        #expect(loadedEval.overnightSpO2Average == epWithSpO2.averageSpO2)
+        #expect(loadedEval.breathingRegularityTier == .optimal)
+
+        // 4. Reprocess stored raw 0x6F packets -> rebuilds spo2_samples cleanly AND keeps workout_sessions untouched!
+        let workoutStart = Self.utcTimestampMs(year: 2026, month: 12, day: 24, hour: 12, minute: 0)
+        try await reopened.saveWorkoutSession(WorkoutSessionRecord(
+            sessionId: "workout_preserve_\(workoutStart)",
+            activityType: .running,
+            status: .completed,
+            startTime: workoutStart,
+            endTime: workoutStart + 1_800_000,
+            activeDurationSeconds: 1_800,
+            averageHeartRate: 152.0,
+            estimatedCalories: 310.0
+        ))
+
+        let anchorUnix = UInt32(nightStart / 1000)
+        var unixLE = anchorUnix.littleEndian
+        let tsBody = Data(bytes: &unixLE, count: 4)
+        // Multi-sample 0x6F payload: headerFlag=0x01 followed by 5 valid SpO2 readings [98, 97, 98, 99, 97] + 0xFF pad
+        let spo2RawBody = Data([0x01, 98, 97, 98, 99, 97, 0xFF])
+        try await reopened.saveRawPackets([
+            RawIngestionRecord(receivedTimestamp: nightStart, packetType: 0x42, sequenceId: 0, framePayload: tsBody, ringTimestampDecisec: 500_000),
+            RawIngestionRecord(receivedTimestamp: nightStart + 1000, packetType: 0x6F, sequenceId: 1, framePayload: spo2RawBody, ringTimestampDecisec: 506_000)
+        ])
+
+        let coordinator = SyncCoordinator(database: reopened)
+        _ = try await coordinator.reprocessStoredRawPackets(recomputeEvaluations: false)
+
+        let rebuiltSpO2 = try await reopened.fetchAllSpO2Samples()
+        #expect(rebuiltSpO2.count == 5)
+        #expect(rebuiltSpO2.map(\.spo2Percent) == [98.0, 97.0, 98.0, 99.0, 97.0])
+        #expect((try await reopened.fetchAllWorkoutSessions()).count == 1)
+    }
+
+    @Test("DatabaseService.fetchDaytimeStressSummary & fetchDaytimeStressSummaries exclude sleep, workouts, and MET >= 2.0 activity minutes")
+    func testDaytimeStressSinglePassAndExclusionGuards() async throws {
+        let db = try DatabaseService(inMemory: true)
+        let utc = TimeZone(secondsFromGMT: 0)!
+
+        // Personal baselines: RHR = 56 bpm, HRV = 60 ms, Temp = 33.6 C
+        try await db.saveDailyEvaluation(DailyEvaluationRecord(
+            evaluationDate: "2026-12-23",
+            readinessScore: 84,
+            sleepScore: 80,
+            rhrBaseline: 56.0,
+            hrvBaseline: 60.0,
+            temperatureBaseline: 33.6,
+            generatedAt: 1_000
+        ))
+
+        let day1Start = Self.utcTimestampMs(year: 2026, month: 12, day: 24, hour: 0, minute: 0)
+        let sleepStart = day1Start
+        let sleepEnd = day1Start + 7 * 3600 * 1000 // 00:00..07:00 UTC sleep
+        try await db.saveSleepEpisode(SleepEpisodeRecord(
+            sessionId: "sleep_\(sleepStart)",
+            startTime: sleepStart,
+            endTime: sleepEnd,
+            durationSeconds: 7 * 3600,
+            efficiencyRatio: 0.90,
+            deepSleepSeconds: 5400,
+            remSleepSeconds: 5400,
+            lightSleepSeconds: 11_880,
+            awakeSeconds: 2520,
+            lowestHeartRate: 56,
+            averageHeartRate: 58.0,
+            averageRmssd: 60.0,
+            temperatureDeviation: 0.0
+        ))
+
+        // Active workout 12:00..12:45 UTC (high HR 165 bpm -> MUST be excluded, never flagged as Stressed!)
+        let workoutStart = Self.utcTimestampMs(year: 2026, month: 12, day: 24, hour: 12, minute: 0)
+        let workoutEnd = workoutStart + 45 * 60 * 1000
+        try await db.saveWorkoutSession(WorkoutSessionRecord(
+            sessionId: "workout_\(workoutStart)",
+            activityType: .running,
+            status: .completed,
+            startTime: workoutStart,
+            endTime: workoutEnd,
+            activeDurationSeconds: 2700,
+            averageHeartRate: 165.0,
+            estimatedCalories: 420.0
+        ))
+
+        // Active brisk walk minute at 14:00 UTC (MET 4.2 >= 2.0 -> MUST be excluded!)
+        let briskWalkMs = Self.utcTimestampMs(year: 2026, month: 12, day: 24, hour: 14, minute: 0)
+        try await db.saveActivityIntervals([
+            ActivityIntervalRecord(timestampMs: briskWalkMs, metValue: 4.2, estimatedSteps: 110, activeSeconds: 60, activeCalories: 5.0, source: "activity_0x50")
+        ])
+
+        // Daytime biometrics:
+        // - 02:00 UTC (inside sleep -> excluded)
+        // - 09:00 UTC (calm restored: HR 58 bpm, HRV 78 ms -> Restored)
+        // - 12:15 UTC (inside workout: HR 168 bpm, HRV 12 ms -> excluded!)
+        // - 14:00 UTC (brisk walk MET 4.2: HR 125 bpm, HRV 18 ms -> excluded!)
+        // - 16:00 UTC (calm desk stress: HR 92 bpm, HRV 18 ms -> Stressed)
+        let morningCalmMs = Self.utcTimestampMs(year: 2026, month: 12, day: 24, hour: 9, minute: 5)
+        let afternoonStressMs = Self.utcTimestampMs(year: 2026, month: 12, day: 24, hour: 16, minute: 5)
+        try await db.saveBiometricSamples([
+            BiometricSampleRecord(timestamp: sleepStart + 2 * 3600 * 1000, heartRateBpm: 55.0, rmssdMs: 70.0, motionIntensity: 0.0, ppgSignalQuality: 1.0, source: "hrv_0x5D"),
+            BiometricSampleRecord(timestamp: morningCalmMs, heartRateBpm: 58.0, rmssdMs: 78.0, motionIntensity: 0.02, ppgSignalQuality: 1.0, source: "ibi_0x80"),
+            BiometricSampleRecord(timestamp: workoutStart + 15 * 60 * 1000, heartRateBpm: 168.0, rmssdMs: 12.0, motionIntensity: 0.05, ppgSignalQuality: 1.0, source: "ibi_0x80"),
+            BiometricSampleRecord(timestamp: briskWalkMs + 10_000, heartRateBpm: 125.0, rmssdMs: 18.0, motionIntensity: 0.05, ppgSignalQuality: 1.0, source: "ibi_0x80"),
+            BiometricSampleRecord(timestamp: afternoonStressMs, heartRateBpm: 92.0, rmssdMs: 18.0, motionIntensity: 0.02, ppgSignalQuality: 1.0, source: "ibi_0x80")
+        ])
+
+        let summary = try await db.fetchDaytimeStressSummary(forDate: "2026-12-24", timeZone: utc)
+        // Only the 09:00 and 16:00 calm non-workout, non-sleep, non-MET>=2.0 buckets should survive!
+        #expect(summary.validBucketCount == 2)
+        #expect(summary.restoredMinutes == 15)
+        #expect(summary.stressedMinutes == 15)
+        #expect(summary.totalTrackedMinutes == 30)
+
+        let multiDay = try await db.fetchDaytimeStressSummaries(from: "2026-12-23", to: "2026-12-24", timeZone: utc)
+        #expect(multiDay.count == 1)
+        #expect(multiDay[0].dateString == "2026-12-24")
+        #expect(multiDay[0].validBucketCount == 2)
     }
 }

@@ -99,13 +99,18 @@ public final class DashboardViewModel: ObservableObject {
     @Published public var trendEvaluations: [DailyEvaluationRecord] = []
     @Published public var selectedTrendRange: TrendRange = .fourteenDays
 
-    // Live Daytime Telemetry (0x80 IBI & 0x46 Temperature) & Daily Steps Activity (0x50 / 0x47)
+    // Live Daytime Telemetry (0x80 IBI & 0x46 Temperature), Daily Steps (0x50 / 0x47) & Daytime Stress (v0.9)
     @Published public var daytimeSummary: DaytimeBiometricsSummary? = nil
     @Published public private(set) var dailyActivitySummary: DailyActivitySummary? = nil
     @Published public private(set) var trendActivitySummaries: [DailyActivitySummary] = []
+    @Published public private(set) var daytimeStressSummary: DaytimeStressSummary? = nil
+    @Published public private(set) var trendStressSummaries: [DaytimeStressSummary] = []
 
     /// Whether daily step/activity intervals exist for the selected date.
     public var hasDailyActivity: Bool { dailyActivitySummary != nil }
+
+    /// Whether stillness-gated daytime stress buckets exist for the selected date.
+    public var hasDaytimeStress: Bool { (daytimeStressSummary?.validBucketCount ?? 0) > 0 }
 
     /// Convenience alias for `ringBattery`.
     public var batteryPercent: Int? { ringBattery }
@@ -404,15 +409,16 @@ public final class DashboardViewModel: ObservableObject {
                 self.selectedDate = parsed
             }
 
-            // Always load daytime vitals (0x80 IBI & 0x46 temperature) and daily steps (0x50 / 0x47) even before overnight sleep.
+            // Always load daytime vitals (0x80 IBI & 0x46 temperature), daily steps (0x50 / 0x47), and daytime stress (v0.9) even before overnight sleep.
             self.daytimeSummary = try await database.fetchDaytimeBiometricsSummary(forDate: activeDate)
             let stepGoal = DailyStepGoalPreference.current
             self.dailyActivitySummary = try? await database.fetchDailyActivitySummary(
                 forDate: activeDate,
                 stepGoal: stepGoal
             )
+            self.daytimeStressSummary = try? await database.fetchDaytimeStressSummary(forDate: activeDate)
 
-            // Load rolling multi-day trend evaluations and step summaries for the selected range.
+            // Load rolling multi-day trend evaluations, step summaries, and daytime stress summaries for the selected range.
             await loadTrends(endingOn: activeDate, stepGoal: stepGoal)
 
             guard let eval = resolvedEval else {
@@ -471,6 +477,11 @@ public final class DashboardViewModel: ObservableObject {
             from: startDateString,
             to: endDateString,
             stepGoal: stepGoal
+        )) ?? []
+
+        self.trendStressSummaries = (try? await database.fetchDaytimeStressSummaries(
+            from: startDateString,
+            to: endDateString
         )) ?? []
     }
 

@@ -1,5 +1,6 @@
 import SwiftUI
 import Charts
+import OpenRingCore
 import OpenRingStorage
 
 /// Multi-day rolling biometric trend charts (7d / 14d / 30d) powered by Swift Charts.
@@ -8,6 +9,7 @@ public struct TrendChartsView: View {
     @Binding public var selectedRange: TrendRange
     public let temperatureUnit: TemperatureUnit
     public let activitySummaries: [DailyActivitySummary]
+    public let stressSummaries: [DaytimeStressSummary]
     public let onRangeChanged: ((TrendRange) -> Void)?
 
     public init(
@@ -15,12 +17,14 @@ public struct TrendChartsView: View {
         selectedRange: Binding<TrendRange>,
         temperatureUnit: TemperatureUnit = .fahrenheit,
         activitySummaries: [DailyActivitySummary] = [],
+        stressSummaries: [DaytimeStressSummary] = [],
         onRangeChanged: ((TrendRange) -> Void)? = nil
     ) {
         self.evaluations = evaluations
         self._selectedRange = selectedRange
         self.temperatureUnit = temperatureUnit
         self.activitySummaries = activitySummaries
+        self.stressSummaries = stressSummaries
         self.onRangeChanged = onRangeChanged
     }
 
@@ -78,11 +82,33 @@ public struct TrendChartsView: View {
         .sorted { $0.date < $1.date }
     }
 
-    private var windowEndDate: Date {
-        if let evalLast = allPoints.last?.date, let actLast = allActivityPoints.last?.date {
-            return max(evalLast, actLast)
+    private struct StressTrendPoint: Identifiable {
+        let id: String
+        let date: Date
+        let restoredMinutes: Int
+        let stressedMinutes: Int
+    }
+
+    private var allStressPoints: [StressTrendPoint] {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        formatter.timeZone = .current
+        return stressSummaries.compactMap { summary in
+            guard summary.validBucketCount > 0,
+                  let date = formatter.date(from: summary.dateString) else { return nil }
+            return StressTrendPoint(
+                id: summary.dateString,
+                date: date,
+                restoredMinutes: summary.restoredMinutes,
+                stressedMinutes: summary.stressedMinutes
+            )
         }
-        return allPoints.last?.date ?? allActivityPoints.last?.date ?? Date()
+        .sorted { $0.date < $1.date }
+    }
+
+    private var windowEndDate: Date {
+        let candidates = [allPoints.last?.date, allActivityPoints.last?.date, allStressPoints.last?.date].compactMap { $0 }
+        return candidates.max() ?? Date()
     }
 
     private var windowDomain: ClosedRange<Date> {
@@ -106,6 +132,11 @@ public struct TrendChartsView: View {
     private var visibleActivityPoints: [ActivityTrendPoint] {
         let domain = windowDomain
         return allActivityPoints.filter { $0.date >= domain.lowerBound && $0.date <= domain.upperBound }
+    }
+
+    private var visibleStressPoints: [StressTrendPoint] {
+        let domain = windowDomain
+        return allStressPoints.filter { $0.date >= domain.lowerBound && $0.date <= domain.upperBound }
     }
 
     private var activeStepGoal: Int {
@@ -171,6 +202,10 @@ public struct TrendChartsView: View {
                 if !visibleActivityPoints.isEmpty {
                     Divider().background(Theme.cardBorder)
                     dailyStepsTrendSection
+                }
+                if !visibleStressPoints.isEmpty {
+                    Divider().background(Theme.cardBorder)
+                    daytimeStressTrendSection
                 }
             }
         }
@@ -496,6 +531,75 @@ public struct TrendChartsView: View {
         }
     }
 
+    private var daytimeStressTrendSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                Text("Daytime Stress")
+                    .font(.subheadline)
+                    .fontWeight(.semibold)
+                    .foregroundColor(.primary)
+                Spacer()
+                legendPill(title: "Restored", color: Theme.optimal)
+                legendPill(title: "Stressed", color: Theme.critical)
+            }
+
+            Chart {
+                ForEach(visibleStressPoints) { pt in
+                    BarMark(
+                        x: .value("Date", pt.date, unit: .day),
+                        y: .value("Minutes", pt.restoredMinutes)
+                    )
+                    .foregroundStyle(Theme.optimal)
+                    .position(by: .value("State", "Restored"))
+                    .cornerRadius(3)
+
+                    BarMark(
+                        x: .value("Date", pt.date, unit: .day),
+                        y: .value("Minutes", pt.stressedMinutes)
+                    )
+                    .foregroundStyle(Theme.critical)
+                    .position(by: .value("State", "Stressed"))
+                    .cornerRadius(3)
+                }
+            }
+            .chartXScale(domain: paddedWindowDomain)
+            .chartPlotStyle { plotArea in
+                plotArea.clipped()
+            }
+            .chartYAxis {
+                AxisMarks(position: .trailing, values: .automatic(desiredCount: 4)) { value in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 2]))
+                        .foregroundStyle(Color.secondary.opacity(0.15))
+                    AxisValueLabel {
+                        if let mins = value.as(Int.self) {
+                            Text("\(mins)m")
+                                .font(.caption2)
+                                .monospacedDigit()
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+            }
+            .chartXAxis {
+                AxisMarks(values: .stride(by: .day, count: selectedRange.xAxisStrideDays)) { value in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                        .foregroundStyle(Color.secondary.opacity(0.15))
+                    AxisValueLabel {
+                        if let date = value.as(Date.self) {
+                            Text(date, format: .dateTime.month(.abbreviated).day())
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+            }
+            .frame(height: 110)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Daytime stress \(selectedRange.label) trend")
+            .accessibilityValue(stressAccessibilitySummary)
+        }
+    }
+
     private static func compactStepAxisLabel(_ steps: Int) -> String {
         if steps >= 1000 {
             if steps % 1000 == 0 {
@@ -530,5 +634,10 @@ public struct TrendChartsView: View {
     private var stepsAccessibilitySummary: String {
         guard let latest = visibleActivityPoints.last else { return "No step trend points" }
         return "\(visibleActivityPoints.count) days of step counts shown. Latest day \(DailyStepGoalPreference.formattedGoal(latest.totalSteps)) steps against a \(DailyStepGoalPreference.formattedGoal(activeStepGoal)) step goal."
+    }
+
+    private var stressAccessibilitySummary: String {
+        guard let latest = visibleStressPoints.last else { return "No daytime stress trend points" }
+        return "\(visibleStressPoints.count) days of daytime stress shown. Latest day \(latest.restoredMinutes) minutes restored and \(latest.stressedMinutes) minutes stressed."
     }
 }

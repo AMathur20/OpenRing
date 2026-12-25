@@ -1528,9 +1528,110 @@ struct BLEEngineTests {
         #expect(stopCount >= 2)     // stopWorkoutHRStream + ensureExerciseHRStopped
         #expect(await engine.lastSyncedTimestamp() == 500_000)
     }
+
+    @Test("v0.9 queryFeatureStatus, queryAllFeatureStatuses (skipping timeouts), setFeatureMode (with read-back & rejection), and disconnect cleanup")
+    func testRingFeatureQueryAndSetModeAPIs() async throws {
+        let engine = BLEEngine(logger: DiagnosticLogger(capacity: 100))
+        await engine.setFeatureQueryTimingForTesting(timeoutNanos: 80_000_000, spacingNanos: 5_000_000)
+
+        // 1. Disconnected -> throws .notConnected
+        await #expect(throws: BLEEngineError.notConnected) {
+            _ = try await engine.queryFeatureStatus(.spo2)
+        }
+
+        // 2. Write-ready but unauthenticated -> throws .notAuthenticated
+        await engine.setTestWriteHandler { _ in }
+        await #expect(throws: BLEEngineError.notAuthenticated) {
+            _ = try await engine.queryAllFeatureStatuses()
+        }
+
+        // Wire simulated ring responder: supports daytimeHR, exerciseHR, spo2, realSteps; times out on cvaPPGSampler (0x0D); rejects realSteps=0x03
+        final class FeatureMockState: @unchecked Sendable {
+            private let lock = NSLock()
+            var modes: [UInt8: UInt8] = [
+                OuraFeatureId.daytimeHR.rawValue: OuraFeatureMode.automatic.rawValue,
+                OuraFeatureId.exerciseHR.rawValue: OuraFeatureMode.off.rawValue,
+                OuraFeatureId.spo2.rawValue: OuraFeatureMode.off.rawValue,
+                OuraFeatureId.realSteps.rawValue: OuraFeatureMode.automatic.rawValue
+            ]
+            func mode(for fid: UInt8) -> UInt8? {
+                lock.lock()
+                defer { lock.unlock() }
+                return modes[fid]
+            }
+            func setMode(_ mode: UInt8, for fid: UInt8) {
+                lock.lock()
+                modes[fid] = mode
+                lock.unlock()
+            }
+        }
+        let featureState = FeatureMockState()
+        await engine.setTestWriteHandler { data in
+            guard let pkt = Packet.parse(from: data), pkt.tag == 0x2F, let ext = pkt.extendedTag else { return }
+            let b = Array(pkt.payload)
+            if ext == 0x20, b.count >= 2 {
+                let fid = b[1]
+                // Intentionally ignore cvaPPGSampler (0x0D) to simulate older firmware timeout
+                guard let mode = featureState.mode(for: fid) else { return }
+                let activeState: UInt8 = mode == 0x00 ? 0x00 : 0x01
+                let reply = Packet(tag: 0x2F, payload: Data([0x21, fid, mode, 0x01, activeState, 0x00])).encode()
+                Task { await engine.handleIncomingNotification(data: reply) }
+            } else if ext == 0x22, b.count >= 3 {
+                let fid = b[1]
+                let newMode = b[2]
+                if fid == OuraFeatureId.realSteps.rawValue && newMode == OuraFeatureMode.requestedSubscription.rawValue {
+                    let reject = Packet(tag: 0x2F, payload: Data([0x23, fid, 0x01])).encode()
+                    Task { await engine.handleIncomingNotification(data: reject) }
+                } else {
+                    featureState.setMode(newMode, for: fid)
+                    let ack = Packet(tag: 0x2F, payload: Data([0x23, fid, 0x00])).encode()
+                    Task { await engine.handleIncomingNotification(data: ack) }
+                }
+            }
+        }
+
+        // Authenticate
+        await engine.handleIncomingNotification(data: Packet(tag: 0x2F, payload: Data([0x2E, 0x00])).encode())
+        #expect(await engine.state == .connected(authenticated: true))
+
+        // 3. queryAllFeatureStatuses returns the 4 supported features and gracefully skips timed-out cvaPPGSampler
+        let statuses = try await engine.queryAllFeatureStatuses()
+        #expect(statuses.count == 4)
+        #expect(statuses.map(\.feature) == [.daytimeHR, .exerciseHR, .spo2, .realSteps])
+        #expect(statuses.first(where: { $0.feature == .spo2 })?.isEnabled == false)
+        #expect(statuses.first(where: { $0.feature == .daytimeHR })?.mode == .automatic)
+
+        // 4. setFeatureMode(.spo2, mode: .automatic) sends 0x2F/0x22, awaits 0x2F/0x23 status=0x00, and verifies via 0x2F/0x20 read-back
+        let updatedSpo2 = try await engine.setFeatureMode(.spo2, mode: .automatic)
+        #expect(updatedSpo2.feature == .spo2)
+        #expect(updatedSpo2.mode == .automatic)
+        #expect(updatedSpo2.isEnabled == true)
+        #expect(updatedSpo2.modeDisplayName == "Automatic")
+
+        // 5. Non-zero 0x2F/0x23 ACK throws .featureModeRejected
+        await #expect(throws: BLEEngineError.featureModeRejected(.realSteps, status: 0x01)) {
+            _ = try await engine.setFeatureMode(.realSteps, mode: .requestedSubscription)
+        }
+
+        // 6. Pending feature query fails cleanly with .notConnected on disconnect
+        await engine.setFeatureQueryTimingForTesting(timeoutNanos: 2_000_000_000, spacingNanos: 5_000_000)
+        let pendingTask = Task {
+            try await engine.queryFeatureStatus(.cvaPPGSampler)
+        }
+        try? await Task.sleep(nanoseconds: 25_000_000)
+        await engine.disconnect()
+        await #expect(throws: BLEEngineError.notConnected) {
+            _ = try await pendingTask.value
+        }
+    }
 }
 
 private extension BLEEngine {
+    func setFeatureQueryTimingForTesting(timeoutNanos: UInt64, spacingNanos: UInt64) {
+        self.featureQueryTimeoutNanos = timeoutNanos
+        self.featureQuerySpacingNanos = spacingNanos
+    }
+
     func setTestWriteHandler(_ handler: (@Sendable (Data) -> Void)?) {
         self.testWriteHandler = handler
     }
